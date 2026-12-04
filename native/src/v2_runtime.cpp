@@ -8670,9 +8670,17 @@ void qwen_cpu_moe_rows(
     static const char* rows_i16_setting=std::getenv("FLYWEIGHT_ROWS_I16");
     const bool rows_i16_holds=rows_i16_setting&&
         (rows_i16_setting[0]=='0'||rows_i16_setting[0]=='2');
+    // Q6_K (14) joins them: d * scale * (q-32) is exact in int16 too. It
+    // covers every down and most gate/up stacks of the unsloth UD-Q6_K
+    // qwen4exp, whose CPU prefill experts otherwise dequantized to f32 and
+    // spent more time decoding than multiplying. FLYWEIGHT_ROWS_Q6K=0 puts
+    // Q6_K back on that path for A/B.
+    static const char* rows_q6k_setting=std::getenv("FLYWEIGHT_ROWS_Q6K");
+    const bool rows_q6k_allowed=!(rows_q6k_setting&&rows_q6k_setting[0]=='0');
     const bool rows_q8_iq3s=(flyweight_cpu_features()&8u)!=0&&!direct_quant
         &&gate_type==up_type&&(gate_type==21||gate_type==16||gate_type==17||
-                              gate_type==18||gate_type==22||gate_type==23)&&hidden%256==0
+                              gate_type==18||gate_type==22||gate_type==23||
+                              (gate_type==14&&rows_q6k_allowed))&&hidden%256==0
         &&!(rows_q8_iq3s_setting&&rows_q8_iq3s_setting[0]=='0')
         &&!rows_i16_holds
         &&!(q8_setting&&q8_setting[0]=='0');
@@ -8696,6 +8704,13 @@ void qwen_cpu_moe_rows(
     const std::uint8_t* input_u8_data=input_u8.data();
     const float* input_u8_scale_data=input_u8_scales.data();
     const float* input_u8_sum_data=input_u8_sums.data();
+    // Q5_K gate/up (d * sc * q - dmin * m) on the same GEMM: sc * q folds, and
+    // the dmin * m offsets are subtracted afterwards against per-32 sums of
+    // the same 14-bit activations. The other gate/up half of UD-Q6_K qwen4exp.
+    // FLYWEIGHT_ROWS_Q6K=0 holds it off too.
+    const bool rows_q5k=(flyweight_cpu_features()&8u)!=0&&!direct_quant
+        &&!rows_q8&&!rows_q8_iq3s&&gate_type==13&&up_type==13&&hidden%256==0
+        &&rows_q6k_allowed&&!rows_i16_holds&&!(q8_setting&&q8_setting[0]=='0');
     // Exact int16 rows path for the IQ codebook gate/up stacks without a
     // direct fold (IQ1_S where rows_q8 does not apply). The six direct-fold
     // types take this path only when FLYWEIGHT_ROWS_Q8_IQ3S=0.
@@ -8705,23 +8720,37 @@ void qwen_cpu_moe_rows(
     // 2026-09-16 on the 2048-token GSQ-RCO prefill: see the memory note.
     // FLYWEIGHT_ROWS_I16=0 restores dequant-and-f32-GEMM for A/B. The getenv
     // is above: =0 and =2 also hold the direct fold off.
-    const bool rows_i16=(flyweight_cpu_features()&8u)!=0&&!direct_quant&&!rows_q8&&!rows_q8_iq3s
+    const bool rows_i16=(flyweight_cpu_features()&8u)!=0&&!direct_quant&&!rows_q8&&!rows_q8_iq3s&&!rows_q5k
         &&qwen_i16_fold_multiplier(gate_type)!=0&&qwen_i16_fold_multiplier(up_type)!=0
         &&hidden%256==0
         &&!(rows_i16_setting&&rows_i16_setting[0]=='0');
+    // The Q6_K down projection on the same int16 GEMM: its activations (the
+    // SwiGLU output) are quantized to 14 bits per 256 once per routed slot.
+    const bool rows_i16_down=(flyweight_cpu_features()&8u)!=0&&!direct_quant
+        &&!rows_q8_down&&down_type==14&&rows_q6k_allowed&&intermediate%256==0
+        &&!rows_i16_holds&&!(q8_setting&&q8_setting[0]=='0');
     thread_local std::vector<std::int16_t> tl_input_i16;
     thread_local std::vector<float> tl_input_i16_scales;
     auto& input_i16=tl_input_i16;
     auto& input_i16_scales=tl_input_i16_scales;
-    if(rows_i16||rows_q8_iq3s){
+    thread_local std::vector<float> tl_input_i16_sums;
+    auto& input_i16_sums=tl_input_i16_sums;
+    if(rows_i16||rows_q8_iq3s||rows_q5k){
         input_i16.resize(static_cast<std::size_t>(rows)*hidden);
         input_i16_scales.resize(static_cast<std::size_t>(rows)*q8_blocks);
+        if(rows_q5k)input_i16_sums.resize(static_cast<std::size_t>(rows)*(hidden/32));
 #pragma omp parallel for schedule(static) num_threads(qwen_cpu_thread_count(runtime))
-        for(int token=0;token<rows;++token)
+        for(int token=0;token<rows;++token){
             qwen_quantize_i16_k256_vnni512(input+static_cast<std::size_t>(token)*hidden,hidden,
                 input_i16.data()+static_cast<std::size_t>(token)*hidden,
                 input_i16_scales.data()+static_cast<std::size_t>(token)*q8_blocks);
+            if(rows_q5k)
+                qwen_i16_sums32_vnni512(input_i16.data()+static_cast<std::size_t>(token)*hidden,
+                    input_i16_scales.data()+static_cast<std::size_t>(token)*q8_blocks,hidden,
+                    input_i16_sums.data()+static_cast<std::size_t>(token)*(hidden/32));
+        }
     }
+    const float* input_i16_sum_data=input_i16_sums.data();
     const std::int16_t* input_i16_data=input_i16.data();
     const float* input_i16_scale_data=input_i16_scales.data();
     std::uint32_t gate_block_bytes=0,up_block_bytes=0;
@@ -8956,7 +8985,7 @@ void qwen_cpu_moe_rows(
                 act_scale_ptrs_w16[occurrence]=input_i16_scale_data+token*q8_blocks;
             }
             t_dq0=moe_profile?qwen_moe_now():0;
-            // The gate admits exactly the six direct-fold types above.
+            // The gate admits exactly the seven direct-fold types above.
             void (*fold_direct)(const std::uint8_t*,int,std::uint64_t,int,
                                 std::int16_t*,float*) =
                 gate_type==21 ? qwen_iq3s_fold_rows_vnni512 :
@@ -8964,6 +8993,7 @@ void qwen_cpu_moe_rows(
                 gate_type==22 ? qwen_iq2s_fold_rows_vnni512 :
                 gate_type==16 ? qwen_iq2xxs_fold_rows_vnni512 :
                 gate_type==23 ? qwen_iq4xs_fold_rows_vnni512 :
+                gate_type==14 ? qwen_q6k_fold_rows_vnni512 :
                                 qwen_iq3xxs_fold_rows_vnni512;
             fold_direct(gate_data,hidden,row0,mr,fold_gate_w16.data(),
                         fold_gate_scales_w16.data());
@@ -8974,6 +9004,41 @@ void qwen_cpu_moe_rows(
                 mr,act_ptrs_w16.data(),act_scale_ptrs_w16.data(),count,hidden,gate_values.data());
             qwen_i16_gemm_k256_vnni512(fold_up_w16.data(),fold_up_scales_w16.data(),
                 mr,act_ptrs_w16.data(),act_scale_ptrs_w16.data(),count,hidden,up_values.data());
+        }else if(rows_q5k){
+            thread_local std::vector<std::int16_t> fold_gate_q5,fold_up_q5;
+            thread_local std::vector<float> fold_gate_scales_q5,fold_up_scales_q5,
+                fold_gate_mins_q5,fold_up_mins_q5;
+            thread_local std::vector<const std::int16_t*> act_ptrs_q5;
+            thread_local std::vector<const float*> act_scale_ptrs_q5,act_sum_ptrs_q5;
+            const int sum_groups=hidden/32;
+            fold_gate_q5.resize(static_cast<std::size_t>(kTaskRows)*hidden);
+            fold_up_q5.resize(static_cast<std::size_t>(kTaskRows)*hidden);
+            fold_gate_scales_q5.resize(static_cast<std::size_t>(kTaskRows)*q8_blocks);
+            fold_up_scales_q5.resize(static_cast<std::size_t>(kTaskRows)*q8_blocks);
+            fold_gate_mins_q5.resize(static_cast<std::size_t>(kTaskRows)*sum_groups);
+            fold_up_mins_q5.resize(static_cast<std::size_t>(kTaskRows)*sum_groups);
+            act_ptrs_q5.resize(count);act_scale_ptrs_q5.resize(count);act_sum_ptrs_q5.resize(count);
+            for(int occurrence=0;occurrence<count;++occurrence){
+                const std::size_t token=static_cast<std::size_t>(
+                    occurrences[begin+occurrence]/routed_count);
+                act_ptrs_q5[occurrence]=input_i16_data+token*hidden;
+                act_scale_ptrs_q5[occurrence]=input_i16_scale_data+token*q8_blocks;
+                act_sum_ptrs_q5[occurrence]=input_i16_sum_data+token*sum_groups;
+            }
+            t_dq0=moe_profile?qwen_moe_now():0;
+            qwen_q5k_fold_rows_vnni512(gate_data,hidden,row0,mr,fold_gate_q5.data(),
+                fold_gate_scales_q5.data(),fold_gate_mins_q5.data());
+            qwen_q5k_fold_rows_vnni512(up_data,hidden,row0,mr,fold_up_q5.data(),
+                fold_up_scales_q5.data(),fold_up_mins_q5.data());
+            t_gemm0=moe_profile?qwen_moe_now():0;
+            qwen_i16_gemm_k256_vnni512(fold_gate_q5.data(),fold_gate_scales_q5.data(),
+                mr,act_ptrs_q5.data(),act_scale_ptrs_q5.data(),count,hidden,gate_values.data());
+            qwen_i16_gemm_k256_vnni512(fold_up_q5.data(),fold_up_scales_q5.data(),
+                mr,act_ptrs_q5.data(),act_scale_ptrs_q5.data(),count,hidden,up_values.data());
+            qwen_q5k_min_correction_vnni512(fold_gate_mins_q5.data(),mr,act_sum_ptrs_q5.data(),
+                count,hidden,gate_values.data());
+            qwen_q5k_min_correction_vnni512(fold_up_mins_q5.data(),mr,act_sum_ptrs_q5.data(),
+                count,hidden,up_values.data());
         }else{
         gate_block.resize(static_cast<std::size_t>(kTaskRows)*hidden);up_block.resize(static_cast<std::size_t>(kTaskRows)*hidden);
         t_dq0=moe_profile?qwen_moe_now():0;
@@ -9036,6 +9101,30 @@ void qwen_cpu_moe_rows(
             activated_u8_scale_vectors[slot]=scales;
         }
     }
+    thread_local std::vector<std::int16_t> tl_activated_i16;
+    thread_local std::vector<float> tl_activated_i16_scales;
+    thread_local std::vector<const std::int16_t*> tl_activated_i16_vectors;
+    thread_local std::vector<const float*> tl_activated_i16_scale_vectors;
+    auto& activated_i16=tl_activated_i16;
+    auto& activated_i16_scales=tl_activated_i16_scales;
+    auto& activated_i16_vectors=tl_activated_i16_vectors;
+    auto& activated_i16_scale_vectors=tl_activated_i16_scale_vectors;
+    const int down_i16_blocks=intermediate/256;
+    if(rows_i16_down){
+        const int used=offsets[experts];
+        activated_i16.resize(static_cast<std::size_t>(used)*intermediate);
+        activated_i16_scales.resize(static_cast<std::size_t>(used)*down_i16_blocks);
+        activated_i16_vectors.resize(used);
+        activated_i16_scale_vectors.resize(used);
+#pragma omp parallel for schedule(static) num_threads(qwen_cpu_thread_count(runtime))
+        for(int slot=0;slot<used;++slot){
+            auto*values=activated_i16.data()+static_cast<std::size_t>(slot)*intermediate;
+            auto*scales=activated_i16_scales.data()+static_cast<std::size_t>(slot)*down_i16_blocks;
+            qwen_quantize_i16_k256_vnni512(activated_vectors[slot],intermediate,values,scales);
+            activated_i16_vectors[slot]=values;
+            activated_i16_scale_vectors[slot]=scales;
+        }
+    }
     const int down_blocks=(hidden+kTaskRows-1)/kTaskRows;
 #pragma omp parallel for schedule(dynamic,schedule_chunk) num_threads(qwen_cpu_thread_count(runtime))
     for(int task=0;task<group_count*down_blocks;++task){
@@ -9092,6 +9181,18 @@ void qwen_cpu_moe_rows(
             qwen_u8_gemm_k32_vnni512(fold_down.data(),fold_down_scales.data(),
                 fold_down_init.data(),mr,&activated_u8_vectors[begin],
                 &activated_u8_scale_vectors[begin],count,intermediate,values.data());
+        }else if(rows_i16_down){
+            thread_local std::vector<std::int16_t> fold_down_i16;
+            thread_local std::vector<float> fold_down_i16_scales;
+            fold_down_i16.resize(static_cast<std::size_t>(kTaskRows)*intermediate);
+            fold_down_i16_scales.resize(static_cast<std::size_t>(kTaskRows)*down_i16_blocks);
+            t_ddq0=moe_profile?qwen_moe_now():0;
+            qwen_q6k_fold_rows_vnni512(down_data,intermediate,row0,mr,
+                fold_down_i16.data(),fold_down_i16_scales.data());
+            t_dgemm0=moe_profile?qwen_moe_now():0;
+            qwen_i16_gemm_k256_vnni512(fold_down_i16.data(),fold_down_i16_scales.data(),mr,
+                &activated_i16_vectors[begin],&activated_i16_scale_vectors[begin],
+                count,intermediate,values.data());
         }else{
         down_block.resize(static_cast<std::size_t>(kTaskRows)*intermediate);
         t_ddq0=moe_profile?qwen_moe_now():0;

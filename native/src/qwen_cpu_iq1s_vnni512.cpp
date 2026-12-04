@@ -1175,6 +1175,161 @@ void qwen_iq4xs_fold_rows_vnni512(
     }
 }
 
+// Q6_K (GGML type 14): 210 bytes per 256 values -> ql[128] low nibbles,
+// qh[64] two high bits each, scales[16] int8 (one per 16 values), d (f16,
+// last). value = d * scale * (q - 32) with q 6-bit, as ggml's
+// dequantize_row_q6_K. The integer scale * (q - 32) is at most 128 * 32 = 4096
+// in magnitude, so sixteen products of 4096 * 16383 = 1.07e9 per dpwssd lane
+// stay under 2^31 (the overflow note below); block scale d, multiplier 1.
+// Without it Q6_K expert stacks -- every down projection and most gate/up in
+// the unsloth UD-Q6_K qwen4exp -- took dequant-to-f32 then the f32 GEMM.
+void qwen_q6k_fold_rows_vnni512(
+    const std::uint8_t* packed, int elements, std::uint64_t row0, int rows,
+    std::int16_t* weights, float* scales
+) {
+    const int blocks = elements / 256;
+    const __m256i low_nibble = _mm256_set1_epi8(15);
+    const __m256i two_bits = _mm256_set1_epi8(3);
+    const __m512i bias = _mm512_set1_epi16(32);
+    for (int r = 0; r < rows; ++r) {
+        const auto* row_data =
+            packed + (row0 + static_cast<std::uint64_t>(r)) *
+                         static_cast<std::uint64_t>(blocks) * kQ6KBlockSize;
+        std::int16_t* row_out = weights + static_cast<std::size_t>(r) * elements;
+        for (int block = 0; block < blocks; ++block) {
+            const auto* base = row_data + block * kQ6KBlockSize;
+            const auto* sc = reinterpret_cast<const std::int8_t*>(base + 192);
+            scales[static_cast<std::size_t>(r) * blocks + block] = half_value(base + 208);
+            for (int half = 0; half < 2; ++half) {
+                const __m256i low0 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(base + half * 64));
+                const __m256i low1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(base + half * 64 + 32));
+                const __m256i high = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(base + 128 + half * 32));
+                // Byte lanes; the 16-bit shifts are masked back to each byte.
+                auto high_bits = [&](int shift) {
+                    return _mm256_slli_epi16(_mm256_and_si256(
+                        _mm256_srli_epi16(high, shift), two_bits), 4);
+                };
+                const __m256i quants[4] = {
+                    _mm256_or_si256(_mm256_and_si256(low0, low_nibble), high_bits(0)),
+                    _mm256_or_si256(_mm256_and_si256(low1, low_nibble), high_bits(2)),
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(low0, 4), low_nibble),
+                                    high_bits(4)),
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(low1, 4), low_nibble),
+                                    high_bits(6)),
+                };
+                for (int lane = 0; lane < 4; ++lane) {
+                    // Values l (0..31) of this lane take scale is + 2*lane,
+                    // is = l / 16: the first 16 one scale, the next 16 the next.
+                    const int index = half * 8 + lane * 2;
+                    const __m512i scale_v = _mm512_inserti64x4(
+                        _mm512_castsi256_si512(_mm256_set1_epi16(sc[index])),
+                        _mm256_set1_epi16(sc[index + 1]), 1);
+                    const __m512i codes = _mm512_mullo_epi16(
+                        _mm512_sub_epi16(_mm512_cvtepu8_epi16(quants[lane]), bias), scale_v);
+                    _mm512_storeu_si512(static_cast<void*>(
+                        row_out + block * 256 + half * 128 + lane * 32), codes);
+                }
+            }
+        }
+    }
+}
+
+// Q5_K (GGML type 13): 176 bytes per 256 values -> d, dmin (f16), scales[12]
+// (6-bit scale and min per 32 values, packed as Q4_K's), qh[32] (one high bit
+// per value per 64-value group), qs[128] low nibbles. value = d * sc * q -
+// dmin * m, q 5-bit. The integer sc * q (at most 63 * 31 = 1953) folds into
+// int16 with block scale d; the dmin * m offsets cannot ride the same scale,
+// so they are returned per 32 values (`mins`, elements / 32 per row) and
+// subtracted after the GEMM against the activations' per-32 sums
+// (qwen_i16_sums32_vnni512, qwen_q5k_min_correction_vnni512).
+void qwen_q5k_fold_rows_vnni512(
+    const std::uint8_t* packed, int elements, std::uint64_t row0, int rows,
+    std::int16_t* weights, float* scales, float* mins
+) {
+    const int blocks = elements / 256;
+    const __m256i low_nibble = _mm256_set1_epi8(15);
+    const __m256i one_bit = _mm256_set1_epi8(1);
+    for (int r = 0; r < rows; ++r) {
+        const auto* row_data =
+            packed + (row0 + static_cast<std::uint64_t>(r)) *
+                         static_cast<std::uint64_t>(blocks) * kQ5KBlockSize;
+        std::int16_t* row_out = weights + static_cast<std::size_t>(r) * elements;
+        float* row_mins = mins + static_cast<std::size_t>(r) * (elements / 32);
+        for (int block = 0; block < blocks; ++block) {
+            const auto* base = row_data + block * kQ5KBlockSize;
+            const float d = half_value(base);
+            const float dmin = half_value(base + 2);
+            scales[static_cast<std::size_t>(r) * blocks + block] = d;
+            const __m256i high = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(base + 16));
+            for (int group = 0; group < 4; ++group) {
+                const __m256i low = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(base + 48 + group * 32));
+                // Byte lanes; each 16-bit shift is masked back to one bit of
+                // its own byte (shift counts stay under 8).
+                auto bit = [&](int shift) {
+                    return _mm256_slli_epi16(_mm256_and_si256(
+                        _mm256_srli_epi16(high, shift), one_bit), 4);
+                };
+                const __m256i quants[2] = {
+                    _mm256_or_si256(_mm256_and_si256(low, low_nibble), bit(2 * group)),
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(low, 4), low_nibble),
+                                    bit(2 * group + 1)),
+                };
+                for (int sub = 0; sub < 2; ++sub) {
+                    int scale = 0, minimum = 0;
+                    qwen_k4_scale_min(base + 4, group * 2 + sub, &scale, &minimum);
+                    row_mins[block * 8 + group * 2 + sub] = dmin * static_cast<float>(minimum);
+                    const __m512i codes = _mm512_mullo_epi16(
+                        _mm512_cvtepu8_epi16(quants[sub]),
+                        _mm512_set1_epi16(static_cast<short>(scale)));
+                    _mm512_storeu_si512(static_cast<void*>(
+                        row_out + block * 256 + group * 64 + sub * 32), codes);
+                }
+            }
+        }
+    }
+}
+
+// Per-32 sums of a 14-bit activation row (qwen_quantize_i16_k256_vnni512's
+// output) in float: sum(int16) * the 256-block's scale, elements / 32 values.
+void qwen_i16_sums32_vnni512(
+    const std::int16_t* activations, const float* block_scales, int elements, float* sums
+) {
+    for (int group = 0; group < elements / 32; ++group) {
+        const __m512i values = _mm512_cvtepi16_epi32(_mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(activations + group * 32)));
+        const __m512i upper = _mm512_cvtepi16_epi32(_mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(activations + group * 32 + 16)));
+        const int total = _mm512_reduce_add_epi32(_mm512_add_epi32(values, upper));
+        sums[group] = static_cast<float>(total) * block_scales[group / 8];
+    }
+}
+
+// out[r * count + t] -= dot(mins row r, sums of token t), elements / 32 long.
+void qwen_q5k_min_correction_vnni512(
+    const float* mins, int rows, const float* const* sums, int count, int elements,
+    float* out
+) {
+    const int groups = elements / 32;
+    for (int r = 0; r < rows; ++r) {
+        const float* row = mins + static_cast<std::size_t>(r) * groups;
+        for (int t = 0; t < count; ++t) {
+            __m512 acc = _mm512_setzero_ps();
+            int g = 0;
+            for (; g + 16 <= groups; g += 16)
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(row + g),
+                                      _mm512_loadu_ps(sums[t] + g), acc);
+            float total = _mm512_reduce_add_ps(acc);
+            for (; g < groups; ++g) total += row[g] * sums[t][g];
+            out[static_cast<std::size_t>(r) * count + t] -= total;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // int16 rows path for the prefill expert sweep: exact weights, 14-bit
 // activations, dpwssd.
