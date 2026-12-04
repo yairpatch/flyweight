@@ -50,6 +50,49 @@ except ImportError:  # direct execution from the tests directory
 GGUF_ARRAY = 9
 GGML_Q2_0 = 42
 
+# llama.cpp's current qwen4exp converter (Qwen4-35B-A3B onward) writes
+# matmuls that read the same input as one weight, rows [first | second].
+SHARED_INPUT_MERGES = (
+    ("hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight"),
+    ("hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight"),
+    ("attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight"),
+    ("ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight"),
+)
+
+
+def _merge_shared_inputs(
+    tensors: list[tuple[str, tuple[int, ...], np.ndarray]],
+) -> list[tuple[str, tuple[int, ...], np.ndarray]]:
+    """Fuse each SHARED_INPUT_MERGES pair the way the converter does."""
+    by_name = {name: (shape, data) for name, shape, data in tensors}
+    merged: list[tuple[str, tuple[int, ...], np.ndarray]] = []
+    # Settled up front: a second half can precede its first (ssm_alpha is
+    # written before ssm_beta), and must not be emitted on its own.
+    absorbed = {
+        name[: -len(first)] + second
+        for name in by_name
+        for _fused, first, second in SHARED_INPUT_MERGES
+        if name.endswith("." + first)
+    }
+    for name, shape, data in tensors:
+        if name in absorbed:
+            continue
+        for fused, first, second in SHARED_INPUT_MERGES:
+            if not name.endswith("." + first):
+                continue
+            partner = name[: -len(first)] + second
+            partner_shape, partner_data = by_name[partner]
+            assert partner_shape[0] == shape[0], (name, partner)
+            merged.append((
+                name[: -len(first)] + fused,
+                (shape[0], shape[1] + partner_shape[1]),
+                np.concatenate([data, partner_data], axis=0),
+            ))
+            break
+        else:
+            merged.append((name, shape, data))
+    return merged
+
 
 def pack_q2_0(matrix: np.ndarray) -> tuple[bytes, np.ndarray]:
     """Pack rows (the last axis) as GGML Q2_0 and return what they decode to.
@@ -347,6 +390,7 @@ def build_qwen4exp_gguf(
     mtp: bool = False,
     quantize: dict[str, int] | None = None,
     quantize_in_f32: bool = False,
+    merged: bool = False,
 ) -> Qwen4ExpSpec:
     """Write the fixture.
 
@@ -368,6 +412,11 @@ def build_qwen4exp_gguf(
     regardless of what ``attention_every`` would say for its index, it carries
     indexer tensors that go unused because the draft runs dense, and it has no
     PLE.
+
+    ``merged`` writes the fused layout of the Qwen4-35B-A3B conversion
+    (SHARED_INPUT_MERGES) in place of the separate tensors; the weights are the
+    same draws, so a merged and a plain file of one seed are the same model.
+    ``spec.tensors`` then holds the fused names.
     """
     spec = spec or Qwen4ExpSpec()
     rng = np.random.default_rng(seed)
@@ -491,6 +540,9 @@ def build_qwen4exp_gguf(
             projection(prefix + "nextn.eh_proj.weight", 2 * spec.hidden, spec.hidden)
             vector(prefix + "nextn.enorm.weight", spec.hidden, value=1.0)
             vector(prefix + "nextn.hnorm.weight", spec.wide, value=1.0)
+
+    if merged:
+        tensors = _merge_shared_inputs(tensors)
 
     compress = [
         4 if spec.is_attention(layer) else 0 for layer in range(spec.layers)

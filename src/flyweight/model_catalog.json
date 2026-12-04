@@ -76,6 +76,17 @@
       "moe": true,
       "vision": true,
       "rank": 4
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen4 35B-A3B",
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "quants": ["UD-Q4_K_XL", "UD-Q6_K", "UD-Q3_K_XL"],
+      "description": "Qwen's first open Qwen4 model: a hybrid linear/sparse-attention mixture of experts with a million-token context. Its n-gram embedding table is read from disk a few rows at a time, so it needs far less memory than its file size suggests.",
+      "tags": ["Mixture of experts", "Thinking", "Tools", "Vision"],
+      "moe": true,
+      "vision": true,
+      "rank": 6
     }
   ]
 }
