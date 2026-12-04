@@ -47,6 +47,9 @@ SUPPORTED_ARCHITECTURES = {
     "nemotron_h_moe", "bailingmoe3", "deepseek4", "inkling2",
 }
 _NOT_CHAT = re.compile(r"(image|dit|vae|clip|mmproj)", re.IGNORECASE)
+# A standalone multi-token-prediction draft block (unsloth's `MTP/mtp-*.gguf`)
+# is an add-on for --mtp-model, not a model of its own.
+_DRAFT_ONLY = re.compile(r"^mtp-", re.IGNORECASE)
 _SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 _QUANT = re.compile(r"(?:^|[-_.])((?:UD-)?(?:IQ\d_[A-Z0-9]+|Q\d_K(?:_[SMLX]{1,2})?|Q\d_\d|"
                     r"Q\d_K_XL|BF16|F16|F32|MXFP4(?:_MOE)?|NVFP4))(?=[-_.]|$)", re.IGNORECASE)
@@ -272,6 +275,8 @@ def variants(files: list[HubFile]) -> tuple[list[Variant], list[HubFile]]:
         if f in projectors:
             continue
         name = Path(f.path).name
+        if _DRAFT_ONLY.match(name):
+            continue
         split = _SPLIT.search(name)
         key = str(Path(f.path).parent / _SPLIT.sub("", name)) if split else f.path
         groups.setdefault(key, []).append(f)

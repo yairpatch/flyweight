@@ -9491,6 +9491,78 @@ void attach_split_shards(FlyweightV2Model& m) {
     detect_mtp_layer(m);
 }
 
+// qwen4exp GGUFs from llama.cpp's current converter (Qwen4-35B-A3B onward)
+// store matmuls that read the same input as one weight, rows [a | b]
+// (conversion/qwen4exp.py, _SHARED_INPUT_MERGES):
+//   hc_{attn,ffn}_down_inject = hc_*_down (low_rank rows) | hc_*_inject (hc_count rows)
+//   attn_qkv_gate             = attn_qkv (2*key_dim+value_dim rows) | attn_gate (value_dim rows)
+//   ssm_beta_alpha            = ssm_beta (v_heads rows) | ssm_alpha (v_heads rows)
+// Quantization blocks run along a row, so each half is a whole-row byte
+// range of the merged tensor. The descriptor is split back into the two the
+// plan builder names, in place, and the bytes stay where they are. Files
+// with the separate tensors (Qwen3.8-Flash-Next) pass through untouched.
+void qwen4exp_split_merged_tensors(FlyweightV2Model& m) {
+    struct Merge { const char* merged; const char* first; const char* second; };
+    static const Merge merges[] = {
+        {"hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight"},
+        {"hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight"},
+        {"attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight"},
+        {"ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight"},
+    };
+    const auto& config = m.config;
+    const std::size_t original = m.tensors.size();
+    for (std::size_t index = 0; index < original; ++index) {
+        const std::string name = m.tensors[index].name;
+        for (const auto& merge : merges) {
+            const std::string merged = merge.merged;
+            if (name.size() <= merged.size() + 1 ||
+                name.compare(name.size() - merged.size(), merged.size(), merged) != 0 ||
+                name[name.size() - merged.size() - 1] != '.')
+                continue;
+            const std::string prefix = name.substr(0, name.size() - merged.size());
+            const Tensor source = m.tensors[index];
+            if (source.shape.size() != 2)
+                throw std::runtime_error("qwen4exp merged tensor is not a matrix: " + name);
+            const std::uint64_t rows = source.shape[1];
+            std::uint64_t second_rows = 0;
+            if (merged.rfind("hc_", 0) == 0) second_rows = config.hyper_connection_count;
+            else if (merged == "attn_qkv_gate.weight") second_rows = config.ssm_inner_size;
+            else second_rows = config.ssm_time_step_rank;
+            if (!second_rows || second_rows >= rows)
+                throw std::runtime_error("qwen4exp merged tensor " + name +
+                    " has " + std::to_string(rows) + " rows, which do not hold a " +
+                    std::to_string(second_rows) + "-row second half");
+            const std::uint64_t first_rows = rows - second_rows;
+            if (merged == "ssm_beta_alpha.weight" && first_rows != second_rows)
+                throw std::runtime_error("qwen4exp " + name + " halves differ");
+            if (merged.rfind("hc_", 0) == 0 && config.hyper_connection_low_rank &&
+                first_rows != config.hyper_connection_low_rank)
+                throw std::runtime_error("qwen4exp " + name +
+                    " down half disagrees with hyper_connection.low_rank");
+            if (has_tensor(m, prefix + merge.first) || has_tensor(m, prefix + merge.second))
+                throw std::runtime_error("qwen4exp GGUF carries both " + name +
+                    " and its separate halves");
+            std::uint32_t block_elements = 0;
+            const auto row_bytes = gguf_row_bytes(source.type, source.shape[0], block_elements);
+            if (!block_elements || !row_bytes)
+                throw std::runtime_error("qwen4exp merged tensor " + name +
+                    " has a type this runtime cannot split: " + std::to_string(source.type));
+            Tensor first = source;
+            first.name = prefix + merge.first;
+            first.shape[1] = first_rows;
+            first.size = first_rows * row_bytes;
+            Tensor second = source;
+            second.name = prefix + merge.second;
+            second.shape[1] = second_rows;
+            second.offset = source.offset + first.size;
+            second.size = second_rows * row_bytes;
+            m.tensors[index] = std::move(first);
+            m.tensors.push_back(std::move(second));
+            break;
+        }
+    }
+}
+
 // Resolve every tensor the layer plan calls for, and fail on the first one
 // missing. Runs at open, which is the earliest point a misnamed tensor can be
 // caught: the loader's own gate only proves descriptors point at the right
@@ -15948,6 +16020,8 @@ int flyweight_v2_model_open(const char* path, FlyweightV2Model** out) { return g
         } else if(m->architecture=="raon1"){
             raon_adapt_gguf(*m);
             raon_validate_plan(*m);
+        } else if(m->architecture=="qwen4exp"){
+            qwen4exp_split_merged_tensors(*m);
         }
     }
     *out=m.release(); return 0; }); }
@@ -19758,7 +19832,8 @@ std::vector<std::string> raon_pretokenize(const std::string& text) {
 std::vector<std::string> gguf_pretokenize(const FlyweightV2Model& m,
                                           const std::string& text) {
     if(m.tokenizer_pre=="raon")return raon_pretokenize(text);
-    if(m.tokenizer_pre=="qwen35")return qwen35_pretokenize(text);
+    // llama.cpp gives `qwen4` the Qwen3.5 regex plus ignore_merges (below).
+    if(m.tokenizer_pre=="qwen35"||m.tokenizer_pre=="qwen4")return qwen35_pretokenize(text);
     if(m.tokenizer_pre=="k2-horizon")return k2_horizon_pretokenize(text);
     if(m.tokenizer_pre=="joyai-llm")return deepseek4_pretokenize(text);
     if(m.tokenizer_pre=="laguna")return laguna_pretokenize(text);
@@ -19802,6 +19877,7 @@ int flyweight_v2_tokenize(const FlyweightV2Model*m,const char*text,uint32_t*toke
     if(m->tokenizer_pre=="laguna"||m->tokenizer_pre=="joyai-llm"||
        m->tokenizer_pre=="llama4"||m->tokenizer_pre=="llama-bpe"||
        m->tokenizer_pre=="k2-horizon"||m->tokenizer_pre=="qwen35"||
+       m->tokenizer_pre=="qwen4"||
        m->tokenizer_pre=="qwen2"||m->tokenizer_pre=="bailingmoe2"||
        m->tokenizer_pre=="bailingmoe3"||m->tokenizer_pre=="lfm2"||
        m->tokenizer_pre=="pixtral"||m->tokenizer_pre=="raon"||
@@ -19815,8 +19891,10 @@ int flyweight_v2_tokenize(const FlyweightV2Model*m,const char*text,uint32_t*toke
         // llama.cpp's `ignore_merges`, which its llama3 family sets: a
         // pre-token that is itself a vocabulary entry is emitted whole, before
         // BPE gets the chance to assemble it some other way, which the merge
-        // table alone does not guarantee.
-        const bool ignore_merges=m->tokenizer_pre=="lfm2"||m->tokenizer_pre=="pixtral";
+        // table alone does not guarantee. Qwen4's tokenizer is
+        // tiktoken-encoded and sets it too.
+        const bool ignore_merges=m->tokenizer_pre=="lfm2"||m->tokenizer_pre=="pixtral"||
+            m->tokenizer_pre=="qwen4";
         auto flush=[&](size_t end){
             if(end<=plain)return;
             const auto segment=input.substr(plain,end-plain);

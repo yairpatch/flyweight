@@ -18,7 +18,7 @@ toolkit needed. **[Download it](#the-easy-way-download-the-app)**, or run
 | Family | Formats | Highlights |
 | --- | --- | --- |
 | Qwen 3 / 3.5 / 3.6 / 3.8, dense and MoE | GGUF; safetensors (3.5 family) | Full feature set: multi-token prediction, expert offload, image input via `mmproj` |
-| Qwen3.8-Flash-Next (`qwen4exp`) | GGUF | Hybrid DeltaNet + gated attention; image input; MTP with a draft block or `--mtp-model` |
+| Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp`) | GGUF | Hybrid DeltaNet + gated attention; image input; MTP with a draft block or `--mtp-model` |
 | DeepSeek-V4 / V4-Flash | GGUF | Its own CPU/hybrid runtime; DSpark speculative drafts via `--mtp-model`; DSML tool calls |
 | BailingMoE3 (Ling 3.0) | GGUF; safetensors | Its own runtime with per-slot snapshot prefix reuse |
 | K2-Horizon (dense, MoVA) | GGUF | Grouped norms, softplus attention gate; the MoVA value experts page through their own cache |

@@ -55,7 +55,8 @@ class NamingTests(unittest.TestCase):
         files = [models.HubFile(p, 10, "", models.quant_of(p)) for p in (
             "M-Q4_K_M-00001-of-00002.gguf", "M-Q4_K_M-00002-of-00002.gguf",
             "M-Q8_0-00001-of-00002.gguf",                     # its part 2 is missing
-            "M-Q6_K.gguf", "mmproj-F16.gguf", "mmproj-Q8_0.gguf")]
+            "M-Q6_K.gguf", "mmproj-F16.gguf", "mmproj-Q8_0.gguf",
+            "MTP/mtp-M-Q8_0.gguf")]                          # a draft block, not a model
         found, projectors = models.variants(files)
         self.assertEqual([(v.quant, len(v.files), v.size) for v in found],
                          [("Q6_K", 1, 10), ("Q4_K_M", 2, 20)])
