@@ -1233,6 +1233,32 @@ void scaled_add(
     if (index < elements) target[index] += scale * source[index];
 }
 
+// A decode layer's routing result straight into mapped host memory: the
+// selected ids and, when the CPU runs experts, their weights and the expert
+// input. Replaces three copy-engine transfers whose startup dominated the
+// route hand-off (~50 us a layer on a WDDM laptop) with stores over the bus.
+// The host reads the buffers after an event recorded behind this kernel, so
+// kernel completion orders the writes; no flag word is needed. One block.
+extern "C" __global__
+void route_publish(
+    const int* ids,
+    const float* weights,
+    const float* input,
+    int* host_ids,
+    float* host_weights,
+    float* host_input,
+    const int top_k,
+    const int hidden
+) {
+    for (int index = threadIdx.x; index < top_k; index += blockDim.x) {
+        host_ids[index] = ids[index];
+        if (host_weights) host_weights[index] = weights[index];
+    }
+    if (host_input)
+        for (int index = threadIdx.x; index < hidden; index += blockDim.x)
+            host_input[index] = input[index];
+}
+
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(// Importance-matrix capture: the column-wise sum of squared activations, which
 // is what says how much each input channel of a weight matrix actually
@@ -15717,6 +15743,116 @@ void qwen4_hc_up_mix(
         if (lane == 0) {
             const float gate = 1.0f / (1.0f + expf(-partial));
             total += gate * normed[row];
+        }
+    }
+    if (lane == 0) block_input[i] = total / (float)hc;
+}
+
+// The Q8_0 twins of qwen4_hc_down_inject and qwen4_hc_up_mix, for
+// checkpoints that store the mixers as Q8_0 (the unsloth Qwen4 GGUFs do).
+// Without them hc_pre ran a quantize and a matvec per projection (one block
+// per row; the up matvec, over a 256-wide input, kept 8 of 64 threads busy at
+// ~260 GB/s), plus the silu and the mix. Launch shapes match the bf16 kernels.
+//
+// The down projection and the inject logits read the normed streams in Q8
+// form (quantize_q8_blocks, written by the caller) through q80_q8_group, the
+// dense matvec's own group dot, so each group sums exactly as there; only the
+// order the groups add in differs, as in the bf16 kernel.
+extern "C" __global__
+void qwen4_hc_down_inject_q8(
+    const signed char* vector, const __half* vector_scales,
+    const unsigned char* down, const unsigned char* inject,
+    float* low, float* gates,
+    const int low_rank, const int hc, const int width
+) {
+    __shared__ float parts[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 2 + (warp >> 2);
+    const int part = warp & 3;
+    const int rows = low_rank + (inject ? hc : 0);
+    const int groups = width >> 5;
+    const long long row_bytes = (long long)groups * 34;
+    float partial = 0.0f;
+    if (row < rows) {
+        const unsigned char* row_weights = row < low_rank
+            ? down + (long long)row * row_bytes
+            : inject + (long long)(row - low_rank) * row_bytes;
+        for (int group = part * 32 + lane; group < groups; group += 128)
+            partial += q80_q8_group(row_weights, vector, vector_scales, group);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1)
+        partial += __shfl_down_sync(0xffffffff, partial, offset);
+    if (lane == 0) parts[warp] = partial;
+    __syncthreads();
+    if ((threadIdx.x & 127) == 0 && row < rows) {
+        const int first = warp;
+        const float value = parts[first] + parts[first + 1]
+            + parts[first + 2] + parts[first + 3];
+        if (row < low_rank) low[row] = value;
+        else gates[row - low_rank] = value;
+    }
+}
+
+// A warp per hidden index, as in qwen4_hc_up_mix. Its up rows are only
+// low_rank/32 groups (8 at low_rank 256, 272 bytes), so four lanes share a
+// group, eight values each, and the warp issues the loads of up to four
+// stream rows before reducing any of them. The activation is the float
+// silu(low / divisor) and the weights are d*q, as the reference dequantizes.
+extern "C" __global__
+void qwen4_hc_up_mix_q8(
+    const float* low, const unsigned char* up, const float* normed,
+    float* block_input, const int hc, const int hidden_size,
+    const int low_rank, const float divisor
+) {
+    extern __shared__ float activated[];
+    for (int j = threadIdx.x; j < low_rank; j += blockDim.x) {
+        const float x = low[j] / divisor;
+        activated[j] = x / (1.0f + expf(-x));
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int i = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (i >= hidden_size) return;
+    const int groups = low_rank >> 5;
+    const long long row_bytes = (long long)groups * 34;
+    float total = 0.0f;
+    for (int first = 0; first < hc; first += 4) {
+        const int count = min(4, hc - first);
+        float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int unit = lane; unit < groups * 4; unit += 32) {
+            const int group = unit >> 2;
+            const int quarter = unit & 3;
+            const float* values = activated + group * 32 + quarter * 8;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (k >= count) break;
+                const long long row = (long long)(first + k) * hidden_size + i;
+                const unsigned char* base = up + row * row_bytes + (long long)group * 34;
+                const float d = __half2float(*(const __half*)base);
+                const unsigned short* quants =
+                    (const unsigned short*)(base + 2 + quarter * 8);
+                float sum = 0.0f;
+                #pragma unroll
+                for (int pair = 0; pair < 4; ++pair) {
+                    const unsigned short bits = quants[pair];
+                    sum += (float)(signed char)(bits & 0xff) * values[2 * pair]
+                         + (float)(signed char)(bits >> 8) * values[2 * pair + 1];
+                }
+                partial[k] += sum * d;
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (k >= count) break;
+            float value = partial[k];
+            for (int offset = 16; offset > 0; offset >>= 1)
+                value += __shfl_down_sync(0xffffffff, value, offset);
+            if (lane == 0) {
+                const long long row = (long long)(first + k) * hidden_size + i;
+                const float gate = 1.0f / (1.0f + expf(-value));
+                total += gate * normed[row];
+            }
         }
     }
     if (lane == 0) block_input[i] = total / (float)hc;
