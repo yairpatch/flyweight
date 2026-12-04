@@ -429,6 +429,12 @@ struct QwenLayerPlan {
     // below touch only the shared workspace and stay slot-independent.
     std::vector<std::uint64_t> delta_graphs;
     std::vector<std::uint8_t> delta_graph_attempted;
+    // qwen4exp attention layers, around the position-dependent middle (rope,
+    // KV store, attention): the head is hc_pre and the q/k/v (and QSA indexer
+    // key) projections, the tail the output gate and projection, hc_post, the
+    // feed-forward hc_pre and the router. Per slot, like delta_graphs.
+    std::vector<std::uint64_t> attention_head_graphs, attention_tail_graphs;
+    std::vector<std::uint8_t> attention_head_attempted, attention_tail_attempted;
     // The dense SwiGLU block, same treatment. Nothing in it depends on the
     // position or the token -- only fixed weights, fixed workspace slots and
     // fixed widths -- so one capture replays for the whole sequence.
@@ -1440,6 +1446,9 @@ struct FlyweightV2QwenRuntime {
     std::uint64_t prefill_ple_nanoseconds = 0;
     std::uint8_t cpu_prefetch_checksum = 0;
     void* host_staging = nullptr;
+    // host_staging's device-side address when it is mapped (0 otherwise):
+    // route_publish writes a decode layer's routing result there.
+    std::uint64_t host_staging_device = 0;
     std::uint64_t host_staging_bytes = 0;
     std::uint32_t forward_rows_capacity = 0;
     std::uint32_t prefill_rows = 0;
@@ -2604,6 +2613,12 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
         for (auto& graph : layer.delta_graphs) flyweight_gpu_graph_destroy(graph);
         layer.delta_graphs.clear();
         layer.delta_graph_attempted.clear();
+        for (auto& graph : layer.attention_head_graphs) flyweight_gpu_graph_destroy(graph);
+        for (auto& graph : layer.attention_tail_graphs) flyweight_gpu_graph_destroy(graph);
+        layer.attention_head_graphs.clear();
+        layer.attention_tail_graphs.clear();
+        layer.attention_head_attempted.clear();
+        layer.attention_tail_attempted.clear();
         flyweight_gpu_graph_destroy(layer.dense_ffn_graph);
         layer.dense_ffn_graph = 0;
         layer.dense_ffn_graph_attempted = false;
@@ -2684,6 +2699,7 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     flyweight_gpu_stream_destroy(runtime.stream);
     runtime.device_tensors.clear();
     runtime.host_staging = nullptr;
+    runtime.host_staging_device = 0;
     runtime.expert_staging = runtime.state = runtime.workspace = 0;
     runtime.expert_cache = 0;
     runtime.expert_native_cache = 0;
@@ -22819,7 +22835,9 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                runtime->prefill_stream_bytes*FlyweightV2QwenRuntime::kStreamMirrorSlots,
                &runtime->prefill_stream_mirror)!=0)||
            (runtime->prefill_stream_scratch_bytes&&flyweight_gpu_alloc(runtime->prefill_stream_scratch_bytes,&runtime->prefill_stream_scratch)!=0)||
-           (runtime->host_staging_bytes&&flyweight_gpu_host_alloc(runtime->host_staging_bytes,&runtime->host_staging)!=0))throw std::runtime_error("failed to allocate native Qwen CUDA arenas");
+           (runtime->host_staging_bytes&&
+            flyweight_gpu_host_alloc_mapped(runtime->host_staging_bytes,&runtime->host_staging,&runtime->host_staging_device)!=0&&
+            (runtime->host_staging_device=0,flyweight_gpu_host_alloc(runtime->host_staging_bytes,&runtime->host_staging)!=0)))throw std::runtime_error("failed to allocate native Qwen CUDA arenas");
         // Sized above, with the expert cache, so this required window cannot
         // land after the cache has already taken the budget.
         if(runtime->turbo_kv_stage_bytes&&
@@ -28011,6 +28029,44 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
             q8_cached_input=0;
             return;
         }
+        // Three launches for Q8_0 mixers (quantize, qwen4_hc_down_inject_q8,
+        // qwen4_hc_up_mix_q8) where the generic chain ran seven.
+        if(env_hc_fused&&hc_low_rank%32==0&&hc_wide_size%32==0&&
+           qwen_device_type(*runtime,down_index)==8&&
+           qwen_device_type(*runtime,up_index)==8&&
+           (!has_inject||qwen_device_type(*runtime,inject_index)==8)){
+            std::uint64_t down=runtime->device_tensors[down_index];
+            std::uint64_t up=runtime->device_tensors[up_index];
+            std::uint64_t inject=has_inject?runtime->device_tensors[inject_index]:0;
+            float divisor=static_cast<float>(hc_count);
+            // The down/inject pair reads the streams in Q8 form, through the
+            // dense matvec's group dot; dense_q8 is the shared scratch, and
+            // the memo over it is dropped below.
+            int wide=hc_wide_size;
+            void*quant_args[]={const_cast<std::uint64_t*>(&hc_normed),
+                const_cast<std::uint64_t*>(&dense_q8),
+                const_cast<std::uint64_t*>(&dense_q8_scales),&wide};
+            launch_named("quantize_q8_blocks",static_cast<std::uint32_t>((wide+31)/32),1,32,quant_args);
+            void*down_args[]={const_cast<std::uint64_t*>(&dense_q8),
+                const_cast<std::uint64_t*>(&dense_q8_scales),&down,&inject,
+                const_cast<std::uint64_t*>(&hc_low),
+                const_cast<std::uint64_t*>(&hc_gates),
+                const_cast<int*>(&hc_low_rank),const_cast<int*>(&hc_count),
+                const_cast<int*>(&hc_wide_size)};
+            launch_named("qwen4_hc_down_inject_q8",
+                static_cast<std::uint32_t>((hc_low_rank+(has_inject?hc_count:0)+1)/2),
+                1,256,down_args);
+            void*up_args[]={const_cast<std::uint64_t*>(&hc_low),&up,
+                const_cast<std::uint64_t*>(&hc_normed),
+                const_cast<std::uint64_t*>(&normalized),
+                const_cast<int*>(&hc_count),const_cast<int*>(&hidden_size),
+                const_cast<int*>(&hc_low_rank),&divisor};
+            launch_named("qwen4_hc_up_mix_q8",
+                static_cast<std::uint32_t>((hidden_size+7)/8),1,256,up_args,
+                static_cast<std::uint32_t>(hc_low_rank*sizeof(float)));
+            q8_cached_input=0;
+            return;
+        }
         dense_matvec(down_index,hc_normed,hc_low,hc_wide_size,hc_low_rank);
         float divisor=static_cast<float>(hc_count);
         void*silu_args[]={const_cast<std::uint64_t*>(&hc_low),
@@ -28169,6 +28225,27 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         // The router, as one enqueue so the qwen4exp layer-front graph below
         // can carry it: a router matvec and a top-k, both on fixed workspace
         // addresses, token-invariant.
+        // The routing result reaches the host through mapped memory, written by
+        // route_publish behind the top-k, rather than three copy-engine
+        // downloads after it. Its addresses are fixed, so it rides in the
+        // layer graphs with the router. FLYWEIGHT_MAPPED_ROUTES=0 keeps the
+        // downloads for A/B.
+        static const bool env_mapped_routes=[]{const char*s=std::getenv("FLYWEIGHT_MAPPED_ROUTES");return !s||s[0]!='0';}();
+        const bool mapped_routes=env_mapped_routes&&runtime->host_staging_device!=0;
+        const bool publish_cpu_inputs=expert_policy.routed_cpu_execution_allowed();
+        auto enqueue_route_publish=[&]{
+            const auto weights_offset=device_align(top_k*sizeof(std::int32_t));
+            const auto input_offset=weights_offset+device_align(top_k*sizeof(float));
+            std::uint64_t host_ids=runtime->host_staging_device;
+            std::uint64_t host_weights=publish_cpu_inputs?host_ids+weights_offset:0;
+            std::uint64_t host_input=publish_cpu_inputs?host_ids+input_offset:0;
+            void*publish_args[]={const_cast<std::uint64_t*>(&selected_device),
+                const_cast<std::uint64_t*>(&route_weights),
+                const_cast<std::uint64_t*>(&normalized),
+                &host_ids,&host_weights,&host_input,
+                const_cast<int*>(&top_k),const_cast<int*>(&hidden_size)};
+            launch_named("route_publish",1,1,256,publish_args);
+        };
         auto enqueue_router=[&](std::size_t base){
             dense(base+1,normalized,router_logits,hidden_size,experts);
             if(qwen_sigmoid_bias_router(*runtime)){
@@ -28197,6 +28274,7 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
                 launch_named("route_topk_prior_rows",1,1,256,route_args,
                              static_cast<std::uint32_t>(2*experts*sizeof(float)));
             }else if(flyweight_gpu_route_topk(router_logits,selected_device,route_weights,experts,top_k,launch_stream)!=0)throw std::runtime_error("native Qwen routing failed");
+            if(mapped_routes)enqueue_route_publish();
         };
         // qwen4exp routed delta layers capture the whole layer front as one
         // graph: hc_pre, the delta block, hc_post, the feed-forward hc_pre and
@@ -28208,13 +28286,61 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         // CPU-expert decode. The route download and its event stay eager.
         const bool front_graph=runtime->qwen4exp&&!layer.attention
             &&!layer.dense_ffn&&graph_eligible;
+        // The attention-layer counterpart: everything but the position-
+        // dependent middle goes into two graphs (see attention_head_graphs).
+        // That middle stays eager -- its rope position, KV slot, attended
+        // length and QSA selection change every token. FLYWEIGHT_CUDA_GRAPH_
+        // ATTENTION=0 keeps the whole layer eager for A/B.
+        static const bool env_graph_attention=[]{const char*s=std::getenv("FLYWEIGHT_CUDA_GRAPH_ATTENTION");return !s||s[0]!='0';}();
+        const bool attention_graph=runtime->qwen4exp&&layer.attention
+            &&!layer.dense_ffn&&graph_eligible&&env_graph_attention;
+        // Replays this slot's graph, capturing it on first use; false when
+        // the graph is unavailable and the caller has to enqueue eagerly.
+        auto replay_or_capture=[&](std::vector<std::uint64_t>&graphs,
+                                   std::vector<std::uint8_t>&attempted,
+                                   const auto&enqueue)->bool{
+            const std::size_t slot=runtime->active_sequence;
+            if(graphs.size()<runtime->sequences.size()){
+                graphs.resize(runtime->sequences.size(),0);
+                attempted.resize(runtime->sequences.size(),0);
+            }
+            if(graphs[slot]){
+                if(flyweight_gpu_graph_launch(graphs[slot],runtime->stream)==0){
+                    ++runtime->cuda_graph_replays;return true;
+                }
+                flyweight_gpu_graph_destroy(graphs[slot]);
+                graphs[slot]=0;++runtime->cuda_graph_fallbacks;
+            }
+            if(attempted[slot])return false;
+            attempted[slot]=1;
+            if(flyweight_gpu_graph_begin(runtime->graph_stream)!=0){
+                ++runtime->cuda_graph_fallbacks;return false;
+            }
+            bool capture_enqueued=true;
+            launch_stream=runtime->graph_stream;
+            try{enqueue();}catch(...){capture_enqueued=false;}
+            launch_stream=runtime->stream;
+            std::uint64_t captured_graph=0;
+            const int capture_status=flyweight_gpu_graph_end(runtime->graph_stream,&captured_graph);
+            if(!capture_enqueued||capture_status!=0){
+                if(capture_status==0&&captured_graph)flyweight_gpu_graph_destroy(captured_graph);
+                ++runtime->cuda_graph_fallbacks;return false;
+            }
+            graphs[slot]=captured_graph;++runtime->cuda_graph_builds;
+            if(flyweight_gpu_graph_launch(graphs[slot],runtime->stream)==0){
+                ++runtime->cuda_graph_replays;return true;
+            }
+            flyweight_gpu_graph_destroy(graphs[slot]);
+            graphs[slot]=0;++runtime->cuda_graph_fallbacks;
+            return false;
+        };
         bool front_done=false;
         if(runtime->qwen4exp){
             if(layer.ple_conv!=std::numeric_limits<std::uint64_t>::max()){
                 qwen4_ple_finish(*runtime);
                 ple_block(layer);
             }
-            if(!front_graph)
+            if(!front_graph&&!attention_graph)
                 hc_pre(tensor(0),layer.hc_attn_down,layer.hc_attn_up,
                        layer.hc_attn_inject);
         }else rms(hidden,tensor(0),normalized);
@@ -28817,9 +28943,32 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
             const int kv_heads=static_cast<int>(runtime->model->config.attention_kv_heads);
             const int head_dim=static_cast<int>(runtime->model->tensors[layer.static_tensors[2]].shape[1]/kv_heads);
             const int q_size=heads*2*head_dim,kv_size=kv_heads*head_dim;
-            dense(1,normalized,first,hidden_size,q_size);
-            dense(2,normalized,second,hidden_size,kv_size);
-            dense(3,normalized,third,hidden_size,kv_size);
+            const bool qsa_layer=qwen_qsa_layer(*runtime,layer);
+            const std::uint64_t qsa_raw_key=qsa_layer
+                ?workspace_layout.qsa_query.address(runtime->workspace)+
+                 static_cast<std::uint64_t>(runtime->model->config.indexer_head_count)*
+                 runtime->model->config.indexer_key_length*sizeof(float)
+                :0;
+            auto enqueue_projections=[&]{
+                dense(1,normalized,first,hidden_size,q_size);
+                dense(2,normalized,second,hidden_size,kv_size);
+                dense(3,normalized,third,hidden_size,kv_size);
+                // The QSA indexer key reads the same normalized vector.
+                if(qsa_layer)
+                    dense_matvec(layer.indexer_k,normalized,qsa_raw_key,hidden_size,
+                                 static_cast<int>(runtime->model->config.indexer_key_length));
+            };
+            auto enqueue_head=[&]{
+                hc_pre(tensor(0),layer.hc_attn_down,layer.hc_attn_up,
+                       layer.hc_attn_inject);
+                enqueue_projections();
+            };
+            if(attention_graph&&replay_or_capture(layer.attention_head_graphs,
+                   layer.attention_head_attempted,enqueue_head)){
+                // Replay rewrote `normalized` behind the q8 memo.
+                q8_cached_input=0;
+            }else if(attention_graph)enqueue_head();
+            else enqueue_projections();
             const int rotary=static_cast<int>(runtime->model->config.rotary_dimension?runtime->model->config.rotary_dimension:head_dim);
             const int position=static_cast<int>(runtime->position);
             auto rope=qwen_rope_args(*runtime,runtime->image_spans,runtime->position);
@@ -28855,7 +29004,7 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
                 std::uint64_t ring=runtime->state+layer.qsa_ring;
                 std::uint64_t blocks=runtime->state+layer.qsa_blocks;
                 auto knorm_w=runtime->device_tensors[layer.indexer_k_norm];
-                dense_matvec(layer.indexer_k,normalized,qsa_raw,hidden_size,key_len);
+                // The indexer key projection ran with q/k/v above.
                 void*store_args[]={const_cast<std::uint64_t*>(&qsa_raw),&ring,&blocks,&knorm_w,
                     const_cast<int*>(&position),const_cast<int*>(&ratio),
                     const_cast<int*>(&key_len),const_cast<int*>(&qsa_rotary),
@@ -28899,13 +29048,27 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
                 heads,kv_heads,head_dim,tokens,capacity,first_slot,scale);
             }
             if(profile)profile_record(profile->recurrent_end);
-            std::uint64_t gated=third;int elements=heads*head_dim;
-            void*gate_args[]={&attended,&gates,&gated,&elements};
-            launch_named("qwen_attention_gate",(elements+255)/256,1,256,gate_args);
-            dense(4,gated,residual,elements,hidden_size);
-            if(runtime->qwen4exp)hc_post(residual);
-            else add(residual,hidden);
             moe_base=7;
+            auto enqueue_output=[&]{
+                std::uint64_t gated=third;int elements=heads*head_dim;
+                void*gate_args[]={&attended,&gates,&gated,&elements};
+                launch_named("qwen_attention_gate",(elements+255)/256,1,256,gate_args);
+                dense(4,gated,residual,elements,hidden_size);
+                if(runtime->qwen4exp)hc_post(residual);
+                else add(residual,hidden);
+            };
+            auto enqueue_tail=[&]{
+                enqueue_output();
+                hc_pre(tensor(moe_base),layer.hc_ffn_down,layer.hc_ffn_up,
+                       layer.hc_ffn_inject);
+                enqueue_router(moe_base);
+            };
+            if(attention_graph&&replay_or_capture(layer.attention_tail_graphs,
+                   layer.attention_tail_attempted,enqueue_tail)){
+                // The feed-forward hc_pre and the router ran in the graph.
+                front_done=true;
+                q8_cached_input=0;
+            }else enqueue_output();
         }
         // A Nemotron H block is one sublayer, merged into the stream above;
         // there is no feed-forward half behind it.
@@ -28995,11 +29158,14 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         const auto cpu_activated_offset=cpu_input_offset+device_align(hidden_size*sizeof(float));
         const auto cpu_output_offset=cpu_activated_offset+device_align(top_k*runtime->moe_intermediate*sizeof(float));
         auto*cpu_weights=reinterpret_cast<float*>(staging+cpu_weights_offset);auto*cpu_input=reinterpret_cast<float*>(staging+cpu_input_offset);auto*cpu_activated=reinterpret_cast<float*>(staging+cpu_activated_offset);auto*cpu_output=reinterpret_cast<float*>(staging+cpu_output_offset);
+        // With mapped routes the router already wrote all three (route_publish).
+        if(!mapped_routes){
         if(flyweight_gpu_download(selected_host,selected_device,top_k*sizeof(std::int32_t),runtime->stream)!=0)throw std::runtime_error("native Qwen route transfer failed");
         if(expert_policy.routed_cpu_execution_allowed()&&
            (flyweight_gpu_download(cpu_weights,route_weights,top_k*sizeof(float),runtime->stream)!=0||
             flyweight_gpu_download(cpu_input,normalized,hidden_size*sizeof(float),runtime->stream)!=0))
             throw std::runtime_error("native Qwen CPU MoE input transfer failed");
+        }
         if(flyweight_gpu_event_record(runtime->route_event,runtime->stream)!=0)throw std::runtime_error("native Qwen route event failed");
         if(profile){profile_record(profile->pre_end);profile_record(profile->shared_start);}
         const int intermediate=static_cast<int>(runtime->moe_intermediate);

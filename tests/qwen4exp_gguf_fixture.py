@@ -222,8 +222,28 @@ def pack_iq2_s(matrix: np.ndarray) -> tuple[bytes, np.ndarray]:
     return bytes(out), decoded.reshape(matrix.shape)
 
 
+GGML_Q8_0 = 8
+
+
+def pack_q8_0(matrix: np.ndarray) -> tuple[bytes, np.ndarray]:
+    """Q8_0 as ggml's quantize_row_q8_0_ref writes it: per 32 values an f16
+    scale d = max|x| / 127 and 32 int8 round(x / d). Returns the decoded
+    f16(d) * q values."""
+    values = np.ascontiguousarray(matrix, dtype=np.float32).reshape(-1, 32)
+    amax = np.abs(values).max(axis=1)
+    d = amax / 127.0
+    inverse = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
+    quants = np.clip(np.rint(values * inverse[:, None]), -127, 127).astype(np.int8)
+    scales = d.astype(np.float16)
+    out = bytearray()
+    for scale, row in zip(scales, quants):
+        out += scale.tobytes() + row.tobytes()
+    decoded = scales.astype(np.float32)[:, None] * quants.astype(np.float32)
+    return bytes(out), decoded.reshape(matrix.shape)
+
+
 _PACKERS = {GGML_Q2_0: pack_q2_0, GGML_IQ4_NL: pack_iq4_nl, GGML_BF16: pack_bf16,
-            GGML_IQ2_S: pack_iq2_s}
+            GGML_IQ2_S: pack_iq2_s, GGML_Q8_0: pack_q8_0}
 
 
 def _u32_array(values) -> bytes:

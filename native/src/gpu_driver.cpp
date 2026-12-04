@@ -105,6 +105,7 @@ struct CudaApi {
     CUresult (*cuMemFree)(CUdeviceptr) = nullptr;
     CUresult (*cuMemHostAlloc)(void**, size_t, unsigned int) = nullptr;
     CUresult (*cuMemFreeHost)(void*) = nullptr;
+    CUresult (*cuMemHostGetDevicePointer)(CUdeviceptr*, void*, unsigned int) = nullptr;
     CUresult (*cuMemHostRegister)(void*, size_t, unsigned int) = nullptr;
     CUresult (*cuMemHostUnregister)(void*) = nullptr;
     CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream) = nullptr;
@@ -446,6 +447,7 @@ bool load_cuda_apis() {
     ok &= load_symbol(cuda, "cuMemFree_v2", g_api.cuMemFree);
     ok &= load_symbol(cuda, "cuMemHostAlloc", g_api.cuMemHostAlloc);
     ok &= load_symbol(cuda, "cuMemFreeHost", g_api.cuMemFreeHost);
+    load_symbol(cuda, "cuMemHostGetDevicePointer_v2", g_api.cuMemHostGetDevicePointer);
     // Optional: DMA page-ins straight from a registered mmap (not fatal if absent).
     load_symbol(cuda, "cuMemHostRegister_v2", g_api.cuMemHostRegister);
     load_symbol(cuda, "cuMemHostUnregister", g_api.cuMemHostUnregister);
@@ -608,6 +610,7 @@ bool load_hip_apis() {
     if (!load_symbol(hip, "hipHostMalloc", g_api.cuMemHostAlloc))
         ok &= load_symbol(hip, "hipHostAlloc", g_api.cuMemHostAlloc);
     ok &= load_symbol(hip, "hipHostFree", g_api.cuMemFreeHost);
+    load_symbol(hip, "hipHostGetDevicePointer", g_api.cuMemHostGetDevicePointer);
     load_symbol(hip, "hipHostRegister", g_api.cuMemHostRegister);
     load_symbol(hip, "hipHostUnregister", g_api.cuMemHostUnregister);
     ok &= load_symbol(hip, "hipStreamSynchronize", g_api.cuStreamSynchronize);
@@ -2256,6 +2259,30 @@ extern "C" int flyweight_gpu_host_alloc(std::uint64_t bytes, void** pointer) {
     if (pointer == nullptr || bytes == 0 || !driver_ready()) return -1;
     return g_api.cuMemHostAlloc(pointer, static_cast<size_t>(bytes), 0) == 0
         ? 0 : -2;
+}
+
+// Pinned host memory the device can also address: kernels write it directly
+// over the bus, with no copy-engine transfer, and the host reads it once an
+// event recorded after the writing kernel has completed. `device` is the
+// address a kernel uses. Not on the CPU backend, which has no separate device.
+extern "C" int flyweight_gpu_host_alloc_mapped(
+    std::uint64_t bytes, void** pointer, std::uint64_t* device
+) {
+    if (flyweight_backend_is_cpu()) return -1;
+    if (pointer == nullptr || device == nullptr || bytes == 0 || !driver_ready()
+        || g_api.cuMemHostGetDevicePointer == nullptr) return -1;
+    void* host = nullptr;
+    if (g_api.cuMemHostAlloc(&host, static_cast<size_t>(bytes),
+                             0x01 /* portable */ | 0x02 /* device-mapped */) != 0
+        || host == nullptr) return -2;
+    CUdeviceptr address = 0;
+    if (g_api.cuMemHostGetDevicePointer(&address, host, 0) != 0 || address == 0) {
+        g_api.cuMemFreeHost(host);
+        return -3;
+    }
+    *pointer = host;
+    *device = static_cast<std::uint64_t>(address);
+    return 0;
 }
 
 extern "C" int flyweight_gpu_host_free(void* pointer) {

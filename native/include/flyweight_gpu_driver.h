@@ -236,6 +236,8 @@ FLYWEIGHT_API int flyweight_gpu_alloc(std::uint64_t bytes, std::uint64_t* pointe
 FLYWEIGHT_API int flyweight_gpu_free(std::uint64_t pointer);
 FLYWEIGHT_API int flyweight_gpu_host_alloc(std::uint64_t bytes, void** pointer);
 FLYWEIGHT_API int flyweight_gpu_host_free(void* pointer);
+FLYWEIGHT_API int flyweight_gpu_host_alloc_mapped(
+    std::uint64_t bytes, void** pointer, std::uint64_t* device);
 FLYWEIGHT_API int flyweight_gpu_host_register(const void* pointer, std::uint64_t bytes);
 FLYWEIGHT_API int flyweight_gpu_host_unregister(const void* pointer);
 FLYWEIGHT_API int flyweight_gpu_upload(
