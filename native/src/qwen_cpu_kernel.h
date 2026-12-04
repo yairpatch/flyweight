@@ -313,6 +313,21 @@ void qwen_iq3xxs_fold_rows_vnni512(
 void qwen_iq4xs_fold_rows_vnni512(
     const std::uint8_t* packed, int elements, std::uint64_t row0, int rows,
     std::int16_t* weights, float* scales);
+// Q6_K: d * scale * (q-32), multiplier 1. The UD-Q6_K qwen4exp expert stacks.
+void qwen_q6k_fold_rows_vnni512(
+    const std::uint8_t* packed, int elements, std::uint64_t row0, int rows,
+    std::int16_t* weights, float* scales);
+// Q5_K: d * sc * q - dmin * m. The integer sc * q folds (scale d); the
+// dmin * m offsets come back per 32 values in `mins` (elements / 32 per row)
+// for qwen_q5k_min_correction_vnni512 against qwen_i16_sums32_vnni512's sums.
+void qwen_q5k_fold_rows_vnni512(
+    const std::uint8_t* packed, int elements, std::uint64_t row0, int rows,
+    std::int16_t* weights, float* scales, float* mins);
+void qwen_i16_sums32_vnni512(
+    const std::int16_t* activations, const float* block_scales, int elements, float* sums);
+void qwen_q5k_min_correction_vnni512(
+    const float* mins, int rows, const float* const* sums, int count, int elements,
+    float* out);
 
 // int16 rows path (AVX512-VNNI, dpwssd): weights are the codebook's integer
 // codes recovered exactly from the float decode (one float scale per 256),

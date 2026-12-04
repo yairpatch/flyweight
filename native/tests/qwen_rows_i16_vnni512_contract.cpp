@@ -187,6 +187,178 @@ int main() {
                     i16_us, f32_us, f32_us / i16_us);
         if (worst_code > 1e-3 || worst_value > 1e-6 || largest > 4096) ++failures;
     }
+    // Q6_K direct fold (qwen_q6k_fold_rows_vnni512): its d sits at the end of
+    // the block, so it has its own harness. Every block's first scale is
+    // -128 and its first code 0 (q - 32 = -32), so the 4096 worst case the
+    // overflow bound rests on is in every block.
+    {
+        const std::uint64_t row_bytes = static_cast<std::uint64_t>(kBlocks) * kQ6KBlockSize;
+        std::vector<std::uint8_t> packed(row_bytes * kRows);
+        for (auto& byte : packed) byte = static_cast<std::uint8_t>(generator());
+        for (int row = 0; row < kRows; ++row)
+            for (int block = 0; block < kBlocks; ++block) {
+                auto* base = packed.data() + row * row_bytes + block * kQ6KBlockSize;
+                base[0] &= 0xf0;          // ql low nibble of value 0
+                base[128] &= 0xfc;        // its two high bits
+                base[192] = 0x80;         // scale -128
+                const std::uint16_t mantissa = static_cast<std::uint16_t>(generator() & 0x3ff);
+                const std::uint16_t exponent = static_cast<std::uint16_t>((14 + (generator() & 1)) << 10);
+                const std::uint16_t sign = static_cast<std::uint16_t>((generator() & 7) == 0 ? 0x8000 : 0);
+                const std::uint16_t bits = static_cast<std::uint16_t>(sign | exponent | mantissa);
+                std::memcpy(base + 208, &bits, 2);
+            }
+        std::vector<std::int16_t> folded(static_cast<std::size_t>(kRows) * kElements);
+        std::vector<float> scales(kRows * kBlocks);
+        qwen_q6k_fold_rows_vnni512(packed.data(), kElements, 0, kRows, folded.data(), scales.data());
+        double worst_value = 0; int largest = 0;
+        for (int row = 0; row < kRows; ++row)
+            for (int index = 0; index < kElements; ++index) {
+                const double back = static_cast<double>(folded[row * kElements + index]) *
+                                    scales[row * kBlocks + index / 256];
+                const double reference = qwen_q6_value(packed.data() + row * row_bytes,
+                                                       static_cast<std::uint64_t>(index));
+                worst_value = std::max(worst_value, std::fabs(back - reference) / (std::fabs(reference) + 1e-30));
+                largest = std::max(largest, std::abs(static_cast<int>(folded[row * kElements + index])));
+            }
+        std::vector<float> out(static_cast<std::size_t>(kRows) * kTokens);
+        qwen_i16_gemm_k256_vnni512(folded.data(), scales.data(), kRows, act.data(), act_scales.data(),
+                                   kTokens, kElements, out.data());
+        double worst_tight = 0, worst_loose = 0;
+        for (int row = 0; row < kRows; ++row)
+            for (int t = 0; t < kTokens; ++t) {
+                double exact = 0, magnitude = 0;
+                for (int index = 0; index < kElements; ++index) {
+                    const int block = index / 256;
+                    const double w = static_cast<double>(folded[row * kElements + index]) * scales[row * kBlocks + block];
+                    const double x = static_cast<double>(i16[t * kElements + index]) * act_scales_store[t * kBlocks + block];
+                    exact += w * x; magnitude += std::fabs(w * x);
+                }
+                const float kernel = out[row * kTokens + t];
+                const float floating = qwen_quant_dot_avx2(packed.data(), 14, act_f32[t], kElements, row);
+                const double tight = std::fabs(kernel - exact) / (magnitude + 1e-6);
+                const double loose = std::fabs(kernel - floating) / (magnitude + 1e-6);
+                worst_tight = std::max(worst_tight, tight);
+                worst_loose = std::max(worst_loose, loose);
+                if (tight > 2e-5 || loose > 2e-4) {
+                    std::printf("q6k row %d token %d: kernel %.6f exact %.6f float %.6f\n",
+                                row, t, kernel, exact, floating);
+                    ++failures;
+                }
+            }
+        std::vector<float> dq(static_cast<std::size_t>(kRows) * kElements), ref(out.size());
+        const int reps = 300;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < reps; ++rep) {
+            qwen_q6k_fold_rows_vnni512(packed.data(), kElements, 0, kRows, folded.data(), scales.data());
+            qwen_i16_gemm_k256_vnni512(folded.data(), scales.data(), kRows, act.data(), act_scales.data(),
+                                       kTokens, kElements, out.data());
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < reps; ++rep) {
+            for (int row = 0; row < kRows; ++row)
+                qwen_dequant_row_avx2(packed.data(), 14, kElements, row, dq.data() + row * kElements);
+            qwen_f32_gemm_rows_avx512(dq.data(), kRows, act_f32.data(), kTokens, kElements, ref.data());
+        }
+        auto t2 = std::chrono::steady_clock::now();
+        const double i16_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / reps;
+        const double f32_us = std::chrono::duration<double, std::micro>(t2 - t1).count() / reps;
+        std::printf("q6k     direct fold, largest |code| %d, value rel %.1e, gemm vs exact %.1e, "
+                    "vs float %.1e; fold+i16 %.1f us vs dequant+f32 %.1f us (%.2fx)\n",
+                    largest, worst_value, worst_tight, worst_loose, i16_us, f32_us, f32_us / i16_us);
+        if (worst_value > 1e-6 || largest != 4096) ++failures;
+    }
+    // Q5_K: sc * q folds (block scale d), dmin * m comes back per 32 values
+    // and is subtracted after the GEMM against the activations' per-32 sums.
+    {
+        constexpr int kGroups = kElements / 32;
+        const std::uint64_t row_bytes = static_cast<std::uint64_t>(kBlocks) * kQ5KBlockSize;
+        std::vector<std::uint8_t> packed(row_bytes * kRows);
+        for (auto& byte : packed) byte = static_cast<std::uint8_t>(generator());
+        for (int row = 0; row < kRows; ++row)
+            for (int block = 0; block < kBlocks; ++block) {
+                auto* base = packed.data() + row * row_bytes + block * kQ5KBlockSize;
+                for (int which = 0; which < 2; ++which) {  // d, dmin in [2^-6, 2^-4)
+                    const std::uint16_t mantissa = static_cast<std::uint16_t>(generator() & 0x3ff);
+                    const std::uint16_t exponent = static_cast<std::uint16_t>((9 + (generator() & 1)) << 10);
+                    const std::uint16_t bits = static_cast<std::uint16_t>(exponent | mantissa);
+                    std::memcpy(base + 2 * which, &bits, 2);
+                }
+            }
+        std::vector<std::int16_t> folded(static_cast<std::size_t>(kRows) * kElements);
+        std::vector<float> scales(kRows * kBlocks), mins(kRows * kGroups);
+        qwen_q5k_fold_rows_vnni512(packed.data(), kElements, 0, kRows, folded.data(),
+                                   scales.data(), mins.data());
+        double worst_value = 0; int largest = 0;
+        for (int row = 0; row < kRows; ++row)
+            for (int index = 0; index < kElements; ++index) {
+                const double back =
+                    static_cast<double>(folded[row * kElements + index]) * scales[row * kBlocks + index / 256] -
+                    mins[row * kGroups + index / 32];
+                const double reference = qwen_q5_value(packed.data() + row * row_bytes,
+                                                       static_cast<std::uint64_t>(index));
+                // Against the block's largest weight: d*sc*q - dmin*m cancels.
+                const double span = static_cast<double>(scales[row * kBlocks + index / 256]) * 63 * 31;
+                worst_value = std::max(worst_value, std::fabs(back - reference) / span);
+                largest = std::max(largest, std::abs(static_cast<int>(folded[row * kElements + index])));
+            }
+        std::vector<float> sums_store(static_cast<std::size_t>(kTokens) * kGroups);
+        std::vector<const float*> sums(kTokens);
+        for (int t = 0; t < kTokens; ++t) {
+            qwen_i16_sums32_vnni512(act[t], act_scales[t], kElements, sums_store.data() + t * kGroups);
+            sums[t] = sums_store.data() + t * kGroups;
+        }
+        std::vector<float> out(static_cast<std::size_t>(kRows) * kTokens);
+        qwen_i16_gemm_k256_vnni512(folded.data(), scales.data(), kRows, act.data(), act_scales.data(),
+                                   kTokens, kElements, out.data());
+        qwen_q5k_min_correction_vnni512(mins.data(), kRows, sums.data(), kTokens, kElements, out.data());
+        double worst_tight = 0, worst_loose = 0;
+        for (int row = 0; row < kRows; ++row)
+            for (int t = 0; t < kTokens; ++t) {
+                double exact = 0, magnitude = 0;
+                for (int index = 0; index < kElements; ++index) {
+                    const double w = static_cast<double>(folded[row * kElements + index]) *
+                                         scales[row * kBlocks + index / 256] -
+                                     mins[row * kGroups + index / 32];
+                    const double x = static_cast<double>(i16[t * kElements + index]) *
+                                     act_scales_store[t * kBlocks + index / 256];
+                    exact += w * x; magnitude += std::fabs(w * x);
+                }
+                const float kernel = out[row * kTokens + t];
+                const float floating = qwen_quant_dot_avx2(packed.data(), 13, act_f32[t], kElements, row);
+                const double tight = std::fabs(kernel - exact) / (magnitude + 1e-6);
+                const double loose = std::fabs(kernel - floating) / (magnitude + 1e-6);
+                worst_tight = std::max(worst_tight, tight);
+                worst_loose = std::max(worst_loose, loose);
+                if (tight > 2e-5 || loose > 2e-4) {
+                    std::printf("q5k row %d token %d: kernel %.6f exact %.6f float %.6f\n",
+                                row, t, kernel, exact, floating);
+                    ++failures;
+                }
+            }
+        std::vector<float> dq(static_cast<std::size_t>(kRows) * kElements), ref(out.size());
+        const int reps = 300;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < reps; ++rep) {
+            qwen_q5k_fold_rows_vnni512(packed.data(), kElements, 0, kRows, folded.data(),
+                                       scales.data(), mins.data());
+            qwen_i16_gemm_k256_vnni512(folded.data(), scales.data(), kRows, act.data(), act_scales.data(),
+                                       kTokens, kElements, out.data());
+            qwen_q5k_min_correction_vnni512(mins.data(), kRows, sums.data(), kTokens, kElements, out.data());
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < reps; ++rep) {
+            for (int row = 0; row < kRows; ++row)
+                qwen_dequant_row_avx2(packed.data(), 13, kElements, row, dq.data() + row * kElements);
+            qwen_f32_gemm_rows_avx512(dq.data(), kRows, act_f32.data(), kTokens, kElements, ref.data());
+        }
+        auto t2 = std::chrono::steady_clock::now();
+        const double i16_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / reps;
+        const double f32_us = std::chrono::duration<double, std::micro>(t2 - t1).count() / reps;
+        std::printf("q5k     direct fold, largest |code| %d, value err %.1e of span, gemm vs exact %.1e, "
+                    "vs float %.1e; fold+i16+mins %.1f us vs dequant+f32 %.1f us (%.2fx)\n",
+                    largest, worst_value, worst_tight, worst_loose, i16_us, f32_us, f32_us / i16_us);
+        if (worst_value > 1e-6 || largest > 1953) ++failures;
+    }
     if (failures) { std::printf("qwen_rows_i16_vnni512_contract: %d failures\n", failures); return 1; }
     std::printf("qwen_rows_i16_vnni512_contract: ok\n");
     return 0;
