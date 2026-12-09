@@ -1007,6 +1007,23 @@ struct FlyweightV2QwenRuntime {
     // token; null when unavailable, which keeps the mapping path.
     std::shared_ptr<flyweight::v2::PleReader> ple_reader;
     bool ple_reader_tried = false;
+    // The next prompt chunk's n-gram rows, gathered on a worker while the
+    // current chunk runs (qwen4_stage_ple_embed_rows). next_* is the request
+    // the prompt driver leaves for that call to start.
+    struct PlePrefetch {
+        std::thread worker;
+        std::vector<float> gathered;
+        std::vector<float> uploaded;
+        std::vector<std::uint32_t> tokens;
+        std::vector<std::uint32_t> tail;
+        std::exception_ptr error;
+        std::shared_ptr<flyweight::v2::PleReader> reader;
+        bool reader_tried = false;
+        const std::uint32_t* next_tokens = nullptr;
+        int next_count = 0;
+        std::uint64_t hits = 0;
+        ~PlePrefetch() { if (worker.joinable()) worker.join(); }
+    } ple_prefetch;
     // A decode token's rows are issued at the embedding and collected before
     // the first PLE layer; this is the workspace they then upload to.
     bool ple_pending = false;
@@ -1215,6 +1232,37 @@ struct FlyweightV2QwenRuntime {
     // small to lend from re-prepares without it.
     flyweight::v2::workspace::QwenRowsWorkspaceLayout prefill_workspace_layout;
     std::uint32_t base_rows_capacity = 0;
+    // Checkpoints the prompt chunk in flight takes inside itself: after
+    // chunk row `row`, into snapshot buffer `device`. Set by the prompt
+    // driver around qwen_prefill_rows; the rows forward splits its core
+    // sub-spans at these rows and copies each layer's state out there.
+    struct ChunkCheckpoint { int row; std::uint64_t device; };
+    std::vector<ChunkCheckpoint> chunk_checkpoints;
+    // The wide tier of the lend: a prompt chunk of wide_chunk_min_rows or
+    // more runs as ONE chunk of up to wide_chunk_rows, every routed expert on
+    // the card. A layer's experts are sent once per chunk, so a 14.7K-token
+    // prompt in four chunks moved 112 GB of them and in one chunk 25 GB; and
+    // with no CPU expert share the read no longer follows the CPU's thermal
+    // state (the hybrid fell from 1,800 to 1,000 tok/s on a hot laptop).
+    // What it needs beyond the workspace -- a stream arena of two whole
+    // layers and the expert-GEMM scratch at that row count -- is far more
+    // than the base allocation should carry for decode's sake, so all of it
+    // is carved from the lent cache tail, for the length of the chunk.
+    // Zero rows: no wide tier (not qwen4exp, no stream, or too small a cache).
+    std::uint32_t wide_chunk_rows = 0;
+    std::uint32_t wide_chunk_min_rows = 0;
+    flyweight::v2::workspace::QwenRowsWorkspaceLayout wide_chunk_layout;
+    std::size_t wide_chunk_slots = 0;
+    std::uint64_t wide_chunk_arena_offset = 0;
+    std::uint64_t wide_chunk_arena_bytes = 0;
+    std::uint64_t wide_chunk_scratch_offset = 0;
+    std::uint64_t wide_chunk_scratch_span = 0;
+    void* wide_chunk_mirror = nullptr;
+    bool wide_chunk_disabled = false;
+    // Whether the lend in force is the wide tier, and the row count the
+    // base stream scratch was sized for.
+    bool prefill_lend_wide = false;
+    std::uint32_t prefill_stream_scratch_rows = 0;
     bool prefill_lend = false;
     bool prefill_lend_disabled = false;
     bool prefill_lend_retry = false;
@@ -2581,6 +2629,12 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     runtime.prefill_stream_bytes = 0;
     if (runtime.prefill_stream_mirror) flyweight_gpu_host_free(runtime.prefill_stream_mirror);
     runtime.prefill_stream_mirror = nullptr;
+    if (runtime.wide_chunk_mirror) flyweight_gpu_host_free(runtime.wide_chunk_mirror);
+    runtime.wide_chunk_mirror = nullptr;
+    runtime.wide_chunk_rows = 0;
+    runtime.wide_chunk_slots = 0;
+    runtime.wide_chunk_layout = {};
+    runtime.prefill_lend_wide = false;
     flyweight_gpu_free(runtime.prefill_stream_scratch);
     runtime.prefill_stream_scratch = 0;
     runtime.prefill_stream_scratch_bytes = 0;
@@ -7882,18 +7936,18 @@ void qwen4_stage_ple_embed(
     qwen4_ple_finish(runtime);
 }
 
-// Rows form: the whole chunk's n-gram gathers, one upload. In-chunk history
-// comes from the chunk itself; the boundary rows read the sequence tail from
-// processed_tokens, which at this point holds exactly the tokens BEFORE the
-// chunk (qwen_prefill_rows appends after the forward). Same EOS segmentation
-// as the single-token stager.
-void qwen4_stage_ple_embed_rows(
-    FlyweightV2QwenRuntime& runtime, const std::uint32_t* tokens, int count,
-    std::uint64_t destination
+// The host half of the rows form: every n-gram row of `count` tokens, decoded
+// to float. `history` is the sequence just before the chunk (its last two
+// tokens are all the hashes reach). Touches nothing in the runtime but the
+// reader it is handed, so the prefetch worker below can run it beside a
+// chunk's forward.
+static void qwen4_ple_gather_rows_host(
+    const FlyweightV2QwenRuntime& runtime, flyweight::v2::PleReader* reader,
+    const std::uint32_t* tokens, int count,
+    const std::vector<std::uint32_t>& history, std::vector<float>& gathered
 ) {
     const auto& config = runtime.model->config;
     const std::uint64_t eos = config.ple_eos_token_id;
-    const auto& history = runtime.processed_tokens;
     const auto& multipliers = config.ple_multipliers;
     const std::uint32_t heads_per = config.ple_heads_per_ngram;
     const std::uint32_t head_count = (config.ple_ngram_size - 1) * heads_per;
@@ -7902,7 +7956,6 @@ void qwen4_stage_ple_embed_rows(
     const std::uint64_t row_bytes = qwen4_ple_row_bytes(table.type, row_width);
     const auto* source = tensor_data(*runtime.model, table);
     const std::uint64_t rows_total = table.shape[1];
-    static thread_local std::vector<float> gathered;
     gathered.resize(static_cast<std::size_t>(count) * head_count * row_width);
     auto back = [&](int position, int shift) -> std::uint64_t {
         // Token `shift` places before chunk position `position`, stopping at
@@ -7939,8 +7992,23 @@ void qwen4_stage_ple_embed_rows(
             rows[static_cast<std::size_t>(position) * head_count + head] = row;
         }
     }
-    qwen4_ple_finish(runtime);  // a decode ticket still in flight goes first
-    if (auto* reader = qwen4_ple_reader(runtime)) {
+    // A chunk's worth goes through the bulk read (FLYWEIGHT_PLE_BULK_THREADS,
+    // default 48, 0 keeps the tickets): 14.7K tokens are 235K rows, 0.9 s by
+    // ticket at 16 reads in flight.
+    static const int bulk_threads = [] {
+        const char* setting = std::getenv("FLYWEIGHT_PLE_BULK_THREADS");
+        return setting ? std::max(0, std::min(std::atoi(setting), 256)) : 48;
+    }();
+    if (reader && bulk_threads > 0 && rows.size() >= 2048) {
+        auto* out = gathered.data();
+        const auto type = table.type;
+        if (!reader->read_bulk(rows.data(), rows.size(), bulk_threads,
+                [&](std::size_t index, const std::uint8_t* raw) {
+                    qwen4_ple_decode_row(type, row_width, raw,
+                        out + index * row_width);
+                }))
+            throw std::runtime_error("native qwen4exp PLE direct read failed");
+    } else if (reader) {
         constexpr int kTicket = flyweight::v2::PleReader::kCapacity;
         for (std::size_t first = 0; first < rows.size(); first += kTicket) {
             const int batch = static_cast<int>(
@@ -7958,9 +8026,127 @@ void qwen4_stage_ple_embed_rows(
                 source + rows[index] * row_bytes,
                 gathered.data() + index * row_width);
     }
-    if (flyweight_gpu_upload(destination, gathered.data(),
-            gathered.size() * sizeof(float), runtime.stream) != 0)
+}
+
+// The prefetch worker's own reader: the runtime's is a one-ticket device that
+// a decode step of another slot may issue on between two chunks of a prompt.
+// No row cache -- a prompt's rows are read once.
+static flyweight::v2::PleReader* qwen4_ple_prefetch_reader(
+    FlyweightV2QwenRuntime& runtime
+) {
+    auto& prefetch = runtime.ple_prefetch;
+    if (prefetch.reader_tried) return prefetch.reader.get();
+    prefetch.reader_tried = true;
+    const char* setting = std::getenv("FLYWEIGHT_PLE_DIRECT");
+    if (setting && setting[0] == '0') return nullptr;
+    const auto& table = runtime.model->tensors[runtime.ple_table];
+    const auto* address = tensor_data(*runtime.model, table);
+    const FlyweightV2Model* owner = nullptr;
+    auto holds = [&](const FlyweightV2Model& model) {
+        return model.data && address >= model.data
+            && address + table.size <= model.data + model.size;
+    };
+    if (holds(*runtime.model)) owner = runtime.model;
+    for (const auto& shard : runtime.model->shards)
+        if (!owner && shard && holds(*shard)) owner = shard.get();
+    if (!owner || owner->path.empty()) return nullptr;
+    const std::uint64_t row_bytes = qwen4_ple_row_bytes(
+        table.type, runtime.model->config.per_layer_embedding_size);
+    auto reader = std::make_shared<flyweight::v2::PleReader>();
+    if (!reader->open(owner->path,
+            static_cast<std::uint64_t>(address - owner->data), row_bytes,
+            table.shape[1], 0))
+        return nullptr;
+    prefetch.reader = std::move(reader);
+    return prefetch.reader.get();
+}
+
+// Rows form: the whole chunk's n-gram gathers, one upload. In-chunk history
+// comes from the chunk itself; the boundary rows read the sequence tail from
+// processed_tokens, which at this point holds exactly the tokens BEFORE the
+// chunk (qwen_prefill_rows appends after the forward). Same EOS segmentation
+// as the single-token stager.
+//
+// The gather is host work the compute stream cannot start a chunk without
+// (0.57 s of a 4096-row chunk's 2.6 s on Qwen4-35B-A3B Q6_K, the card idle
+// throughout), so the chunk after this one is gathered on a worker while
+// this one runs: the prompt driver names it in ple_prefetch.next_*, and this
+// call starts it once its own rows are in hand. A prefetch is used only when
+// its tokens and its two-token tail are exactly this chunk's; anything else
+// (a cancelled prompt, another slot's chunk in between) gathers here as
+// before. FLYWEIGHT_PLE_PREFETCH=0 turns it off.
+void qwen4_stage_ple_embed_rows(
+    FlyweightV2QwenRuntime& runtime, const std::uint32_t* tokens, int count,
+    std::uint64_t destination
+) {
+    const auto& config = runtime.model->config;
+    const std::uint32_t head_count =
+        (config.ple_ngram_size - 1) * config.ple_heads_per_ngram;
+    const std::uint64_t row_width = config.per_layer_embedding_size;
+    auto& prefetch = runtime.ple_prefetch;
+    const auto& history = runtime.processed_tokens;
+    // The last two tokens before position `chunk_count` of `chunk`.
+    auto tail_of = [](const std::vector<std::uint32_t>& before,
+                      const std::uint32_t* chunk, int chunk_count) {
+        std::vector<std::uint32_t> tail;
+        for (int back = 2; back >= 1; --back) {
+            const int at = chunk_count - back;
+            if (at >= 0) tail.push_back(chunk[at]);
+            else if (before.size() >= static_cast<std::size_t>(-at))
+                tail.push_back(before[before.size() + at]);
+        }
+        return tail;
+    };
+    const std::vector<std::uint32_t> tail = tail_of(history, nullptr, 0);
+    static thread_local std::vector<float> gathered_here;
+    const std::vector<float>* gathered = nullptr;
+    if (prefetch.worker.joinable()) {
+        prefetch.worker.join();
+        const bool usable = !prefetch.error
+            && prefetch.tokens.size() >= static_cast<std::size_t>(count)
+            && prefetch.tail == tail
+            && std::equal(tokens, tokens + count, prefetch.tokens.begin());
+        prefetch.error = nullptr;
+        if (usable) {
+            // The worker's next gather must not write the buffer this
+            // chunk's upload still reads.
+            prefetch.uploaded.swap(prefetch.gathered);
+            gathered = &prefetch.uploaded;
+            ++prefetch.hits;
+        }
+    }
+    if (!gathered) {
+        qwen4_ple_finish(runtime);  // a decode ticket still in flight goes first
+        qwen4_ple_gather_rows_host(runtime, qwen4_ple_reader(runtime), tokens,
+            count, history, gathered_here);
+        gathered = &gathered_here;
+    }
+    const std::size_t floats =
+        static_cast<std::size_t>(count) * head_count * row_width;
+    if (flyweight_gpu_upload(destination, gathered->data(),
+            floats * sizeof(float), runtime.stream) != 0)
         throw std::runtime_error("native qwen4exp PLE rows staging failed");
+    static const bool prefetch_enabled = [] {
+        const char* setting = std::getenv("FLYWEIGHT_PLE_PREFETCH");
+        return !setting || setting[0] != '0';
+    }();
+    const std::uint32_t* next_tokens = prefetch.next_tokens;
+    const int next_count = prefetch.next_count;
+    prefetch.next_tokens = nullptr;
+    prefetch.next_count = 0;
+    if (!prefetch_enabled || !next_tokens || next_count <= 0) return;
+    prefetch.tokens.assign(next_tokens, next_tokens + next_count);
+    prefetch.tail = tail_of(history, tokens, count);
+    auto* reader = qwen4_ple_prefetch_reader(runtime);
+    prefetch.worker = std::thread([&runtime, &prefetch, reader] {
+        try {
+            qwen4_ple_gather_rows_host(runtime, reader, prefetch.tokens.data(),
+                static_cast<int>(prefetch.tokens.size()), prefetch.tail,
+                prefetch.gathered);
+        } catch (...) {
+            prefetch.error = std::current_exception();
+        }
+    });
 }
 
 // NVFP4 checkpoints carry an optional per-expert f32 scale tensor alongside each
@@ -20734,6 +20920,10 @@ static std::string qwen_cuda_corpus(){
         std::string(flyweight::v2::qwen_cuda_source)+flyweight::v2::qwen_native_cuda_source+
         flyweight::v2::diffusion_cuda_source;
 }
+static bool qwen_layer_streams_whole(
+    const FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& plan,
+    std::uint64_t* stride);
+
 static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guarded([&]{
     if(!runtime)throw std::runtime_error("invalid Qwen runtime handle");
     // Before anything reads weights in bulk: the hashed n-gram table is not
@@ -21131,6 +21321,8 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         if(runtime->prefill_rows_cap&&runtime->prefill_rows>runtime->prefill_rows_cap)
             runtime->prefill_rows=runtime->prefill_rows_cap;
         runtime->forward_rows_capacity=std::max<std::uint32_t>(runtime->prefill_rows,9);
+        // `rows` stays the ordinary chunk; the wide tier (below) raises
+        // forward_rows_capacity past it.
         const std::uint64_t rows=runtime->forward_rows_capacity;
         // FLYWEIGHT_PREFILL_CORE_ROWS=S: sub-spans of S rows, a multiple of
         // the DeltaNet chunk so chunk boundaries stay where the whole-chunk
@@ -21207,9 +21399,42 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             runtime->prefill_workspace_layout={};
             runtime->base_rows_capacity=static_cast<std::uint32_t>(rows);
         }
+        // The wide tier's candidacy: FLYWEIGHT_PREFILL_WIDE_ROWS (default
+        // 16384, 0 turns it off) and FLYWEIGHT_PREFILL_WIDE_MIN_ROWS (default
+        // 8192: under that the CPU-expert hybrid is as fast or faster on a
+        // cool machine -- 5K tokens 1,617 against 1,495 tok/s, 9K 1,776
+        // against 1,933 -- and its chunks fit the ordinary lend). Confirmed
+        // further down, once the stream and the cache are sized; an explicit
+        // FLYWEIGHT_PREFILL_ROWS is one chunk size and keeps it off.
+        runtime->wide_chunk_rows=0;
+        runtime->wide_chunk_slots=0;
+        runtime->wide_chunk_layout={};
+        runtime->wide_chunk_min_rows=0;
+        if(runtime->prefill_lend&&!runtime->wide_chunk_disabled&&
+           runtime->prefill_core_rows&&!runtime->prefill_rows_cap&&
+           !std::getenv("FLYWEIGHT_PREFILL_ROWS")){
+            const char*wide_env=std::getenv("FLYWEIGHT_PREFILL_WIDE_ROWS");
+            const char*min_env=std::getenv("FLYWEIGHT_PREFILL_WIDE_MIN_ROWS");
+            std::uint64_t wide=wide_env
+                ?static_cast<std::uint64_t>(std::max(0L,std::strtol(wide_env,nullptr,10)))
+                :std::uint64_t{16384};
+            // Whole sub-spans, and within one prompt.
+            wide=std::min<std::uint64_t>(wide,runtime->options.context_limit);
+            wide=wide/runtime->prefill_core_rows*runtime->prefill_core_rows;
+            std::uint64_t minimum=min_env
+                ?static_cast<std::uint64_t>(std::max(1L,std::strtol(min_env,nullptr,10)))
+                :std::uint64_t{8192};
+            minimum=std::max<std::uint64_t>(minimum,rows+1);
+            if(wide>rows&&wide>=minimum){
+                runtime->wide_chunk_rows=static_cast<std::uint32_t>(wide);
+                runtime->wide_chunk_min_rows=static_cast<std::uint32_t>(minimum);
+                runtime->wide_chunk_layout=rows_layout(wide,runtime->prefill_core_rows);
+                runtime->forward_rows_capacity=runtime->wide_chunk_rows;
+            }
+        }
         runtime->rows_host_layout=
             flyweight::v2::workspace::qwen_rows_host(
-                rows,hidden,top_k,runtime->moe_intermediate);
+                runtime->forward_rows_capacity,hidden,top_k,runtime->moe_intermediate);
         runtime->decode_host_layout=
             flyweight::v2::workspace::qwen_decode_host(
                 hidden,top_k,runtime->moe_intermediate);
@@ -22326,11 +22551,10 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             runtime->prefill_stream_bytes=
                 static_cast<std::uint64_t>(stream_request)*1024ull*1024;
         else stream_auto=false;
-        if(runtime->prefill_stream_bytes){
-            // Expert-GEMM scratch, sized for the widest span. The offset
-            // derivation in qwen_forward_rows walks these regions in exactly
-            // this order; the two must not drift.
-            const std::uint64_t stream_rows=runtime->forward_rows_capacity;
+        // Expert-GEMM scratch for one span of `stream_rows` rows. The offset
+        // derivation in qwen_forward_rows walks these regions in exactly
+        // this order; the two must not drift.
+        auto stream_scratch_span=[&](std::uint64_t stream_rows){
             const std::uint64_t stream_hidden=
                 runtime->model->config.hidden_size;
             const std::uint64_t stream_inter=runtime->moe_intermediate;
@@ -22365,8 +22589,42 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             span+=device_align(stream_padded*sizeof(std::int32_t));
             span+=device_align(stream_routes*sizeof(std::int32_t));
             span+=device_align(stream_routes*sizeof(float));
+            return span;
+        };
+        runtime->prefill_stream_scratch_rows=std::max<std::uint32_t>(runtime->prefill_rows,9);
+        if(runtime->prefill_stream_bytes){
+            const std::uint64_t span=
+                stream_scratch_span(runtime->prefill_stream_scratch_rows);
             runtime->prefill_stream_scratch_span=span;
             runtime->prefill_stream_scratch_bytes=2*span;
+        }
+        // The wide tier runs its experts through the stream and nothing
+        // else: it needs the stream on, the prefill policy that feeds it,
+        // and every layer's experts in a form the staged GEMMs take.
+        if(runtime->wide_chunk_rows){
+            const auto prefill_policy=qwen_expert_policy(*runtime,
+                flyweight::v2::ExpertExecutionPhase::prefill);
+            bool ok=runtime->prefill_stream_bytes!=0&&
+                ((prefill_policy.is_hybrid()&&runtime->options.hybrid_prefill_cpu!=0)||
+                 !prefill_policy.routed_gpu_execution_allowed());
+            std::uint64_t layer_bytes=0;
+            for(const auto&layer:runtime->layers){
+                if(!ok)break;
+                if(layer.dense_ffn)continue;
+                std::uint64_t stride=0;
+                if(!qwen_layer_streams_whole(*runtime,layer,&stride)){ok=false;break;}
+                layer_bytes=std::max(layer_bytes,
+                    stride*runtime->model->config.expert_count);
+            }
+            if(ok&&layer_bytes){
+                runtime->wide_chunk_arena_bytes=2*device_align(layer_bytes);
+                runtime->wide_chunk_scratch_span=
+                    stream_scratch_span(runtime->wide_chunk_rows);
+            }else{
+                runtime->wide_chunk_rows=0;
+                runtime->wide_chunk_layout={};
+                runtime->forward_rows_capacity=runtime->prefill_stream_scratch_rows;
+            }
         }
         // MoVA scratch and slot geometry. One value expert is the slot unit;
         // the device workspace carries the routing buffers, pointer tables
@@ -23042,7 +23300,40 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     "[flyweight] prefill lends %zu of %zu expert slots (%llu MiB) for "
                     "%u-row chunks\n",runtime->prefill_lend_slots,slots,
                     static_cast<unsigned long long>(need*runtime->expert_slot_bytes/(1024ull*1024)),
-                    runtime->forward_rows_capacity);
+                    runtime->prefill_stream_scratch_rows);
+            }
+        }
+        if(runtime->wide_chunk_rows){
+            // Workspace, then the two-layer arena, then both spans' scratch,
+            // under the same 85% ceiling; and the arena's pinned mirror (one
+            // slot: a slice is reused two layers on, long after its upload).
+            const auto slots=runtime->expert_slots.size();
+            runtime->wide_chunk_arena_offset=
+                device_align(runtime->wide_chunk_layout.bytes);
+            runtime->wide_chunk_scratch_offset=
+                runtime->wide_chunk_arena_offset+runtime->wide_chunk_arena_bytes;
+            const std::uint64_t total=runtime->wide_chunk_scratch_offset+
+                2*runtime->wide_chunk_scratch_span;
+            const auto need=runtime->expert_slot_bytes
+                ?(total+runtime->expert_slot_bytes-1)/runtime->expert_slot_bytes:0;
+            const bool fits=runtime->prefill_lend_slots&&need&&need*100<=slots*85;
+            if(fits&&!runtime->wide_chunk_mirror&&
+               flyweight_gpu_host_alloc(runtime->wide_chunk_arena_bytes,
+                                        &runtime->wide_chunk_mirror)!=0)
+                runtime->wide_chunk_mirror=nullptr;
+            if(fits&&runtime->wide_chunk_mirror){
+                runtime->wide_chunk_slots=static_cast<std::size_t>(need);
+                std::fprintf(stderr,
+                    "[flyweight] prompt chunks of %u rows and up run as one chunk of up "
+                    "to %u with every expert on the GPU, lending %zu of %zu expert "
+                    "slots (%llu MiB)\n",runtime->wide_chunk_min_rows,
+                    runtime->wide_chunk_rows,runtime->wide_chunk_slots,slots,
+                    static_cast<unsigned long long>(need*runtime->expert_slot_bytes/(1024ull*1024)));
+            }else{
+                runtime->wide_chunk_rows=0;
+                runtime->wide_chunk_slots=0;
+                runtime->wide_chunk_layout={};
+                runtime->forward_rows_capacity=runtime->prefill_stream_scratch_rows;
             }
         }
         // qwen4exp's 2048-row workspace is about twice the 1024-row one. When
@@ -25660,10 +25951,18 @@ static int apply_expert_router_policy(std::int32_t* selected, float* weights,
 
 // Copy every DeltaNet layer's conv+recurrent state between the live state
 // arena and a prefill snapshot buffer (packed sequentially in layer order).
+//
+// `only_layer` >= 0 copies that one layer's share and leaves the rest of the
+// buffer alone: a checkpoint inside a prompt chunk is taken layer by layer,
+// each right after the layer's core has consumed the checkpoint's last row
+// and before any later row touches the state (see chunk_checkpoints).
 void qwen_prefill_snapshot_copy(
-    FlyweightV2QwenRuntime& runtime, std::uint64_t snapshot, bool restore
+    FlyweightV2QwenRuntime& runtime, std::uint64_t snapshot, bool restore,
+    int only_layer = -1
 ) {
+    int layer_index=-1;
     auto launch_copy=[&](std::uint64_t source,std::uint64_t destination,std::uint64_t bytes){
+        if(only_layer>=0&&layer_index!=only_layer)return;
         const int elements=static_cast<int>(bytes/sizeof(float));
         void*args[]={&source,&destination,const_cast<int*>(&elements)};
         if(flyweight_gpu_launch_named("qwen_copy_vector",(static_cast<std::uint32_t>(elements)+255)/256,1,256,0,runtime.stream,args)!=0)
@@ -25671,6 +25970,7 @@ void qwen_prefill_snapshot_copy(
     };
     std::uint64_t cursor=snapshot;
     for(const auto&layer:runtime.layers){
+        ++layer_index;
         // qwen4exp: the PLE conv ring is recurrent state exactly like the
         // DeltaNet conv and must ride every checkpoint/restore with it.
         if(layer.ple_conv!=std::numeric_limits<std::uint64_t>::max()){
@@ -26024,17 +26324,63 @@ int qwen_nvfp4_prefill_tc_rows(const FlyweightV2QwenRuntime& runtime) {
     return runtime.fp4_tensor_cores ? 16 : 0;
 }
 
+// Whether every routed expert of `plan` can be staged ahead of its routing
+// and run by the staged GEMMs: each role in a format a batched kernel takes,
+// and no per-expert scale outside NVFP4 (the other GEMMs have no seam for
+// one). `stride` receives the aligned bytes of one expert's three matrices.
+static bool qwen_layer_streams_whole(
+    const FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& plan,
+    std::uint64_t* stride
+) {
+    const int experts = static_cast<int>(runtime.model->config.expert_count);
+    if (experts <= 0 || runtime.nemotron || plan.dense_ffn) return false;
+    if (plan.expert_count && static_cast<int>(plan.expert_count) != experts)
+        return false;
+    const int hidden = static_cast<int>(runtime.model->config.hidden_size);
+    const int intermediate = static_cast<int>(runtime.moe_intermediate);
+    const int in_size[3] = {hidden, hidden, intermediate};
+    std::uint64_t triple = 0;
+    bool all_nvfp4 = true;
+    for (int role = 0; role < 3; ++role) {
+        if (plan.expert_tensors[role] >= runtime.model->tensors.size()) return false;
+        const auto& tensor = runtime.model->tensors[plan.expert_tensors[role]];
+        if (tensor.type == 40) {
+            if (flyweight_gpu_kernel_available("nvfp4_matmul_rows") == 0) return false;
+        } else {
+            all_nvfp4 = false;
+            const auto* format = flyweight::v2::qwen_format(tensor.type);
+            if (!format) return false;
+            const bool mmq = format->matmul_q8_mmq && runtime.int8_tensor_cores &&
+                (in_size[role] & 255) == 0;
+            if (!mmq && !(format->matmul_rows != nullptr &&
+                    format->matmul_rows_grid != flyweight::v2::RowsMatmulGrid::per_token))
+                return false;
+        }
+        triple += tensor.size / static_cast<std::uint64_t>(experts);
+    }
+    if (!triple) return false;
+    if (!all_nvfp4)
+        for (int expert = 0; expert < experts; ++expert)
+            if (qwen_expert_role_scale(runtime, plan.expert_gate_scale, expert) != 1.0f ||
+                qwen_expert_role_scale(runtime, plan.expert_up_scale, expert) != 1.0f ||
+                qwen_expert_role_scale(runtime, plan.expert_down_scale, expert) != 1.0f)
+                return false;
+    if (stride) *stride = device_align(triple);
+    return true;
+}
+
 // Hand the expert cache's last prefill_lend_slots slots to a prompt chunk's
 // rows workspace. Their experts leave the cache: every structure that maps an
 // expert to a slot is rebuilt from expert_slots (residency here, the route
 // prior mask by the refresh, the GPU tables per routing pass), and uploads
 // that may still be landing in the slots ride the prefetch stream.
-static void qwen_lend_expert_cache_tail(FlyweightV2QwenRuntime& runtime) {
+static void qwen_lend_expert_cache_tail(FlyweightV2QwenRuntime& runtime, bool wide) {
     if (runtime.prefetch_stream &&
         flyweight_gpu_stream_sync(runtime.prefetch_stream) != 0)
         throw std::runtime_error("native Qwen prefill lend fence failed");
     const auto slots = runtime.expert_slots.size();
-    const auto first = slots - runtime.prefill_lend_slots;
+    const auto first = slots -
+        (wide ? runtime.wide_chunk_slots : runtime.prefill_lend_slots);
     for (std::size_t index = first; index < slots; ++index) {
         auto& slot = runtime.expert_slots[index];
         if (slot.valid) {
@@ -26047,17 +26393,21 @@ static void qwen_lend_expert_cache_tail(FlyweightV2QwenRuntime& runtime) {
     runtime.prefill_lend_base =
         runtime.expert_cache + static_cast<std::uint64_t>(first) * runtime.expert_slot_bytes;
     runtime.prefill_lend_active = true;
+    runtime.prefill_lend_wide = wide;
     qwen_route_prior_refresh(runtime);
 }
 // The lent slots return empty; admission and the prompt's seed refill them.
 struct QwenPrefillLend {
     FlyweightV2QwenRuntime& runtime;
     bool active;
-    QwenPrefillLend(FlyweightV2QwenRuntime& value, bool lend)
-        : runtime(value), active(lend) { if (active) qwen_lend_expert_cache_tail(runtime); }
+    QwenPrefillLend(FlyweightV2QwenRuntime& value, bool lend, bool wide)
+        : runtime(value), active(lend) {
+        if (active) qwen_lend_expert_cache_tail(runtime, wide);
+    }
     ~QwenPrefillLend() {
         if (!active) return;
         runtime.prefill_lend_active = false;
+        runtime.prefill_lend_wide = false;
         runtime.prefill_lend_base = 0;
     }
     QwenPrefillLend(const QwenPrefillLend&) = delete;
@@ -31491,9 +31841,19 @@ static int qwen_prompt_begin(FlyweightV2QwenRuntime* runtime,
         // chunks cost ~11% of a 2048-token prefill against 1024-token ones.
         // Only prompts at least two chunks long snap; shorter ones keep the
         // dense uniform spread (their chunks are short whatever the plan).
-        const std::uint64_t grid=
-            runtime->prefill_rows>1&&prompt_count>=2ull*runtime->prefill_rows
-                ?runtime->prefill_rows:1;
+        //
+        // A chunk that takes its checkpoints inside itself (qwen4exp core
+        // sub-spans; see qwen_prefill_unit) is not shortened by a target,
+        // but a target off the sub-span grid still ends a sub-span early,
+        // and one under 512 rows leaves the chunked DeltaNet recurrence. So
+        // those snap to the sub-span size instead.
+        const bool inside_chunk=runtime->qwen4exp&&runtime->prefill_core_rows>0&&
+            runtime->prefill_rows>runtime->prefill_core_rows;
+        const std::uint64_t grid=inside_chunk
+            ?(prompt_count>=2ull*runtime->prefill_core_rows
+                ?runtime->prefill_core_rows:1)
+            :(runtime->prefill_rows>1&&prompt_count>=2ull*runtime->prefill_rows
+                ?runtime->prefill_rows:1);
         auto snap=[&](std::uint64_t pos){
             if(pos<=pin||grid==1)return pos;
             const std::uint64_t beyond=pos-pin;
@@ -31607,15 +31967,76 @@ static int qwen_prefill_unit(FlyweightV2QwenRuntime* runtime, const uint32_t* pr
     // (it read 1024 tokens past the prompt -> "input token out of range").
     if(runtime->prefill_rows>1&&prompt_count>1&&
        index+3<=prompt_count&&!runtime->cancelled){
-        uint64_t rows=std::min<uint64_t>(runtime->prefill_rows,prompt_count-1-index);
+        // A long remainder goes as one wide chunk (see wide_chunk_rows).
+        auto chunk_rows=[&](uint64_t remaining){
+            const uint64_t cap=runtime->wide_chunk_slots&&
+                remaining>=runtime->wide_chunk_min_rows
+                    ?runtime->wide_chunk_rows:runtime->prefill_rows;
+            return std::min<uint64_t>(cap,remaining);
+        };
+        uint64_t rows=chunk_rows(prompt_count-1-index);
         // Stop the chunk exactly at the next checkpoint target so checkpoints
         // land at precise positions instead of only at chunk boundaries (a
         // 1024-row chunk would otherwise overshoot an early divergence point).
-        if(plan.next_target<plan.targets.size()){
-            const uint64_t target=plan.targets[plan.next_target];
-            if(target>index&&target-index<rows)rows=target-index;
+        //
+        // Where the chunk's core runs in sub-spans (qwen4exp), a target
+        // inside the chunk is taken there instead: the forward ends a
+        // sub-span at the target and copies each layer's state out before
+        // the next sub-span runs, so the chunk keeps its length. A layer's
+        // routed experts are sent to the card once per chunk, and a
+        // 14.7K-token prompt cut in four at its checkpoints sent 112 GB of
+        // them against 25 GB as one chunk. FLYWEIGHT_CHUNK_CHECKPOINTS=0
+        // restores the cut.
+        static const bool chunk_checkpoints_enabled=[]{
+            const char*setting=std::getenv("FLYWEIGHT_CHUNK_CHECKPOINTS");
+            return !setting||setting[0]!='0';
+        }();
+        struct ChunkCheckpointScope{
+            FlyweightV2QwenRuntime&runtime;
+            ~ChunkCheckpointScope(){runtime.chunk_checkpoints.clear();}
+        } chunk_checkpoint_scope{*runtime};
+        runtime->chunk_checkpoints.clear();
+        const bool inside_chunk=chunk_checkpoints_enabled&&runtime->qwen4exp&&
+            runtime->prefill_core_rows>0&&rows>runtime->prefill_core_rows;
+        for(std::size_t next=plan.next_target;next<plan.targets.size();++next){
+            const uint64_t target=plan.targets[next];
+            if(target<=index||target-index>=rows)break;
+            if(!inside_chunk){rows=target-index;break;}
+            auto&slot=runtime->prefill_snapshots[next];
+            // The buffer is rewritten layer by layer from here on.
+            slot.valid=false;
+            runtime->chunk_checkpoints.push_back(
+                {static_cast<int>(target-index),slot.device});
+        }
+        // Name the chunk after this one for the n-gram prefetch. An
+        // over-estimate is fine (a checkpoint target may cut the next chunk
+        // short): a row depends only on tokens at or before it, so the
+        // prefetch is used by prefix.
+        runtime->ple_prefetch.next_tokens=nullptr;
+        runtime->ple_prefetch.next_count=0;
+        if(runtime->qwen4exp&&index+rows+3<=prompt_count){
+            runtime->ple_prefetch.next_tokens=prompt+index+rows;
+            runtime->ple_prefetch.next_count=static_cast<int>(
+                chunk_rows(prompt_count-1-(index+rows)));
         }
         qwen_prefill_rows(*runtime,prompt+index,static_cast<int>(rows));
+        runtime->ple_prefetch.next_tokens=nullptr;
+        runtime->ple_prefetch.next_count=0;
+        // The checkpoints taken inside the chunk hold their state already;
+        // qwen_prompt_checkpoints below would copy the chunk's END state
+        // over them, so they are named and passed here.
+        for(std::size_t taken=0;taken<runtime->chunk_checkpoints.size();++taken){
+            const uint64_t target=plan.targets[plan.next_target];
+            auto&slot=runtime->prefill_snapshots[plan.next_target];
+            slot.tokens.assign(prompt,prompt+target);
+            slot.image_spans=qwen_spans_before(runtime->image_spans,target);
+            slot.last_output=0;
+            slot.last_output_greedy=false;
+            slot.valid=true;
+            slot.clock=++runtime->prefill_snapshot_clock;
+            ++plan.next_target;
+        }
+        runtime->chunk_checkpoints.clear();
         if(std::getenv("FLYWEIGHT_PREFILL_LAUNCHES"))qwen_prefill_launch_report();
         if(qwen_timeline_enabled())qwen_timeline_report(runtime->stream);
         index+=rows;

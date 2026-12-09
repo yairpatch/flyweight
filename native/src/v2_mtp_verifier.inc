@@ -137,12 +137,18 @@ inline void qwen_timeline_report(std::uint64_t stream){
     flyweight_gpu_stream_sync(stream);
     double busy=0,gaps=0,big_gaps=0;std::size_t big=0;
     std::map<std::string,double> by_name;
+    // Idle time by the pair of kernels around it: what the stream was not
+    // running is only nameable by its neighbours (copies, event waits and
+    // host pacing all land here).
+    std::map<std::string,std::pair<double,std::size_t>> gap_pairs;
     for(std::size_t i=0;i<t.size();++i){
         float ms=0.0f;
         if(flyweight_gpu_event_elapsed(t[i].start,t[i].stop,&ms)==0){busy+=ms;by_name[t[i].name]+=ms;}
         if(i){float gap=0.0f;
             if(flyweight_gpu_event_elapsed(t[i-1].stop,t[i].start,&gap)==0&&gap>0){
-                gaps+=gap;if(gap>0.02f){big_gaps+=gap;++big;}}}
+                gaps+=gap;if(gap>0.02f){big_gaps+=gap;++big;
+                    auto&pair=gap_pairs[std::string(t[i-1].name)+" -> "+t[i].name];
+                    pair.first+=gap;++pair.second;}}}
     }
     float wall=0.0f;flyweight_gpu_event_elapsed(t.front().start,t.back().stop,&wall);
     // Host time between chunks: this report runs right after the chunk's
@@ -165,6 +171,12 @@ inline void qwen_timeline_report(std::uint64_t stream){
     }();
     for(std::size_t i=0;i<ordered.size()&&i<shown;++i)
         std::fprintf(stderr,"[timeline]   %-34s %7.2f ms\n",ordered[i].first.c_str(),ordered[i].second);
+    std::vector<std::pair<std::string,std::pair<double,std::size_t>>> idle(
+        gap_pairs.begin(),gap_pairs.end());
+    std::sort(idle.begin(),idle.end(),[](const auto&a,const auto&b){return a.second.first>b.second.first;});
+    for(std::size_t i=0;i<idle.size()&&i<std::min<std::size_t>(shown,16);++i)
+        std::fprintf(stderr,"[timeline]   gap %-62s %7.2f ms in %zu\n",
+            idle[i].first.c_str(),idle[i].second.first,idle[i].second.second);
     t.clear();
 }
 // Launch tally for FLYWEIGHT_PREFILL_LAUNCHES; see the `launch` lambda below.
@@ -237,6 +249,30 @@ inline int qwen_host_ffn_batch_threshold(){
 // live from the next pass on (qwen_verify_target_rows orders that pass behind
 // the uploads). The ring holds a pass's worth; once full, misses go unadmitted
 // until the next pass.
+// Copies whole layers of expert triples (experts in id order, three roles
+// each) into the pinned stream mirror. A plain function, not a lambda: MSVC
+// rejects an OpenMP clause that names a lambda's enclosing local.
+static void qwen_stream_pack_roles(
+    unsigned char*mirror,std::uint64_t stride,const unsigned char*const source[3],
+    const std::uint64_t offset[3],const std::uint64_t bytes[3],std::int64_t tasks,
+    int threads,bool non_temporal){
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic,4) num_threads(threads)
+#endif
+    for(std::int64_t task=0;task<tasks;++task){
+        const auto expert=static_cast<std::uint64_t>(task/3);
+        const int role=static_cast<int>(task%3);
+        auto*destination=mirror+expert*stride+offset[role];
+        const auto*from=source[role]+expert*bytes[role];
+        if(non_temporal&&
+           (reinterpret_cast<std::uintptr_t>(destination)&63u)==0&&
+           (bytes[role]&63u)==0)
+            qwen_stream_copy_avx512(destination,from,bytes[role]);
+        else std::memcpy(destination,from,bytes[role]);
+    }
+    (void)threads;
+}
+
 static bool qwen_verify_stage_admission(
     FlyweightV2QwenRuntime& runtime, QwenLayerPlan& layer,
     std::uint32_t layer_number, int expert, int layer_experts
@@ -311,8 +347,11 @@ void qwen_forward_rows(
     // and the shared expert's output buffer for the installed span.
     bool span_local=false;
     std::uint64_t shexp_out=0;
+    const bool lend_wide=runtime.prefill_lend_active&&runtime.prefill_lend_wide;
     if(rows<=0||rows>static_cast<int>(runtime.forward_rows_capacity)||
-       (!runtime.prefill_lend_active&&rows>static_cast<int>(runtime.base_rows_capacity)))
+       (!runtime.prefill_lend_active&&rows>static_cast<int>(runtime.base_rows_capacity))||
+       (runtime.prefill_lend_active&&!lend_wide&&
+        rows>static_cast<int>(runtime.prefill_stream_scratch_rows)))
         throw std::runtime_error("native Qwen rows forward batch exceeds the prepared capacity");
     if(runtime.cancelled)throw std::runtime_error("native Qwen runtime is cancelled");
     const int hidden_size=static_cast<int>(runtime.model->config.hidden_size);
@@ -393,13 +432,34 @@ void qwen_forward_rows(
     // A lent chunk (QwenPrefillLend) runs in the expert cache's tail with the
     // chunk-sized layout; everything else in the base workspace.
     const auto&workspace_layout=runtime.prefill_lend_active
-        ?runtime.prefill_workspace_layout:runtime.rows_workspace_layout;
+        ?(lend_wide?runtime.wide_chunk_layout:runtime.prefill_workspace_layout)
+        :runtime.rows_workspace_layout;
     const std::uint64_t rows_workspace=runtime.prefill_lend_active
         ?runtime.prefill_lend_base:runtime.workspace;
     const auto&host_layout=runtime.rows_host_layout;
     const std::uint64_t rows_workspace_bytes=runtime.prefill_lend_active
-        ?static_cast<std::uint64_t>(runtime.prefill_lend_slots)*runtime.expert_slot_bytes
+        ?static_cast<std::uint64_t>(lend_wide?runtime.wide_chunk_slots
+                                             :runtime.prefill_lend_slots)*runtime.expert_slot_bytes
         :runtime.workspace_bytes;
+    // The expert stream of this chunk: the base arena, or under the wide
+    // lend the two-layer arena, its one-slot mirror and the wide scratch,
+    // all in the lent cache tail behind the workspace.
+    const std::uint64_t stream_arena=lend_wide
+        ?runtime.prefill_lend_base+runtime.wide_chunk_arena_offset
+        :runtime.prefill_stream_arena;
+    const std::uint64_t stream_arena_bytes=lend_wide
+        ?runtime.wide_chunk_arena_bytes:runtime.prefill_stream_bytes;
+    void*const stream_mirror=lend_wide
+        ?runtime.wide_chunk_mirror:runtime.prefill_stream_mirror;
+    const int stream_mirror_slots=lend_wide
+        ?1:FlyweightV2QwenRuntime::kStreamMirrorSlots;
+    const std::uint64_t stream_scratch_base=lend_wide
+        ?runtime.prefill_lend_base+runtime.wide_chunk_scratch_offset
+        :runtime.prefill_stream_scratch;
+    const std::uint64_t stream_scratch_span=lend_wide
+        ?runtime.wide_chunk_scratch_span:runtime.prefill_stream_scratch_span;
+    const std::uint64_t stream_scratch_rows=lend_wide
+        ?runtime.wide_chunk_rows:runtime.prefill_stream_scratch_rows;
     if(workspace_layout.bytes>rows_workspace_bytes)
         throw std::runtime_error("native Qwen rows forward workspace is too small");
     if(host_layout.bytes>runtime.host_staging_bytes)
@@ -478,7 +538,9 @@ void qwen_forward_rows(
             if(flyweight_gpu_launch_named(name,gx,gy,bx,shared,runtime.stream,args)!=0)
                 throw std::runtime_error(std::string("native Qwen rows forward CUDA kernel failed: ")+name);
             flyweight_gpu_event_record(stop,runtime.stream);
-            t.push_back(QwenTimelineEntry{name,start,stop});
+            // Interned: many callers pass a temporary string's c_str().
+            static std::set<std::string> names;
+            t.push_back(QwenTimelineEntry{names.emplace(name).first->c_str(),start,stop});
             return;
         }
         if(flyweight_gpu_launch_named(name,gx,gy,bx,shared,runtime.stream,args)!=0)
@@ -1263,7 +1325,11 @@ void qwen_forward_rows(
         std::int64_t layer=-1;
         std::vector<StreamGroup> groups;
         std::vector<std::int32_t> group_of;
-    } staged_layer;
+    };
+    // One record per arena slice (layer parity): staging layer L+1 ahead of
+    // its routing must not displace layer L's record while the other half
+    // has yet to reach layer L.
+    StagedLayer staged_layers[2];
     // The leader half's pack+upload runs on a worker while the engine thread
     // sweeps its CPU experts; the GEMM enqueue joins it first. Disabled by
     // FLYWEIGHT_STREAM_WORKER=0 (inline pack, for A/B).
@@ -1278,11 +1344,197 @@ void qwen_forward_rows(
     }();
     std::thread stream_worker;
     std::exception_ptr stream_worker_error;
+    // An exception between the worker's start and its join (the CPU sweep
+    // refusing a shape, a cancelled prompt) must unwind as an error, not
+    // terminate the process from the thread's destructor.
+    struct StreamWorkerJoin{
+        std::thread&thread;
+        ~StreamWorkerJoin(){if(thread.joinable())thread.join();}
+    } stream_worker_join{stream_worker};
     const int stream_slice_count=2;
     const std::uint64_t stream_slice_bytes=
-        runtime.prefill_stream_bytes/static_cast<std::uint64_t>(stream_slice_count)
+        stream_arena_bytes/static_cast<std::uint64_t>(stream_slice_count)
         /flyweight::v2::workspace::kDeviceAlignment
         *flyweight::v2::workspace::kDeviceAlignment;
+    // Stream-ahead: when one arena slice holds every routed expert of a
+    // layer, the staged set no longer depends on the routes, so the upload
+    // does not have to wait for them. Layer L+1's experts go out in id order
+    // as soon as layer L's expert phase has run on the host, and ride the
+    // prefetch stream under layer L's GEMMs and layer L+1's core; the
+    // reactive path staged after routing and left the compute stream idle
+    // for the whole pack and copy (about 1.5 s of a 4096-row chunk on
+    // Qwen4-35B-A3B Q6_K). Below kAheadMinRows a chunk routes to too few
+    // experts for a whole layer's upload to pay. FLYWEIGHT_STREAM_AHEAD=0
+    // keeps the reactive staging for A/B.
+    static const bool stream_ahead_enabled=[]{
+        const char*setting=std::getenv("FLYWEIGHT_STREAM_AHEAD");
+        return !setting||setting[0]!='0';
+    }();
+    static const int stream_ahead_min_rows=[]{
+        const char*setting=std::getenv("FLYWEIGHT_STREAM_AHEAD_MIN_ROWS");
+        const int value=setting?std::atoi(setting):1024;
+        return std::max(1,value);
+    }();
+    static const int stream_ahead_threads=[]{
+        const char*setting=std::getenv("FLYWEIGHT_STREAM_AHEAD_THREADS");
+        const int value=setting?std::atoi(setting):8;
+        return std::max(1,std::min(value,32));
+    }();
+    struct AheadWorker{
+        std::thread thread;
+        std::exception_ptr error;
+        // The layer whose upload_ready fence the compute stream still owes.
+        std::int64_t layer=-1;
+        ~AheadWorker(){if(thread.joinable())thread.join();}
+    } ahead;
+    auto stream_role_supported=[&](const QwenLayerPlan&plan,int role,int in_size){
+        const auto type=runtime.model->tensors[plan.expert_tensors[role]].type;
+        if(type==40)
+            return flyweight_gpu_kernel_available("nvfp4_matmul_rows")!=0;
+        const auto*format=flyweight::v2::qwen_format(type);
+        if(!format)return false;
+        if(format->matmul_q8_mmq&&runtime.int8_tensor_cores&&(in_size&255)==0)
+            return true;
+        return format->matmul_rows!=nullptr&&
+            format->matmul_rows_grid!=flyweight::v2::RowsMatmulGrid::per_token;
+    };
+    auto stage_ahead=[&](std::uint32_t layer_number){
+        if(!stream_ahead_enabled||runtime.nemotron||!stream_slice_bytes||
+           !stream_mirror||experts<=0||
+           total_rows<stream_ahead_min_rows||
+           expert_phase!=flyweight::v2::ExpertExecutionPhase::prefill||
+           !(expert_policy.hybrid_prefill_cpu||
+             !expert_policy.routed_gpu_execution_allowed())||
+           layer_number>=runtime.layers.size()||ahead.thread.joinable())
+            return;
+        const int slice=static_cast<int>(layer_number&1u);
+        auto&record=staged_layers[slice];
+        if(record.layer==static_cast<std::int64_t>(layer_number))return;
+        const auto&plan=runtime.layers[layer_number];
+        if(plan.dense_ffn)return;
+        if(plan.expert_count&&static_cast<int>(plan.expert_count)!=experts)return;
+        for(int role=0;role<3;++role)
+            if(plan.expert_tensors[role]>=runtime.model->tensors.size())return;
+        if(!stream_role_supported(plan,0,hidden_size)||
+           !stream_role_supported(plan,1,hidden_size)||
+           !stream_role_supported(plan,2,intermediate))return;
+        std::uint64_t role_bytes[3],role_offset[3],triple_bytes=0;
+        const unsigned char*role_source[3];
+        bool all_nvfp4=true;
+        for(int role=0;role<3;++role){
+            const auto&tensor=runtime.model->tensors[plan.expert_tensors[role]];
+            role_bytes[role]=tensor.size/experts;
+            role_offset[role]=triple_bytes;
+            triple_bytes+=role_bytes[role];
+            role_source[role]=tensor_data(*runtime.model,tensor);
+            all_nvfp4=all_nvfp4&&tensor.type==40;
+        }
+        const auto stride=device_align(triple_bytes);
+        const auto total=static_cast<std::uint64_t>(experts)*stride;
+        if(!triple_bytes||total>stream_slice_bytes)return;
+        // The GEMM kernels of every other format have no seam for a
+        // per-expert scale; a layer that carries one stays reactive, where
+        // its scaled experts fall to the CPU.
+        if(!all_nvfp4)
+            for(int expert=0;expert<experts;++expert)
+                if(qwen_expert_role_scale(runtime,plan.expert_gate_scale,expert)!=1.0f||
+                   qwen_expert_role_scale(runtime,plan.expert_up_scale,expert)!=1.0f||
+                   qwen_expert_role_scale(runtime,plan.expert_down_scale,expert)!=1.0f)
+                    return;
+        const std::uint64_t slice_base=stream_arena+
+            static_cast<std::uint64_t>(slice)*stream_slice_bytes;
+        const auto upload_ready=slice
+            ?runtime.stream_upload_event_pipeline:runtime.stream_upload_event;
+        const auto consumed=slice
+            ?runtime.stream_consumed_event_pipeline:runtime.stream_consumed_event;
+        // The slice's last readers are the GEMMs of the layer two back.
+        if(flyweight_gpu_stream_wait_event(runtime.prefetch_stream,consumed)!=0)
+            throw std::runtime_error(
+                "native Qwen prefill expert stream fence failed");
+        record.groups.clear();
+        record.groups.reserve(static_cast<std::size_t>(experts));
+        record.group_of.resize(static_cast<std::size_t>(experts));
+        for(int expert=0;expert<experts;++expert){
+            record.group_of[expert]=expert;
+            record.groups.push_back(
+                {expert,slice_base+static_cast<std::uint64_t>(expert)*stride,0,0});
+        }
+        record.layer=static_cast<std::int64_t>(layer_number);
+        runtime.prefill_streamed_bytes+=static_cast<std::uint64_t>(experts)*triple_bytes;
+        ahead.layer=static_cast<std::int64_t>(layer_number);
+        ahead.error=nullptr;
+        static const bool direct_dma=[]{
+            const char*setting=std::getenv("FLYWEIGHT_STREAM_DIRECT_DMA");
+            return !setting||setting[0]!='0';
+        }();
+        if(direct_dma&&plan.expert_dma){
+            // Registered pages: each role is already one contiguous run of
+            // experts in id order, so three copies move the layer.
+            for(int role=0;role<3;++role)
+                for(int expert=0;expert<experts;++expert)
+                    if(flyweight_gpu_upload(
+                           slice_base+static_cast<std::uint64_t>(expert)*stride+
+                               role_offset[role],
+                           role_source[role]+
+                               static_cast<std::uint64_t>(expert)*role_bytes[role],
+                           role_bytes[role],runtime.prefetch_stream)!=0)
+                        throw std::runtime_error(
+                            "native Qwen prefill expert stream DMA failed");
+            if(flyweight_gpu_event_record(upload_ready,runtime.prefetch_stream)!=0)
+                throw std::runtime_error(
+                    "native Qwen prefill expert stream fence failed");
+            return;
+        }
+        auto&mirror_uploads=runtime.stream_mirror_uploads[slice];
+        const int slot=static_cast<int>(
+            mirror_uploads%static_cast<std::uint64_t>(stream_mirror_slots));
+        const auto mirror_event=runtime.stream_mirror_events[slice][slot];
+        auto*mirror=static_cast<unsigned char*>(stream_mirror)+
+            static_cast<std::uint64_t>(slot)*stream_arena_bytes+
+            (slice_base-stream_arena);
+        if(mirror_uploads>=static_cast<std::uint64_t>(stream_mirror_slots)&&
+           flyweight_gpu_event_sync(mirror_event)!=0)
+            throw std::runtime_error(
+                "native Qwen prefill expert stream mirror sync failed");
+        ++mirror_uploads;
+        static const bool copy_nt=(flyweight_cpu_features()&2u)!=0&&
+            !(std::getenv("FLYWEIGHT_STREAM_COPY_NT")&&
+              std::getenv("FLYWEIGHT_STREAM_COPY_NT")[0]=='0');
+        const std::int64_t tasks=static_cast<std::int64_t>(experts)*3;
+        auto pack=[&runtime,mirror,stride,total,slice_base,mirror_event,upload_ready,
+                   tasks,
+                   source_0=role_source[0],source_1=role_source[1],source_2=role_source[2],
+                   offset_0=role_offset[0],offset_1=role_offset[1],offset_2=role_offset[2],
+                   bytes_0=role_bytes[0],bytes_1=role_bytes[1],bytes_2=role_bytes[2]](){
+            const unsigned char*source[3]={source_0,source_1,source_2};
+            const std::uint64_t offset[3]={offset_0,offset_1,offset_2};
+            const std::uint64_t bytes[3]={bytes_0,bytes_1,bytes_2};
+            qwen_stream_pack_roles(mirror,stride,source,offset,bytes,tasks,
+                                   stream_ahead_threads,copy_nt);
+            if(flyweight_gpu_upload(slice_base,mirror,total,runtime.prefetch_stream)!=0||
+               flyweight_gpu_event_record(mirror_event,runtime.prefetch_stream)!=0||
+               flyweight_gpu_event_record(upload_ready,runtime.prefetch_stream)!=0)
+                throw std::runtime_error(
+                    "native Qwen prefill expert stream upload failed");
+        };
+        ahead.thread=std::thread([&error=ahead.error,pack=std::move(pack)](){
+            try{pack();}
+            catch(...){error=std::current_exception();}
+        });
+    };
+    // The first reader of an ahead-staged layer owes the compute stream the
+    // wait on its upload; called before that layer's GEMMs are queued.
+    auto join_ahead=[&](std::uint32_t layer_number){
+        if(ahead.layer!=static_cast<std::int64_t>(layer_number))return;
+        if(ahead.thread.joinable())ahead.thread.join();
+        ahead.layer=-1;
+        if(ahead.error)std::rethrow_exception(ahead.error);
+        const auto upload_ready=(layer_number&1u)
+            ?runtime.stream_upload_event_pipeline:runtime.stream_upload_event;
+        if(flyweight_gpu_stream_wait_event(runtime.stream,upload_ready)!=0)
+            throw std::runtime_error(
+                "native Qwen prefill expert stream fence failed");
+    };
     const auto scratch_stride=static_cast<std::uint64_t>(runtime.scratch_elements);
     auto install_span=[&](const RowsSpan&span){
         rows=span.count;
@@ -2702,14 +2954,15 @@ void qwen_forward_rows(
         // paging (auto registration needs the whole file plus headroom in
         // RAM, which the large qwen4exp checkpoints never satisfy).
         const int stream_slice=static_cast<int>(layer_number&1u);
-        const std::uint64_t stream_slice_base=runtime.prefill_stream_arena+
+        const std::uint64_t stream_slice_base=stream_arena+
             static_cast<std::uint64_t>(stream_slice)*stream_slice_bytes;
         const auto stream_upload_ready_event=stream_slice
             ?runtime.stream_upload_event_pipeline:runtime.stream_upload_event;
         const auto stream_consumed_event=stream_slice
             ?runtime.stream_consumed_event_pipeline:runtime.stream_consumed_event;
+        auto&staged_layer=staged_layers[stream_slice];
         const bool stream_experts=!runtime.nemotron&&stream_slice_bytes>0&&
-            runtime.prefill_stream_mirror!=nullptr&&
+            stream_mirror!=nullptr&&
             expert_phase==flyweight::v2::ExpertExecutionPhase::prefill&&
             (expert_policy.hybrid_prefill_cpu||
              !expert_policy.routed_gpu_execution_allowed());
@@ -2719,7 +2972,7 @@ void qwen_forward_rows(
                 std::fprintf(stderr,
                     "[stream-gate] stream_bytes=%llu mirror=%d phase_prefill=%d "
                     "hybrid_prefill_cpu=%d routed_gpu_allowed=%d => %d\n",
-                    (unsigned long long)stream_slice_bytes,(int)(runtime.prefill_stream_mirror!=nullptr),
+                    (unsigned long long)stream_slice_bytes,(int)(stream_mirror!=nullptr),
                     (int)(expert_phase==flyweight::v2::ExpertExecutionPhase::prefill),
                     (int)expert_policy.hybrid_prefill_cpu,
                     (int)expert_policy.routed_gpu_execution_allowed(),
@@ -2878,7 +3131,7 @@ void qwen_forward_rows(
         std::vector<std::int32_t> group_of;
         std::vector<float> routed_route_weights;
         std::uint64_t stream_role_bytes[3]={0,0,0};
-        const std::uint64_t stream_cap=runtime.forward_rows_capacity;
+        const std::uint64_t stream_cap=stream_scratch_rows;
         std::uint64_t stream_cursor=span.stream_scratch;
         auto stream_take=[&](std::uint64_t bytes){
             const auto at=stream_cursor;
@@ -3065,13 +3318,13 @@ void qwen_forward_rows(
                 // (the sweep in between makes the wait a formality).
                 auto&mirror_uploads=runtime.stream_mirror_uploads[stream_slice];
                 const int slot=static_cast<int>(
-                    mirror_uploads%FlyweightV2QwenRuntime::kStreamMirrorSlots);
+                    mirror_uploads%static_cast<std::uint64_t>(stream_mirror_slots));
                 const auto mirror_event=
                     runtime.stream_mirror_events[stream_slice][slot];
-                auto*mirror=static_cast<unsigned char*>(runtime.prefill_stream_mirror)+
-                    static_cast<std::uint64_t>(slot)*runtime.prefill_stream_bytes+
-                    (stream_slice_base-runtime.prefill_stream_arena);
-                if(mirror_uploads>=FlyweightV2QwenRuntime::kStreamMirrorSlots&&
+                auto*mirror=static_cast<unsigned char*>(stream_mirror)+
+                    static_cast<std::uint64_t>(slot)*stream_arena_bytes+
+                    (stream_slice_base-stream_arena);
+                if(mirror_uploads>=static_cast<std::uint64_t>(stream_mirror_slots)&&
                    flyweight_gpu_event_sync(mirror_event)!=0)
                     throw std::runtime_error(
                         "native Qwen prefill expert stream mirror sync failed");
@@ -3333,16 +3586,30 @@ void qwen_forward_rows(
             if(runtime.nemotron){
                 nemotron_cpu_moe_rows(runtime,layer,rows,selected_host,weights_host,input_host,activated_host,down_host,output_host);
             }else{
-                qwen_cpu_moe_rows(runtime,layer,selected_host,weights_host,rows,top_k,input_host,activated_host,down_host,output_host);
+                // The batched sweep takes 4096 rows; a wide half that still
+                // has CPU routes goes through it in pieces (rows are
+                // independent, the scratch is reused).
+                constexpr int kSweepRows=4096;
+                for(int begin=0;begin<rows;begin+=kSweepRows)
+                    qwen_cpu_moe_rows(runtime,layer,
+                        selected_host+static_cast<std::size_t>(begin)*top_k,
+                        weights_host+static_cast<std::size_t>(begin)*top_k,
+                        std::min(kSweepRows,rows-begin),top_k,
+                        input_host+static_cast<std::size_t>(begin)*hidden_size,
+                        activated_host,down_host,
+                        output_host+static_cast<std::size_t>(begin)*hidden_size);
             }
             if(verify_moe_profile)qwen_verify_moe_profile().cpu_sweep+=verify_ms_since(cpu_expert_started);
             if(expert_policy.records_prefill_frequency())
                 runtime.prefill_expert_nanoseconds+=std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now()-cpu_expert_started).count();
-        }else if(!runtime.nemotron){
-            // queue_combine uploads output_host and adds it whether or not the
-            // sweep ran; skipped, it still holds the previous span's routed
-            // sum, which would land in the residual a second time.
+        }else if(!runtime.nemotron&&!gpu_table_path&&stream_groups.empty()){
+            // With no GPU expert work either, queue_combine still uploads
+            // output_host as the whole routed sum; skipped, it holds the
+            // previous span's, which would land in the residual a second
+            // time. When the GPU ran every routed expert the upload is
+            // dropped instead (queue_combine), and so is this clear: for a
+            // 7K-row half that is 60 MB zeroed and 60 MB sent per layer.
             std::memset(output_host,0,static_cast<std::size_t>(rows)*hidden_size*sizeof(float));
         }
         span.cpu_ran=any_cpu;
@@ -3360,6 +3627,8 @@ void qwen_forward_rows(
                 throw std::runtime_error(
                     "native Qwen prefill expert stream fence failed");
         }
+        join_ahead(layer_number);
+        stage_ahead(layer_number+1);
         // FLYWEIGHT_STREAM_TRACE=3: verify the staged slice against the mmap
         // after the upload lands (leader spans only; slow, diagnostic).
         static const bool verify_trace=std::getenv("FLYWEIGHT_STREAM_TRACE")&&
@@ -3845,9 +4114,12 @@ void qwen_forward_rows(
         }
         const auto output_bytes=
             static_cast<std::uint64_t>(rows)*hidden_size*sizeof(float);
-        if(flyweight_gpu_upload(first,output_host,output_bytes,runtime.stream)!=0)throw std::runtime_error("native Qwen rows forward expert upload failed");
+        // The host sum is all zeros when the CPU sweep had no route to run
+        // and the GPU accumulator carries the layer: nothing to send or add.
+        const bool host_sum=span.cpu_ran||!gpu_table_path;
+        if(host_sum&&flyweight_gpu_upload(first,output_host,output_bytes,runtime.stream)!=0)throw std::runtime_error("native Qwen rows forward expert upload failed");
         runtime.expert_page_nanoseconds+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-span.pager_started).count();
-        if(gpu_table_path){add_rows(fourth,first);add_rows(shexp_out,fourth);}
+        if(gpu_table_path){if(host_sum)add_rows(fourth,first);add_rows(shexp_out,fourth);}
         else add_rows(shexp_out,first);
         if(runtime.qwen4exp)hc_post_rows(shexp_out);
         else add_rows(residual,shexp_out);
@@ -3860,15 +4132,49 @@ void qwen_forward_rows(
     // half A's KV/DeltaNet state through normal stream ordering because A's
     // core for a layer is always queued before B's.
     RowsSpan whole{0,total_rows,hidden,residual,runtime.route_event,
-                   runtime.prefill_stream_scratch,false,{}};
+                   stream_scratch_base,false,{}};
+    // One layer's core over a span, in sub-spans of core_rows. In row order
+    // on one stream: each sub-span reads the KV, DeltaNet and PLE state the
+    // previous one left in runtime.state.
+    //
+    // A checkpoint inside the chunk (runtime.chunk_checkpoints) ends a
+    // sub-span at its row, and this layer's share of the snapshot is copied
+    // out right there: the state is exactly "after that row" until the next
+    // sub-span is queued, for this layer and no other, which is why the
+    // snapshot is assembled a layer at a time. The sub-span after it starts
+    // at the checkpoint, so only the piece before it is short.
+    auto core_sub_spans=[&](RowsSpan&span,std::uint32_t layer)->bool{
+        bool moe=false;
+        const int end=span.begin+span.count;
+        for(int begin=span.begin;begin<end;){
+            int stop=std::min(begin+core_rows,end);
+            for(const auto&checkpoint:runtime.chunk_checkpoints)
+                if(checkpoint.row>begin&&checkpoint.row<stop)stop=checkpoint.row;
+            RowsSpan sub=span;
+            sub.begin=begin;
+            sub.count=stop-begin;
+            sub.addressing=RowsSpan::Addressing::core;
+            moe=queue_core(sub,layer);
+            span.hidden=sub.hidden;
+            span.residual=sub.residual;
+            for(const auto&checkpoint:runtime.chunk_checkpoints)
+                if(checkpoint.row==stop)
+                    qwen_prefill_snapshot_copy(runtime,checkpoint.device,false,
+                                               static_cast<int>(layer));
+            begin=stop;
+        }
+        return moe;
+    };
+    // The chunk's first layer has no expert phase before it to send its
+    // experts from; they go out under the layer's own core instead.
+    stage_ahead(0);
     if(pipelined){
         RowsSpan front{0,pipeline_half,hidden,residual,
                        runtime.route_event,
-                       runtime.prefill_stream_scratch,false,{}};
+                       stream_scratch_base,false,{}};
         RowsSpan back{pipeline_half,total_rows-pipeline_half,hidden,residual,
                       runtime.route_event_pipeline,
-                      runtime.prefill_stream_scratch+
-                          runtime.prefill_stream_scratch_span,
+                      stream_scratch_base+stream_scratch_span,
                       false,{}};
         if(sub_spans){
             front.addressing=RowsSpan::Addressing::experts;
@@ -3880,16 +4186,7 @@ void qwen_forward_rows(
         // and its expert phase sees the whole half.
         auto core_of=[&](RowsSpan&span,std::uint32_t layer)->bool{
             if(!sub_spans)return queue_core(span,layer);
-            bool moe=false;
-            for(int begin=span.begin;begin<span.begin+span.count;begin+=core_rows){
-                RowsSpan sub=span;
-                sub.begin=begin;
-                sub.count=std::min(core_rows,span.begin+span.count-begin);
-                sub.addressing=RowsSpan::Addressing::core;
-                moe=queue_core(sub,layer);
-                span.hidden=sub.hidden;
-                span.residual=sub.residual;
-            }
+            const bool moe=core_sub_spans(span,layer);
             if(moe){q8_cached_input=0;q8_cached_width=0;}
             return moe;
         };
@@ -3930,16 +4227,7 @@ void qwen_forward_rows(
             // In row order on one stream: each sub-span reads the KV, DeltaNet
             // and PLE state the previous one left in runtime.state, exactly as
             // the two halves of the pipelined schedule do.
-            bool moe=false;
-            for(int begin=0;begin<total_rows;begin+=core_rows){
-                RowsSpan sub=whole;
-                sub.begin=begin;
-                sub.count=std::min(core_rows,total_rows-begin);
-                sub.addressing=RowsSpan::Addressing::core;
-                moe=queue_core(sub,layer_number);
-                whole.hidden=sub.hidden;
-                whole.residual=sub.residual;
-            }
+            const bool moe=core_sub_spans(whole,layer_number);
             if(!moe)continue;
             // The activation cache is keyed by address, and the last
             // sub-span's `normalized` is not the whole chunk's.
@@ -4092,11 +4380,14 @@ void qwen_prefill_rows(
     const auto started=std::chrono::steady_clock::now();
     const bool had_mtp_target_hidden=runtime.mtp_has_target_hidden;
     const QwenPrefillLend lend(runtime,runtime.prefill_lend&&runtime.prefill_lend_slots&&
-        rows>static_cast<int>(runtime.base_rows_capacity));
+        rows>static_cast<int>(runtime.base_rows_capacity),
+        runtime.wide_chunk_slots&&
+        rows>static_cast<int>(runtime.prefill_stream_scratch_rows));
     qwen_forward_rows(runtime,tokens,rows,nullptr,nullptr);
     if(runtime.options.mtp_drafts){
         const auto preserved=runtime.prefill_lend_active
-            ?runtime.prefill_workspace_layout.mtp_prompt_hidden.address(runtime.prefill_lend_base)
+            ?(runtime.prefill_lend_wide?runtime.wide_chunk_layout:runtime.prefill_workspace_layout)
+                .mtp_prompt_hidden.address(runtime.prefill_lend_base)
             :runtime.rows_workspace_layout.mtp_prompt_hidden.address(runtime.workspace);
         // The preserved rows are hand-over rows: the streams on qwen4exp. They
         // used to be indexed at `hidden` stride, so every prompt pair's draft

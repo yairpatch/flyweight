@@ -25,6 +25,9 @@
 // common bigrams recur. On Windows `open` fails and callers keep the mapping
 // path.
 
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -216,6 +219,87 @@ public:
 
     const std::uint8_t* row(int index) const {
         return raw_.data() + static_cast<std::uint64_t>(index) * row_bytes_;
+    }
+
+    // A whole prompt chunk's rows at once: `sink(index, raw)` is called for
+    // every index in [0, count), from `threads` transient reader threads, with
+    // the row's raw bytes. Tickets cap the reads in flight at kThreads and
+    // take the pool's lock per page, which is right for a decode token's 16
+    // rows and slow for a 4096-token chunk's 65K; here each thread walks its
+    // own run of the rows sorted by table position, so a row the chunk repeats
+    // is read once and the drive sees `threads` reads in flight. Independent
+    // of the ticket state and of the row cache. False if any read failed.
+    template <typename Sink>
+    bool read_bulk(const std::uint64_t* rows, std::size_t count, int threads,
+                   Sink&& sink) {
+#if defined(__linux__)
+        if (fd_ < 0) return false;
+        if (count == 0) return true;
+        std::vector<std::uint32_t> order(count);
+        for (std::size_t index = 0; index < count; ++index)
+            order[index] = static_cast<std::uint32_t>(index);
+        std::sort(order.begin(), order.end(),
+            [&](std::uint32_t left, std::uint32_t right) {
+                return rows[left] < rows[right];
+            });
+        threads = std::max(1, std::min<int>(threads,
+            static_cast<int>(count / 64 + 1)));
+        std::atomic<std::size_t> next{0};
+        std::atomic<bool> failed{false};
+        constexpr std::size_t kRun = 64;
+        auto body = [&] {
+            std::uint8_t raw[kPage];
+            for (;;) {
+                std::size_t at = next.fetch_add(kRun);
+                if (at >= count || failed.load(std::memory_order_relaxed)) return;
+                const std::size_t end = std::min(count, at + kRun);
+                // A run of equal rows that straddles the boundary belongs to
+                // the thread that holds its first entry.
+                while (at < end && at > 0 && rows[order[at]] == rows[order[at - 1]])
+                    ++at;
+                while (at < end) {
+                    const std::uint64_t row = rows[order[at]];
+                    if (row >= rows_) {
+                        std::memset(raw, 0, row_bytes_);
+                    } else {
+                        const std::uint64_t offset = table_offset_ + row * row_bytes_;
+                        std::uint64_t done = 0;
+                        while (done < row_bytes_) {
+                            const ssize_t got = ::pread(fd_, raw + done,
+                                row_bytes_ - done, static_cast<off_t>(offset + done));
+                            if (got < 0 && errno == EINTR) continue;
+                            if (got <= 0) { failed = true; return; }
+                            done += static_cast<std::uint64_t>(got);
+                        }
+                        const std::uint64_t start = offset / kPage * kPage;
+                        const std::uint64_t stop =
+                            (offset + row_bytes_ + kPage - 1) / kPage * kPage;
+                        (void)posix_fadvise(fd_, static_cast<off_t>(start),
+                            static_cast<off_t>(stop - start), POSIX_FADV_DONTNEED);
+                    }
+                    // Past `end` too: the rest of a straddling run is ours.
+                    while (at < count && rows[order[at]] == row) {
+                        sink(static_cast<std::size_t>(order[at]),
+                             static_cast<const std::uint8_t*>(raw));
+                        ++at;
+                    }
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<std::size_t>(threads - 1));
+        for (int index = 1; index < threads; ++index) pool.emplace_back(body);
+        body();
+        for (auto& thread : pool) thread.join();
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            last_issue_ = last_io_ = std::chrono::steady_clock::now();
+        }
+        return !failed;
+#else
+        (void)rows; (void)count; (void)threads; (void)sink;
+        return false;
+#endif
     }
 
     std::uint64_t requests() const { return requests_; }
