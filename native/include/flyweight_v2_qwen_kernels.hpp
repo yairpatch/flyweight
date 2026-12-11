@@ -446,21 +446,26 @@ void rms_norm(
     }
 }
 
-extern "C" __global__
-void route_topk(
+// The body of route_topk, shared with route_topk_publish so the two pick the
+// same routes by construction. `probabilities` is the kernel's dynamic shared
+// memory (experts floats); `scalars` two shared floats; `warp_best` 32 shared
+// keys.
+__device__ __forceinline__ void route_topk_select(
     const float* logits,
     int* selected,
     float* routing_weights,
     const int experts,
-    const int top_k
+    const int top_k,
+    float* probabilities,
+    float* scalars,
+    unsigned long long* warp_best
 ) {
-    extern __shared__ float probabilities[];
     float local_maximum = -3.402823466e+38F;
     for (int index = threadIdx.x; index < experts; index += blockDim.x) {
         local_maximum = fmaxf(local_maximum, logits[index]);
     }
     local_maximum = block_reduce_max(local_maximum);
-    __shared__ float maximum;
+    float& maximum = scalars[0];
     if (threadIdx.x == 0) maximum = local_maximum;
     __syncthreads();
     float local_sum = 0.0f;
@@ -470,7 +475,7 @@ void route_topk(
         local_sum += probability;
     }
     local_sum = block_reduce_sum(local_sum);
-    __shared__ float denominator;
+    float& denominator = scalars[1];
     if (threadIdx.x == 0) denominator = local_sum;
     __syncthreads();
     for (int index = threadIdx.x; index < experts; index += blockDim.x) {
@@ -486,7 +491,6 @@ void route_topk(
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int warps = (blockDim.x + 31) >> 5;
-    __shared__ unsigned long long warp_best[32];
     for (int rank = 0; rank < top_k; ++rank) {
         unsigned long long best = 0ULL;
         for (int index = threadIdx.x; index < experts; index += blockDim.x) {
@@ -528,6 +532,54 @@ void route_topk(
             routing_weights[rank] /= selected_total;
         }
     }
+}
+
+extern "C" __global__
+void route_topk(
+    const float* logits,
+    int* selected,
+    float* routing_weights,
+    const int experts,
+    const int top_k
+) {
+    extern __shared__ float probabilities[];
+    __shared__ float scalars[2];
+    __shared__ unsigned long long warp_best[32];
+    route_topk_select(logits, selected, routing_weights, experts, top_k,
+                      probabilities, scalars, warp_best);
+}
+
+// route_topk followed by route_publish in one launch: the decode router's
+// top-k and the hand-off of its result (ids, and when the CPU runs experts
+// the weights and the expert input) to mapped host memory. The input copy
+// does not depend on the selection, so it goes first and its stores drain
+// over the bus while the block selects. Same selection as route_topk.
+extern "C" __global__
+void route_topk_publish(
+    const float* logits,
+    int* selected,
+    float* routing_weights,
+    const float* input,
+    int* host_ids,
+    float* host_weights,
+    float* host_input,
+    const int experts,
+    const int top_k,
+    const int hidden
+) {
+    extern __shared__ float probabilities[];
+    __shared__ float scalars[2];
+    __shared__ unsigned long long warp_best[32];
+    if (host_input)
+        for (int index = threadIdx.x; index < hidden; index += blockDim.x)
+            host_input[index] = input[index];
+    route_topk_select(logits, selected, routing_weights, experts, top_k,
+                      probabilities, scalars, warp_best);
+    if (threadIdx.x == 0)
+        for (int rank = 0; rank < top_k; ++rank) {
+            host_ids[rank] = selected[rank];
+            if (host_weights) host_weights[rank] = routing_weights[rank];
+        }
 }
 
 __device__ __forceinline__ unsigned long long sampling_sort_key(
@@ -1239,6 +1291,38 @@ void scaled_add(
 // route hand-off (~50 us a layer on a WDDM laptop) with stores over the bus.
 // The host reads the buffers after an event recorded behind this kernel, so
 // kernel completion orders the writes; no flag word is needed. One block.
+// The decode CPU-expert hand-back without a copy: the host writes the
+// layer's CPU expert output into mapped memory and then stores `target` into
+// the mapped `flag`. This kernel, enqueued before the host computes anything,
+// waits for that store and adds the output into `out` -- what an upload
+// followed by scaled_add(scale 1) did, with the same sum. One block; thread 0
+// polls so the bus carries one read at a time. The comparison is wrap-safe.
+extern "C" __global__
+void qwen_flag_wait_add(
+    const unsigned int* flag,
+    const unsigned int target,
+    const float* values,
+    float* out,
+    const int count
+) {
+    if (threadIdx.x == 0) {
+        // A volatile load each pass: the loop has a side effect, so it cannot
+        // be assumed to terminate and dropped, and every pass reads memory.
+        while ((int)(*(volatile const unsigned int*)flag - target) < 0) {
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    // ld.global.cv: fetched again from host memory, never an L1/L2 copy of
+    // an earlier layer's output at the same address.
+    for (int index = threadIdx.x; index < count; index += blockDim.x)
+#if defined(__CUDA_ARCH__)
+        out[index] += __ldcv(values + index);
+#else
+        out[index] += *(volatile const float*)(values + index);
+#endif
+}
+
 extern "C" __global__
 void route_publish(
     const int* ids,
@@ -4603,6 +4687,203 @@ void name(                                                                     \
 
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
+// The 128-token tile for the asymmetric K-quants ("_w" instances): the plain
+// routed macro's 128 x 128 tile over 8 warps -- two row fragments against
+// eight token fragments per warp, so an expert's rows are decoded once for 128
+// routes and each weight fragment is loaded once for eight MMAs -- with the
+// _MIN correction staged beside it. The 16-warp _MIN shape stretched to 128
+// tokens measured 28 T ops/s with the decode removed, against 44 for this
+// shape. The token-side scalars are staged at two bytes each (the scale
+// arrives as a half, a sum of 16 int8 fits a short) to keep the tile inside
+// 48 KB of shared. Launched like the plain routed kernels: 128 rows, 256
+// threads. Term for term the narrow kernel's arithmetic.
+#define FLYWEIGHT_Q8_MMQ_MIN_ROUTED_WIDE(name, decode_fn, stride)              \
+extern "C" __global__                                                          \
+__launch_bounds__(FLYWEIGHT_MOE_MMQ_ROW_WARPS * FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * 32, 1) \
+void name(                                                                     \
+    const unsigned long long* expert_ptrs, const int* block_experts,           \
+    const int* sorted_routes, const signed char* vectors,                      \
+    const __half* vector_scales, float* outputs,                               \
+    const int input_size, const int output_size,                               \
+    const int top_k, const int scale_stride, const int blocks                  \
+) {                                                                            \
+    const int row_base = blockIdx.x * FLYWEIGHT_MOE_MMQ_ROWS;                  \
+    const int route_block = blockIdx.y;                                        \
+    if (row_base >= output_size || route_block >= blocks) return;              \
+    const int slot_base = route_block * (FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8); \
+    const unsigned char* packed =                                              \
+        (const unsigned char*)expert_ptrs[block_experts[route_block]];         \
+    const int blocks_per_row = input_size >> 8;                                \
+    const int groups_per_row = blocks_per_row << 3;                            \
+    __shared__ int4 w_units[FLYWEIGHT_MOE_MMQ_ROWS][FLYWEIGHT_MMQ_ROW_UNITS];  \
+    __shared__ float w_low[FLYWEIGHT_MOE_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];      \
+    __shared__ float w_high[FLYWEIGHT_MOE_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];     \
+    __shared__ float w_off_low[FLYWEIGHT_MOE_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];  \
+    __shared__ float w_off_high[FLYWEIGHT_MOE_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS]; \
+    __shared__ int4 a_units[(FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8)][FLYWEIGHT_MMQ_ROW_UNITS]; \
+    __shared__ __half a_scale[(FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8)][FLYWEIGHT_MMQ_GROUPS]; \
+    __shared__ short a_sum_low[(FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8)][FLYWEIGHT_MMQ_GROUPS]; \
+    __shared__ short a_sum_high[(FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8)][FLYWEIGHT_MMQ_GROUPS]; \
+    const int lane = threadIdx.x & 31;                                         \
+    const int warp = threadIdx.x >> 5;                                         \
+    const int warp_row =                                                       \
+        (warp / FLYWEIGHT_MOE_MMQ_TOKEN_WARPS) * (FLYWEIGHT_MOE_MMQ_ROW_FRAGS * 16); \
+    const int warp_token =                                                     \
+        (warp % FLYWEIGHT_MOE_MMQ_TOKEN_WARPS) * (FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8); \
+    const int quad = lane >> 2;                                                \
+    const int slot = lane & 3;                                                 \
+    float acc[FLYWEIGHT_MOE_MMQ_ROW_FRAGS][FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS][4]; \
+    _Pragma("unroll")                                                          \
+    for (int rf = 0; rf < FLYWEIGHT_MOE_MMQ_ROW_FRAGS; ++rf)                   \
+        _Pragma("unroll")                                                      \
+        for (int tf = 0; tf < FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS; ++tf)        \
+            _Pragma("unroll")                                                  \
+            for (int i = 0; i < 4; ++i) acc[rf][tf][i] = 0.0f;                 \
+    for (int base = 0; base < groups_per_row; base += FLYWEIGHT_MMQ_GROUPS) {  \
+        __syncthreads();                                                       \
+        for (int i = threadIdx.x;                                              \
+             i < FLYWEIGHT_MOE_MMQ_ROWS * FLYWEIGHT_MMQ_GROUPS; i += blockDim.x) { \
+            const int r = i / FLYWEIGHT_MMQ_GROUPS;                            \
+            const int g = i - r * FLYWEIGHT_MMQ_GROUPS;                        \
+            float low = 0.0f, high = 0.0f, off_low = 0.0f, off_high = 0.0f;    \
+            int* const decoded = (int*)&w_units[r][g * 2];                     \
+            if (row_base + r < output_size && base + g < groups_per_row) {     \
+                decode_fn(packed + (long long)(row_base + r)                   \
+                              * blocks_per_row * stride,                       \
+                          base + g, decoded, &low, &high,                      \
+                          &off_low, &off_high);                                \
+            } else {                                                           \
+                _Pragma("unroll")                                              \
+                for (int k = 0; k < 8; ++k) decoded[k] = 0;                    \
+            }                                                                  \
+            w_low[r][g] = low;                                                 \
+            w_high[r][g] = high;                                               \
+            w_off_low[r][g] = off_low;                                         \
+            w_off_high[r][g] = off_high;                                       \
+        }                                                                      \
+        /* The only other difference from the plain kernel: a slot's token is */ \
+        /* whatever route the block table put there, and a padded slot stages */ \
+        /* zeros so its MMA contributes nothing.                              */ \
+        for (int i = threadIdx.x;                                              \
+             i < (FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8) * FLYWEIGHT_MMQ_GROUPS; i += blockDim.x) { \
+            const int t = i / FLYWEIGHT_MMQ_GROUPS;                            \
+            const int g = i - t * FLYWEIGHT_MMQ_GROUPS;                        \
+            const int route = sorted_routes[slot_base + t];                    \
+            if (route >= 0 && base + g < groups_per_row) {                     \
+                const long long token = top_k > 0                              \
+                    ? (long long)(route / top_k) : (long long)(slot_base + t); \
+                const int4* source = (const int4*)(                            \
+                    vectors + token * input_size                               \
+                    + (long long)(base + g) * 32);                             \
+                const int4 first = source[0], second = source[1];              \
+                a_units[t][g * 2] = first;                                     \
+                a_units[t][g * 2 + 1] = second;                                \
+                int sum_low = 0, sum_high = 0;                                 \
+                sum_low = __dp4a(0x01010101, first.x, sum_low);                \
+                sum_low = __dp4a(0x01010101, first.y, sum_low);                \
+                sum_low = __dp4a(0x01010101, first.z, sum_low);                \
+                sum_low = __dp4a(0x01010101, first.w, sum_low);                \
+                sum_high = __dp4a(0x01010101, second.x, sum_high);             \
+                sum_high = __dp4a(0x01010101, second.y, sum_high);             \
+                sum_high = __dp4a(0x01010101, second.z, sum_high);             \
+                sum_high = __dp4a(0x01010101, second.w, sum_high);             \
+                a_sum_low[t][g] = (short)sum_low;                              \
+                a_sum_high[t][g] = (short)sum_high;                            \
+                a_scale[t][g] = vector_scales[token * scale_stride + base + g]; \
+            } else {                                                           \
+                a_units[t][g * 2] = make_int4(0, 0, 0, 0);                     \
+                a_units[t][g * 2 + 1] = make_int4(0, 0, 0, 0);                 \
+                a_scale[t][g] = __float2half(0.0f);                            \
+                a_sum_low[t][g] = 0;                                           \
+                a_sum_high[t][g] = 0;                                          \
+            }                                                                  \
+        }                                                                      \
+        __syncthreads();                                                       \
+        _Pragma("unroll")                                                      \
+        for (int g = 0; g < FLYWEIGHT_MMQ_GROUPS; ++g) {                       \
+            int a_low[FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS];                     \
+            int a_high[FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS];                    \
+            float a_s0[FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS];                    \
+            float a_s1[FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS];                    \
+            float a_l0[FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS];                    \
+            float a_l1[FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS];                    \
+            float a_h0[FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS];                    \
+            float a_h1[FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS];                    \
+            _Pragma("unroll")                                                  \
+            for (int tf = 0; tf < FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS; ++tf) {  \
+                const int tb = warp_token + tf * 8;                            \
+                a_low[tf] = ((const int*)&a_units[tb + quad][g * 2])[slot];    \
+                a_high[tf] =                                                   \
+                    ((const int*)&a_units[tb + quad][g * 2 + 1])[slot];        \
+                a_s0[tf] = __half2float(a_scale[tb + slot * 2][g]);            \
+                a_s1[tf] = __half2float(a_scale[tb + slot * 2 + 1][g]);        \
+                a_l0[tf] = (float)a_sum_low[tb + slot * 2][g];                 \
+                a_l1[tf] = (float)a_sum_low[tb + slot * 2 + 1][g];             \
+                a_h0[tf] = (float)a_sum_high[tb + slot * 2][g];                \
+                a_h1[tf] = (float)a_sum_high[tb + slot * 2 + 1][g];            \
+            }                                                                  \
+            _Pragma("unroll")                                                  \
+            for (int rf = 0; rf < FLYWEIGHT_MOE_MMQ_ROW_FRAGS; ++rf) {         \
+                const int rb = warp_row + rf * 16;                             \
+                int frag_low[2], frag_high[2];                                 \
+                ldmatrix_x2_b16(                                               \
+                    frag_low, &w_units[rb + (lane & 15)][g * 2]);              \
+                ldmatrix_x2_b16(                                               \
+                    frag_high, &w_units[rb + (lane & 15)][g * 2 + 1]);         \
+                const float wl0 = w_low[rb + quad][g];                         \
+                const float wl1 = w_low[rb + quad + 8][g];                     \
+                const float wh0 = w_high[rb + quad][g];                        \
+                const float wh1 = w_high[rb + quad + 8][g];                    \
+                const float ol0 = w_off_low[rb + quad][g];                     \
+                const float ol1 = w_off_low[rb + quad + 8][g];                 \
+                const float oh0 = w_off_high[rb + quad][g];                    \
+                const float oh1 = w_off_high[rb + quad + 8][g];                \
+                _Pragma("unroll")                                              \
+                for (int tf = 0; tf < FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS; ++tf) { \
+                    int low_dot[4] = {0, 0, 0, 0};                             \
+                    int high_dot[4] = {0, 0, 0, 0};                            \
+                    mma_m16n8k16_s8(low_dot, frag_low, a_low[tf]);             \
+                    mma_m16n8k16_s8(high_dot, frag_high, a_high[tf]);          \
+                    _Pragma("unroll")                                          \
+                    for (int item = 0; item < 4; ++item) {                     \
+                        const float wl = (item < 2) ? wl0 : wl1;               \
+                        const float wh = (item < 2) ? wh0 : wh1;               \
+                        const float ol = (item < 2) ? ol0 : ol1;               \
+                        const float oh = (item < 2) ? oh0 : oh1;               \
+                        const float as = (item & 1) ? a_s1[tf] : a_s0[tf];     \
+                        const float sl = (item & 1) ? a_l1[tf] : a_l0[tf];     \
+                        const float sh = (item & 1) ? a_h1[tf] : a_h0[tf];     \
+                        /* The narrow _MIN kernel's expression, term for term. */ \
+                        acc[rf][tf][item] += ((float)low_dot[item] * wl        \
+                                      - sl * ol                                \
+                                      + (float)high_dot[item] * wh             \
+                                      - sh * oh)                               \
+                            * as;                                              \
+                    }                                                          \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    /* Padded slots store 0.0 rather than being skipped, so the elementwise   */ \
+    /* SwiGLU and the scatter behind it need no branch and no sentinel.       */ \
+    _Pragma("unroll")                                                          \
+    for (int rf = 0; rf < FLYWEIGHT_MOE_MMQ_ROW_FRAGS; ++rf)                   \
+        _Pragma("unroll")                                                      \
+        for (int tf = 0; tf < FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS; ++tf)        \
+            _Pragma("unroll")                                                  \
+            for (int item = 0; item < 4; ++item) {                             \
+                const int r = row_base + warp_row + rf * 16                    \
+                    + ((item < 2) ? quad : quad + 8);                          \
+                const int t = warp_token + tf * 8 + slot * 2 + (item & 1);     \
+                if (r < output_size)                                           \
+                    outputs[(long long)(slot_base + t) * output_size + r] =    \
+                        sorted_routes[slot_base + t] >= 0                      \
+                            ? acc[rf][tf][item] : 0.0f;                        \
+            }                                                                  \
+}
+
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // FLYWEIGHT_Q8_MMQ for the asymmetric K-quants; see FLYWEIGHT_Q8_MATVEC_ROWS_MIN
 // for why the minimum needs the activation sums.
 //
@@ -5010,45 +5291,50 @@ R"FLYWEIGHT_CUDA(
 #define FLYWEIGHT_MOE_MMQ_MIN_TOKEN_WARPS 4
 #define FLYWEIGHT_MOE_MMQ_MIN_ROWS (FLYWEIGHT_MOE_MMQ_MIN_ROW_WARPS * 16)
 #define FLYWEIGHT_MOE_MMQ_MIN_TOKENS (FLYWEIGHT_MOE_MMQ_MIN_TOKEN_WARPS * 8)
-#define FLYWEIGHT_Q8_MMQ_MIN_ROUTED(name, decode_fn, stride)                     \
-extern "C" __global__ void name(                                               \
+#define FLYWEIGHT_Q8_MMQ_MIN_ROUTED(name, decode_fn, stride) \
+extern "C" __global__ void name(                                                                     \
     const unsigned long long* expert_ptrs, const int* block_experts,           \
     const int* sorted_routes, const signed char* vectors,                      \
     const __half* vector_scales, float* outputs,                               \
     const int input_size, const int output_size,                               \
-    const int top_k, const int scale_stride, const int blocks                   \
+    const int top_k, const int scale_stride, const int blocks                  \
 ) {                                                                            \
-    const int row_base = blockIdx.x * FLYWEIGHT_MOE_MMQ_MIN_ROWS;                \
+    const int row_base = blockIdx.x * FLYWEIGHT_MOE_MMQ_MIN_ROWS;              \
     const int route_block = blockIdx.y;                                        \
     if (row_base >= output_size || route_block >= blocks) return;              \
-    const int slot_base = route_block * FLYWEIGHT_MOE_MMQ_MIN_TOKENS;            \
+    const int slot_base = route_block * (FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1); \
     const unsigned char* packed =                                              \
         (const unsigned char*)expert_ptrs[block_experts[route_block]];         \
     const int blocks_per_row = input_size >> 8;                                \
     const int groups_per_row = blocks_per_row << 3;                            \
-    __shared__ int w_words[FLYWEIGHT_MOE_MMQ_MIN_ROWS][FLYWEIGHT_MMQ_GROUPS][9];   \
-    __shared__ float w_low[FLYWEIGHT_MOE_MMQ_MIN_ROWS][FLYWEIGHT_MMQ_GROUPS];      \
-    __shared__ float w_high[FLYWEIGHT_MOE_MMQ_MIN_ROWS][FLYWEIGHT_MMQ_GROUPS];     \
-    __shared__ float w_off_low[FLYWEIGHT_MOE_MMQ_MIN_ROWS][FLYWEIGHT_MMQ_GROUPS];  \
+    __shared__ int w_words[FLYWEIGHT_MOE_MMQ_MIN_ROWS][FLYWEIGHT_MMQ_GROUPS][9]; \
+    __shared__ float w_low[FLYWEIGHT_MOE_MMQ_MIN_ROWS][FLYWEIGHT_MMQ_GROUPS];  \
+    __shared__ float w_high[FLYWEIGHT_MOE_MMQ_MIN_ROWS][FLYWEIGHT_MMQ_GROUPS]; \
+    __shared__ float w_off_low[FLYWEIGHT_MOE_MMQ_MIN_ROWS][FLYWEIGHT_MMQ_GROUPS]; \
     __shared__ float w_off_high[FLYWEIGHT_MOE_MMQ_MIN_ROWS][FLYWEIGHT_MMQ_GROUPS]; \
-    __shared__ int a_words[FLYWEIGHT_MOE_MMQ_MIN_TOKENS][FLYWEIGHT_MMQ_GROUPS][9]; \
-    __shared__ float a_scale[FLYWEIGHT_MOE_MMQ_MIN_TOKENS][FLYWEIGHT_MMQ_GROUPS];  \
-    __shared__ float a_sum_low[FLYWEIGHT_MOE_MMQ_MIN_TOKENS][FLYWEIGHT_MMQ_GROUPS];\
-    __shared__ float a_sum_high[FLYWEIGHT_MOE_MMQ_MIN_TOKENS][FLYWEIGHT_MMQ_GROUPS];\
+    __shared__ int a_words[FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1][FLYWEIGHT_MMQ_GROUPS][9]; \
+    __shared__ float a_scale[FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1][FLYWEIGHT_MMQ_GROUPS]; \
+    __shared__ float a_sum_low[FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1][FLYWEIGHT_MMQ_GROUPS]; \
+    __shared__ float a_sum_high[FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1][FLYWEIGHT_MMQ_GROUPS]; \
     const int lane = threadIdx.x & 31;                                         \
     const int warp = threadIdx.x >> 5;                                         \
-    const int warp_row = (warp / FLYWEIGHT_MOE_MMQ_MIN_TOKEN_WARPS) * 16;        \
-    const int warp_token = (warp % FLYWEIGHT_MOE_MMQ_MIN_TOKEN_WARPS) * 8;       \
+    const int warp_row = (warp / FLYWEIGHT_MOE_MMQ_MIN_TOKEN_WARPS) * 16;      \
+    const int warp_token =                                                     \
+        (warp % FLYWEIGHT_MOE_MMQ_MIN_TOKEN_WARPS) * (1 * 8);        \
     const int quad = lane >> 2;                                                \
     const int slot = lane & 3;                                                 \
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                   \
-    for (int base = 0; base < groups_per_row; base += FLYWEIGHT_MMQ_GROUPS) {    \
+    float acc[1][4];                                                 \
+    _Pragma("unroll")                                                          \
+    for (int tf = 0; tf < 1; ++tf)                                   \
+        _Pragma("unroll")                                                      \
+        for (int item = 0; item < 4; ++item) acc[tf][item] = 0.0f;             \
+    for (int base = 0; base < groups_per_row; base += FLYWEIGHT_MMQ_GROUPS) {  \
         __syncthreads();                                                       \
         for (int i = threadIdx.x;                                              \
-             i < FLYWEIGHT_MOE_MMQ_MIN_ROWS * FLYWEIGHT_MMQ_GROUPS;                \
+             i < FLYWEIGHT_MOE_MMQ_MIN_ROWS * FLYWEIGHT_MMQ_GROUPS;            \
              i += blockDim.x) {                                                \
-            const int r = i / FLYWEIGHT_MMQ_GROUPS;                              \
-            const int g = i - r * FLYWEIGHT_MMQ_GROUPS;                          \
+            const int r = i / FLYWEIGHT_MMQ_GROUPS;                            \
+            const int g = i - r * FLYWEIGHT_MMQ_GROUPS;                        \
             float low = 0.0f, high = 0.0f, off_low = 0.0f, off_high = 0.0f;    \
             if (row_base + r < output_size && base + g < groups_per_row) {     \
                 decode_fn(packed + (long long)(row_base + r)                   \
@@ -5065,10 +5351,10 @@ extern "C" __global__ void name(                                               \
             w_off_high[r][g] = off_high;                                       \
         }                                                                      \
         for (int i = threadIdx.x;                                              \
-             i < FLYWEIGHT_MOE_MMQ_MIN_TOKENS * FLYWEIGHT_MMQ_GROUPS;              \
+             i < FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1 * FLYWEIGHT_MMQ_GROUPS; \
              i += blockDim.x) {                                                \
-            const int t = i / FLYWEIGHT_MMQ_GROUPS;                              \
-            const int g = i - t * FLYWEIGHT_MMQ_GROUPS;                          \
+            const int t = i / FLYWEIGHT_MMQ_GROUPS;                            \
+            const int g = i - t * FLYWEIGHT_MMQ_GROUPS;                        \
             const int route = sorted_routes[slot_base + t];                    \
             if (route >= 0 && base + g < groups_per_row) {                     \
                 const long long token = top_k > 0                              \
@@ -5102,38 +5388,57 @@ extern "C" __global__ void name(                                               \
         }                                                                      \
         __syncthreads();                                                       \
         _Pragma("unroll")                                                      \
-        for (int g = 0; g < FLYWEIGHT_MMQ_GROUPS; ++g) {                         \
-            int fragment[2];                                                   \
-            int low_dot[4] = {0, 0, 0, 0};                                     \
-            int high_dot[4] = {0, 0, 0, 0};                                    \
-            fragment[0] = w_words[warp_row + quad][g][slot];                   \
-            fragment[1] = w_words[warp_row + quad + 8][g][slot];               \
-            mma_m16n8k16_s8(                                                   \
-                low_dot, fragment, a_words[warp_token + quad][g][slot]);       \
-            fragment[0] = w_words[warp_row + quad][g][4 + slot];               \
-            fragment[1] = w_words[warp_row + quad + 8][g][4 + slot];           \
-            mma_m16n8k16_s8(                                                   \
-                high_dot, fragment, a_words[warp_token + quad][g][4 + slot]);  \
+        for (int g = 0; g < FLYWEIGHT_MMQ_GROUPS; ++g) {                       \
+            /* The weight fragments and their scales are read once per group  */ \
+            /* and reused for every token fragment the warp owns.             */ \
+            int frag_low[2], frag_high[2];                                     \
+            frag_low[0] = w_words[warp_row + quad][g][slot];                   \
+            frag_low[1] = w_words[warp_row + quad + 8][g][slot];               \
+            frag_high[0] = w_words[warp_row + quad][g][4 + slot];              \
+            frag_high[1] = w_words[warp_row + quad + 8][g][4 + slot];          \
+            const float wl0 = w_low[warp_row + quad][g];                       \
+            const float wl1 = w_low[warp_row + quad + 8][g];                   \
+            const float wh0 = w_high[warp_row + quad][g];                      \
+            const float wh1 = w_high[warp_row + quad + 8][g];                  \
+            const float ol0 = w_off_low[warp_row + quad][g];                   \
+            const float ol1 = w_off_low[warp_row + quad + 8][g];               \
+            const float oh0 = w_off_high[warp_row + quad][g];                  \
+            const float oh1 = w_off_high[warp_row + quad + 8][g];              \
             _Pragma("unroll")                                                  \
-            for (int item = 0; item < 4; ++item) {                             \
-                const int r = warp_row + ((item < 2) ? quad : quad + 8);       \
-                const int t = warp_token + slot * 2 + (item & 1);              \
-                acc[item] += ((float)low_dot[item] * w_low[r][g]               \
-                              - a_sum_low[t][g] * w_off_low[r][g]              \
-                              + (float)high_dot[item] * w_high[r][g]           \
-                              - a_sum_high[t][g] * w_off_high[r][g])           \
-                    * a_scale[t][g];                                           \
+            for (int tf = 0; tf < 1; ++tf) {                         \
+                const int tb = warp_token + tf * 8;                            \
+                int low_dot[4] = {0, 0, 0, 0};                                 \
+                int high_dot[4] = {0, 0, 0, 0};                                \
+                mma_m16n8k16_s8(                                               \
+                    low_dot, frag_low, a_words[tb + quad][g][slot]);           \
+                mma_m16n8k16_s8(                                               \
+                    high_dot, frag_high, a_words[tb + quad][g][4 + slot]);     \
+                _Pragma("unroll")                                              \
+                for (int item = 0; item < 4; ++item) {                         \
+                    const int t = tb + slot * 2 + (item & 1);                  \
+                    const float wl = (item < 2) ? wl0 : wl1;                   \
+                    const float wh = (item < 2) ? wh0 : wh1;                   \
+                    const float ol = (item < 2) ? ol0 : ol1;                   \
+                    const float oh = (item < 2) ? oh0 : oh1;                   \
+                    acc[tf][item] += ((float)low_dot[item] * wl                \
+                                  - a_sum_low[t][g] * ol                       \
+                                  + (float)high_dot[item] * wh                 \
+                                  - a_sum_high[t][g] * oh)                     \
+                        * a_scale[t][g];                                       \
+                }                                                              \
             }                                                                  \
         }                                                                      \
     }                                                                          \
     _Pragma("unroll")                                                          \
-    for (int item = 0; item < 4; ++item) {                                     \
-        const int r = row_base + warp_row + ((item < 2) ? quad : quad + 8);    \
-        const int t = warp_token + slot * 2 + (item & 1);                      \
-        if (r < output_size)                                                   \
-            outputs[(long long)(slot_base + t) * output_size + r] =            \
-                sorted_routes[slot_base + t] >= 0 ? acc[item] : 0.0f;          \
-    }                                                                          \
+    for (int tf = 0; tf < 1; ++tf)                                   \
+        _Pragma("unroll")                                                      \
+        for (int item = 0; item < 4; ++item) {                                 \
+            const int r = row_base + warp_row + ((item < 2) ? quad : quad + 8); \
+            const int t = warp_token + tf * 8 + slot * 2 + (item & 1);         \
+            if (r < output_size)                                               \
+                outputs[(long long)(slot_base + t) * output_size + r] =        \
+                    sorted_routes[slot_base + t] >= 0 ? acc[tf][item] : 0.0f;  \
+        }                                                                      \
 }
 
 )FLYWEIGHT_CUDA"
@@ -5294,6 +5599,7 @@ FLYWEIGHT_Q8_MMQ_MIN(q5k_q8_mmq, q5k_q8_decode, 176)
 R"FLYWEIGHT_CUDA(FLYWEIGHT_Q8_MMQ_ONE_MIN(q5k_q8_mmq_one, q5k_q8_decode, 176)
 FLYWEIGHT_Q8_WMMA_MIN(q5k_q8_mmq_wmma, q5k_q8_decode, 176, true)
 FLYWEIGHT_Q8_MMQ_MIN_ROUTED(q5k_q8_mmq_routed, q5k_q8_decode, 176)
+FLYWEIGHT_Q8_MMQ_MIN_ROUTED_WIDE(q5k_q8_mmq_routed_w, q5k_q8_decode, 176)
 
 
 // One Q5_K row per warp. The generic value-at-a-time kernel reloads the block
@@ -6025,6 +6331,7 @@ FLYWEIGHT_Q8_MMQ_MIN(q4k_q8_mmq, q4k_q8_decode, 144)
 R"FLYWEIGHT_CUDA(FLYWEIGHT_Q8_MMQ_ONE_MIN(q4k_q8_mmq_one, q4k_q8_decode, 144)
 FLYWEIGHT_Q8_WMMA_MIN(q4k_q8_mmq_wmma, q4k_q8_decode, 144, true)
 FLYWEIGHT_Q8_MMQ_MIN_ROUTED(q4k_q8_mmq_routed, q4k_q8_decode, 144)
+FLYWEIGHT_Q8_MMQ_MIN_ROUTED_WIDE(q4k_q8_mmq_routed_w, q4k_q8_decode, 144)
 
 
 __device__ const unsigned int kIq3xxsGrid[256] = {
@@ -9283,6 +9590,7 @@ FLYWEIGHT_Q8_LM_HEAD_ROWS_MIN(q2k_q8_lm_head_argmax_warp, q2k_q8_decode, 84)
 FLYWEIGHT_Q8_MMQ_MIN(q2k_q8_mmq, q2k_q8_decode, 84)
 FLYWEIGHT_Q8_WMMA_MIN(q2k_q8_mmq_wmma, q2k_q8_decode, 84, false)
 FLYWEIGHT_Q8_MMQ_MIN_ROUTED(q2k_q8_mmq_routed, q2k_q8_decode, 84)
+FLYWEIGHT_Q8_MMQ_MIN_ROUTED_WIDE(q2k_q8_mmq_routed_w, q2k_q8_decode, 84)
 
 
 // Q3_K against a Q8-blocked activation. The signed 3-bit weight is a 2-bit low
@@ -15456,6 +15764,265 @@ KV_ATTENTION_GQA_MMA(
 #undef KV_ATTENTION_GQA_MMA
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
+// Prefill attention in one launch: a block owns 16 query rows of one KV head,
+// and its eight warps are the eight query heads that share that head's cache
+// rows. The block copies K and V to shared memory 64 positions at a time and
+// every warp reads that one copy, so the cache is streamed once per 16 rows
+// instead of once per row and head. Scores never leave the registers: each
+// 16-position step is 16 QK mma, a running-maximum softmax, and 16 PV mma
+// into the f32 output accumulator. The GEMM path this replaces wrote the
+// score and probability tiles to memory and read them back, with a softmax
+// pass in between. Both are bound by the f16 tensor-core rate (this one
+// measures 21 T multiply-adds/s); what the fusion removes is everything
+// around the two products.
+//
+// Precisions are the GEMM path's: f16 (or bf16) operands, f32 scores and
+// sums, probabilities rounded to 16 bit against the running maximum. The
+// rounding differs (the maximum advances every 16 positions rather than per
+// GEMM block), the mathematics does not.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ unsigned int kv_prefill_shared_address(
+    const void* source
+) {
+    unsigned int address;
+    asm("{ .reg .u64 wide;\n"
+        "  cvta.to.shared.u64 wide, %1;\n"
+        "  cvt.u32.u64 %0, wide; }"
+        : "=r"(address) : "l"(source));
+    return address;
+}
+// Four 8x8 tiles per load. Plain: lane `l` names row `l & 7` of tile `l >> 3`
+// and receives, per tile, elements 2*(l&3), +1 of row `l >> 2` -- the B
+// operand of an mma whose N runs over the stored rows. Transposed: the same
+// addresses, but the lane receives column `l >> 2` of rows 2*(l&3), +1 --
+// the B operand of an mma whose K runs over the stored rows.
+__device__ __forceinline__ void kv_prefill_ldmatrix_x4(
+    unsigned int* d, const void* source
+) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(kv_prefill_shared_address(source)));
+}
+__device__ __forceinline__ void kv_prefill_ldmatrix_x4_transposed(
+    unsigned int* d, const void* source
+) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(kv_prefill_shared_address(source)));
+}
+template<typename Operand, int head_dim, bool GATE>
+__device__ __forceinline__ void qwen_attention_prefill_mma_impl(
+    const float* queries, const float* gates, const Operand* keys,
+    const Operand* values, float* output, const int heads, const int kv_heads,
+    const int rows, const int capacity, const int base_position,
+    const float scale
+) {
+    // 34 KB of shared memory for the two staged tiles at either width.
+    constexpr int staged_keys = 8192 / head_dim;
+    constexpr int dim_steps = head_dim / 16;
+    constexpr int dim_groups = head_dim / 8;
+    // 16 bytes of padding per row puts the eight rows one ldmatrix reads in
+    // eight different bank groups.
+    constexpr int stride = head_dim + 8;
+    __shared__ __align__(16) Operand shared_keys[staged_keys * stride];
+    __shared__ __align__(16) Operand shared_values[staged_keys * stride];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int quad = lane >> 2, slot = lane & 3;
+    const int tile_start = blockIdx.x * 16, kv_head = blockIdx.y;
+    if (kv_head >= kv_heads || heads != kv_heads * 8 || tile_start >= rows)
+        return;
+    const int head = kv_head * 8 + warp;
+    // A lane carries two query rows, `quad` and `quad + 8` of the tile. Rows
+    // past the end of a ragged last tile repeat the last real one and are
+    // not stored.
+    const int row_low = min(tile_start + quad, rows - 1);
+    const int row_high = min(tile_start + quad + 8, rows - 1);
+    unsigned int query_operand[dim_steps][4];
+    {
+        const float* low = queries + ((long long)row_low * heads + head) * head_dim;
+        const float* high = queries + ((long long)row_high * heads + head) * head_dim;
+        #pragma unroll
+        for (int step = 0; step < dim_steps; ++step) {
+            const int at = step * 16 + 2 * slot;
+            const float2 a = *reinterpret_cast<const float2*>(low + at);
+            const float2 b = *reinterpret_cast<const float2*>(high + at);
+            const float2 c = *reinterpret_cast<const float2*>(low + at + 8);
+            const float2 e = *reinterpret_cast<const float2*>(high + at + 8);
+            query_operand[step][0] = kv_mma_pack<Operand>(a.x, a.y);
+            query_operand[step][1] = kv_mma_pack<Operand>(b.x, b.y);
+            query_operand[step][2] = kv_mma_pack<Operand>(c.x, c.y);
+            query_operand[step][3] = kv_mma_pack<Operand>(e.x, e.y);
+        }
+    }
+    float sum[dim_groups][4];
+    #pragma unroll
+    for (int tile = 0; tile < dim_groups; ++tile)
+        sum[tile][0] = sum[tile][1] = sum[tile][2] = sum[tile][3] = 0.0f;
+    const float masked_score = -__int_as_float(0x7f800000);
+    float maximum_low = masked_score, maximum_high = masked_score;
+    float denominator_low = 0.0f, denominator_high = 0.0f;
+    // The last position each of the lane's rows may see. Position 0 is
+    // visible to every row, so the running maximum is finite after the first
+    // step and a later fully masked step leaves it alone.
+    const int last_low = base_position + tile_start + quad;
+    const int last_high = last_low + 8;
+    const int key_end = base_position + min(tile_start + 16, rows);
+    const Operand* key_rows = keys + (long long)kv_head * capacity * head_dim;
+    const Operand* value_rows = values + (long long)kv_head * capacity * head_dim;
+    for (int key_base = 0; key_base < key_end; key_base += staged_keys) {
+        const int live = min(staged_keys, key_end - key_base);
+        #pragma unroll
+        for (int index = threadIdx.x; index < staged_keys * dim_groups; index += 256) {
+            const int key = index / dim_groups;
+            const int column = (index - key * dim_groups) * 8;
+            uint4 key_bits = {0u, 0u, 0u, 0u}, value_bits = {0u, 0u, 0u, 0u};
+            if (key < live) {
+                const long long at = (long long)(key_base + key) * head_dim + column;
+                key_bits = *reinterpret_cast<const uint4*>(key_rows + at);
+                value_bits = *reinterpret_cast<const uint4*>(value_rows + at);
+            }
+            *reinterpret_cast<uint4*>(shared_keys + key * stride + column) = key_bits;
+            *reinterpret_cast<uint4*>(shared_values + key * stride + column) = value_bits;
+        }
+        __syncthreads();
+        const int steps = (live + 15) >> 4;
+        const bool causal_edge =
+            key_base + staged_keys - 1 > base_position + tile_start;
+        for (int step = 0; step < steps; ++step) {
+            // Scores of the 16 rows against 16 positions: two 16x8 tiles.
+            float near[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float far[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const Operand* key_at = shared_keys
+                + (step * 16 + (lane & 7) + ((lane >> 4) << 3)) * stride
+                + ((lane >> 3) & 1) * 8;
+            #pragma unroll
+            for (int dims = 0; dims < dim_steps; ++dims) {
+                unsigned int operand[4];
+                kv_prefill_ldmatrix_x4(operand, key_at + dims * 16);
+                kv_mma_m16n8k16(near, query_operand[dims], operand, (const Operand*)0);
+                kv_mma_m16n8k16(far, query_operand[dims], operand + 2, (const Operand*)0);
+            }
+            // score[0..3] belong to the low row, [4..7] to the high one, at
+            // positions 2*slot, +1, +8, +9 of the step.
+            float score[8] = {
+                near[0] * scale, near[1] * scale, far[0] * scale, far[1] * scale,
+                near[2] * scale, near[3] * scale, far[2] * scale, far[3] * scale};
+            if (causal_edge) {
+                const int position = key_base + step * 16 + 2 * slot;
+                if (position > last_low) score[0] = masked_score;
+                if (position + 1 > last_low) score[1] = masked_score;
+                if (position + 8 > last_low) score[2] = masked_score;
+                if (position + 9 > last_low) score[3] = masked_score;
+                if (position > last_high) score[4] = masked_score;
+                if (position + 1 > last_high) score[5] = masked_score;
+                if (position + 8 > last_high) score[6] = masked_score;
+                if (position + 9 > last_high) score[7] = masked_score;
+            }
+            float step_low = fmaxf(fmaxf(score[0], score[1]), fmaxf(score[2], score[3]));
+            float step_high = fmaxf(fmaxf(score[4], score[5]), fmaxf(score[6], score[7]));
+            step_low = fmaxf(step_low, __shfl_xor_sync(0xffffffffu, step_low, 1));
+            step_high = fmaxf(step_high, __shfl_xor_sync(0xffffffffu, step_high, 1));
+            step_low = fmaxf(step_low, __shfl_xor_sync(0xffffffffu, step_low, 2));
+            step_high = fmaxf(step_high, __shfl_xor_sync(0xffffffffu, step_high, 2));
+            // A new maximum rescales what has been summed so far. It stops
+            // happening a few steps in, so the multiplies are skipped
+            // whenever neither of the lane's rows moved.
+            if (step_low > maximum_low || step_high > maximum_high) {
+                const float next_low = fmaxf(maximum_low, step_low);
+                const float next_high = fmaxf(maximum_high, step_high);
+                const float factor_low = __expf(maximum_low - next_low);
+                const float factor_high = __expf(maximum_high - next_high);
+                maximum_low = next_low;
+                maximum_high = next_high;
+                denominator_low *= factor_low;
+                denominator_high *= factor_high;
+                #pragma unroll
+                for (int tile = 0; tile < dim_groups; ++tile) {
+                    sum[tile][0] *= factor_low;
+                    sum[tile][1] *= factor_low;
+                    sum[tile][2] *= factor_high;
+                    sum[tile][3] *= factor_high;
+                }
+            }
+            #pragma unroll
+            for (int index = 0; index < 4; ++index) {
+                score[index] = __expf(score[index] - maximum_low);
+                score[4 + index] = __expf(score[4 + index] - maximum_high);
+            }
+            // Each lane keeps the share of the denominator it computed; the
+            // four lanes of a row are added once, at the end.
+            denominator_low += (score[0] + score[1]) + (score[2] + score[3]);
+            denominator_high += (score[4] + score[5]) + (score[6] + score[7]);
+            const unsigned int probability[4] = {
+                kv_mma_pack<Operand>(score[0], score[1]),
+                kv_mma_pack<Operand>(score[4], score[5]),
+                kv_mma_pack<Operand>(score[2], score[3]),
+                kv_mma_pack<Operand>(score[6], score[7])};
+            const Operand* value_at = shared_values
+                + (step * 16 + (lane & 7) + (((lane >> 3) & 1) << 3)) * stride
+                + (lane >> 4) * 8;
+            #pragma unroll
+            for (int dims = 0; dims < dim_steps; ++dims) {
+                unsigned int operand[4];
+                kv_prefill_ldmatrix_x4_transposed(operand, value_at + dims * 16);
+                kv_mma_m16n8k16(sum[2 * dims], probability, operand, (const Operand*)0);
+                kv_mma_m16n8k16(sum[2 * dims + 1], probability, operand + 2, (const Operand*)0);
+            }
+        }
+        __syncthreads();
+    }
+    denominator_low += __shfl_xor_sync(0xffffffffu, denominator_low, 1);
+    denominator_high += __shfl_xor_sync(0xffffffffu, denominator_high, 1);
+    denominator_low += __shfl_xor_sync(0xffffffffu, denominator_low, 2);
+    denominator_high += __shfl_xor_sync(0xffffffffu, denominator_high, 2);
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int row = tile_start + quad + half * 8;
+        if (row >= rows) continue;
+        const float denominator = half ? denominator_high : denominator_low;
+        const long long at = ((long long)row * heads + head) * head_dim + 2 * slot;
+        #pragma unroll
+        for (int tile = 0; tile < dim_groups; ++tile) {
+            float2 value = make_float2(sum[tile][half * 2] / denominator,
+                                       sum[tile][half * 2 + 1] / denominator);
+            if constexpr (GATE) {
+                // The gate expression of qwen_attention_prefill_unpack_norm.
+                const float2 gate =
+                    *reinterpret_cast<const float2*>(gates + at + tile * 8);
+                value.x = value.x
+                    / (1.0f + expf(-fminf(fmaxf(gate.x, -80.0f), 80.0f)));
+                value.y = value.y
+                    / (1.0f + expf(-fminf(fmaxf(gate.y, -80.0f), 80.0f)));
+            }
+            *reinterpret_cast<float2*>(output + at + tile * 8) = value;
+        }
+    }
+}
+// One block per SM at 256 dims: a lane holds 128 output sums and 64 query
+// registers, and capping it at the 128 registers two blocks would need
+// spills and runs 1.7x slower.
+#define QWEN_ATTENTION_PREFILL_MMA(name, OPERAND, DIM, GATE) \
+extern "C" __global__ __launch_bounds__(256, 1) void name( \
+    const float* queries, const float* gates, const OPERAND* keys, \
+    const OPERAND* values, float* output, const int heads, \
+    const int kv_heads, const int rows, const int capacity, \
+    const int base_position, const float scale \
+) { \
+    qwen_attention_prefill_mma_impl<OPERAND, DIM, GATE>( \
+        queries, gates, keys, values, output, heads, kv_heads, rows, \
+        capacity, base_position, scale); \
+}
+QWEN_ATTENTION_PREFILL_MMA(qwen_attention_prefill_mma_gate_f16_256_s8, __half, 256, true)
+QWEN_ATTENTION_PREFILL_MMA(qwen_attention_prefill_mma_f16_256_s8, __half, 256, false)
+QWEN_ATTENTION_PREFILL_MMA(qwen_attention_prefill_mma_gate_bf16_256_s8, __nv_bfloat16, 256, true)
+QWEN_ATTENTION_PREFILL_MMA(qwen_attention_prefill_mma_bf16_256_s8, __nv_bfloat16, 256, false)
+#undef QWEN_ATTENTION_PREFILL_MMA
+#endif
+
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 template<int maximum_head_dim>
 __device__ void kv_attention_fused_merge_impl(
     const float* partial,
@@ -15639,6 +16206,107 @@ void qwen4_group_rms(
     }
 }
 
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// hc_post's inject, the next hc_pre's grouped rms and its Q8 quantization in
+// one launch: qwen4_hc_inject, qwen4_group_rms and quantize_q8_blocks over the
+// normed streams, with each step's arithmetic and reduction order unchanged,
+// so the streams, the normed floats and the Q8 blocks are bit-identical to
+// the three-launch chain. One block per stream (as qwen4_group_rms). With a
+// stride of blockDim (a multiple of 32) over a group_size that is a multiple
+// of 32, the thread that norms element i is lane i%32 of the warp that owns
+// Q8 block i/32, so the quantization needs no further exchange.
+// block_output == nullptr skips the inject.
+extern "C" __global__
+void qwen4_hc_inject_rms_q8(
+    float* streams, const float* block_output, const float* inject_raw,
+    const float* weights, float* output, signed char* quantized,
+    __half* scales, const int hc, const int group_size, const float epsilon
+) {
+    const int group = blockIdx.x;
+    float* in = streams + (long long)group * group_size;
+    float* out = output + (long long)group * group_size;
+    const float* w = weights + (long long)group * group_size;
+    const int lane = threadIdx.x & 31;
+    // The common shape (2048 per stream, 256 threads): eight elements a
+    // thread, every load issued before the first is used. The strided loop
+    // below waits out one load's latency per step, twice; this is the same
+    // arithmetic in the same order, so the result is identical.
+    if (group_size == 8 * (int)blockDim.x) {
+        float value[8], scale_w[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) value[k] = in[threadIdx.x + k * blockDim.x];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) scale_w[k] = w[threadIdx.x + k * blockDim.x];
+        if (block_output != nullptr) {
+            float added[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) added[k] = block_output[threadIdx.x + k * blockDim.x];
+            const float gate = 2.0f / (1.0f + expf(-inject_raw[group] / (float)hc));
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                value[k] += gate * added[k];
+                in[threadIdx.x + k * blockDim.x] = value[k];
+            }
+        }
+        float partial = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) partial += value[k] * value[k];
+        partial = block_reduce_sum(partial);
+        __shared__ float fast_scale;
+        if (threadIdx.x == 0)
+            fast_scale = rsqrtf(partial / (float)group_size + epsilon);
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = threadIdx.x + k * blockDim.x;
+            const float normed = value[k] * fast_scale * scale_w[k];
+            out[i] = normed;
+            float maximum = fabsf(normed);
+            for (int offset = 16; offset > 0; offset >>= 1)
+                maximum = fmaxf(maximum, __shfl_down_sync(0xffffffff, maximum, offset));
+            maximum = __shfl_sync(0xffffffff, maximum, 0);
+            const float block_scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+            const long long element = (long long)group * group_size + i;
+            if (lane == 0) scales[element / 32] = __float2half(block_scale);
+            quantized[element] = (signed char)max(-127, min(127, __float2int_rn(normed / block_scale)));
+        }
+        return;
+    }
+    float partial = 0.0f;
+    if (block_output != nullptr) {
+        const float gate = 2.0f / (1.0f + expf(-inject_raw[group] / (float)hc));
+        for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
+            in[i] += gate * block_output[i];
+            partial += in[i] * in[i];
+        }
+    } else {
+        for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
+            partial += in[i] * in[i];
+        }
+    }
+    partial = block_reduce_sum(partial);
+    __shared__ float scale;
+    if (threadIdx.x == 0)
+        scale = rsqrtf(partial / (float)group_size + epsilon);
+    __syncthreads();
+    for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
+        const float value = in[i] * scale * w[i];
+        out[i] = value;
+        float maximum = fabsf(value);
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            maximum = fmaxf(maximum, __shfl_down_sync(0xffffffff, maximum, offset));
+        }
+        maximum = __shfl_sync(0xffffffff, maximum, 0);
+        const float block_scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+        const long long element = (long long)group * group_size + i;
+        if (lane == 0) scales[element / 32] = __float2half(block_scale);
+        quantized[element] = (signed char)max(-127, min(127, __float2int_rn(value / block_scale)));
+    }
+}
+
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // silu(x / divisor) in place; the low-rank mixer's activation.
 extern "C" __global__
 void qwen4_silu_scale(float* values, const int count, const float divisor) {
@@ -15794,28 +16462,84 @@ void qwen4_hc_down_inject_q8(
     }
 }
 
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // A warp per hidden index, as in qwen4_hc_up_mix. Its up rows are only
 // low_rank/32 groups (8 at low_rank 256, 272 bytes), so four lanes share a
 // group, eight values each, and the warp issues the loads of up to four
 // stream rows before reducing any of them. The activation is the float
 // silu(low / divisor) and the weights are d*q, as the reference dequantizes.
-extern "C" __global__
+// 256 threads, at most 40 registers: six blocks a SM, so the 256 blocks of
+// hidden 2048 fit one wave on a 46-SM card (at 48 registers it took two).
+extern "C" __global__ __launch_bounds__(256, 6)
 void qwen4_hc_up_mix_q8(
     const float* low, const unsigned char* up, const float* normed,
     float* block_input, const int hc, const int hidden_size,
     const int low_rank, const float divisor
 ) {
     extern __shared__ float activated[];
+    const int lane = threadIdx.x & 31;
+    const int i = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int groups = low_rank >> 5;
+    const long long row_bytes = (long long)groups * 34;
+    // The common shape (low_rank 256: one unit a lane, at most four streams):
+    // the weights do not depend on the activation, so their loads go out
+    // before the silu and its barrier instead of after them, and the two
+    // memory latencies overlap. Same products in the same order as below.
+    if (groups == 8 && hc <= 4) {
+        const int group = lane >> 2;
+        const int quarter = lane & 3;
+        float d[4];
+        unsigned short bits[4][4];
+        if (i < hidden_size) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (k >= hc) break;
+                const long long row = (long long)k * hidden_size + i;
+                const unsigned char* base = up + row * row_bytes + (long long)group * 34;
+                d[k] = __half2float(*(const __half*)base);
+                const unsigned short* quants =
+                    (const unsigned short*)(base + 2 + quarter * 8);
+                #pragma unroll
+                for (int pair = 0; pair < 4; ++pair) bits[k][pair] = quants[pair];
+            }
+        }
+        for (int j = threadIdx.x; j < low_rank; j += blockDim.x) {
+            const float x = low[j] / divisor;
+            activated[j] = x / (1.0f + expf(-x));
+        }
+        __syncthreads();
+        if (i >= hidden_size) return;
+        const float* values = activated + group * 32 + quarter * 8;
+        float total = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (k >= hc) break;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                const unsigned short b = bits[k][pair];
+                sum += (float)(signed char)(b & 0xff) * values[2 * pair]
+                     + (float)(signed char)(b >> 8) * values[2 * pair + 1];
+            }
+            float value = 0.0f + sum * d[k];
+            for (int offset = 16; offset > 0; offset >>= 1)
+                value += __shfl_down_sync(0xffffffff, value, offset);
+            if (lane == 0) {
+                const long long row = (long long)k * hidden_size + i;
+                const float gate = 1.0f / (1.0f + expf(-value));
+                total += gate * normed[row];
+            }
+        }
+        if (lane == 0) block_input[i] = total / (float)hc;
+        return;
+    }
     for (int j = threadIdx.x; j < low_rank; j += blockDim.x) {
         const float x = low[j] / divisor;
         activated[j] = x / (1.0f + expf(-x));
     }
     __syncthreads();
-    const int lane = threadIdx.x & 31;
-    const int i = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (i >= hidden_size) return;
-    const int groups = low_rank >> 5;
-    const long long row_bytes = (long long)groups * 34;
     float total = 0.0f;
     for (int first = 0; first < hc; first += 4) {
         const int count = min(4, hc - first);

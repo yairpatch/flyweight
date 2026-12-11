@@ -2870,6 +2870,7 @@ class NativeV2InferenceService(InferenceService):
         *,
         mtp_model_path: Path | str | None = None,
         mmproj_path: Path | str | None = None,
+        ple_path: Path | str | None = None,
         image_max_tokens: int = 1024,
         image_urls: str = "allow",
         image_model_path: Path | str | None = None,
@@ -2924,7 +2925,8 @@ class NativeV2InferenceService(InferenceService):
             *_generation_config_for_model(model_path), generation_defaults
         )
         self.v2_model = V2Model(
-            model_path, mtp_model=mtp_model_path, mmproj=mmproj_path)
+            model_path, mtp_model=mtp_model_path, mmproj=mmproj_path,
+            ple=ple_path)
         self.image_max_tokens = int(image_max_tokens)
         self.image_urls = image_urls
         # The image model loads before the chat runtime plans its memory, so

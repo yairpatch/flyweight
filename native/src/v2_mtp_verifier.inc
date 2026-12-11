@@ -394,7 +394,9 @@ void qwen_forward_rows(
     // the expert phase and the combine run once over the whole chunk, so a
     // chunk larger than the core scratch still routes and streams its experts
     // once. Replaces the two-half schedule for those chunks.
-    const int core_rows=static_cast<int>(runtime.prefill_core_rows);
+    const int core_rows=static_cast<int>(
+        runtime.prefill_lend_active&&runtime.prefill_lend_wide
+            ?runtime.wide_chunk_core_rows:runtime.prefill_core_rows);
     const bool sub_spans=runtime.qwen4exp&&core_rows>0&&total_rows>core_rows&&
         expert_phase==flyweight::v2::ExpertExecutionPhase::prefill;
     const bool pipelined=pipeline_enabled&&pipeline_half>0&&experts>0&&
@@ -443,23 +445,45 @@ void qwen_forward_rows(
         :runtime.workspace_bytes;
     // The expert stream of this chunk: the base arena, or under the wide
     // lend the two-layer arena, its one-slot mirror and the wide scratch,
-    // all in the lent cache tail behind the workspace.
-    const std::uint64_t stream_arena=lend_wide
-        ?runtime.prefill_lend_base+runtime.wide_chunk_arena_offset
-        :runtime.prefill_stream_arena;
-    const std::uint64_t stream_arena_bytes=lend_wide
-        ?runtime.wide_chunk_arena_bytes:runtime.prefill_stream_bytes;
-    void*const stream_mirror=lend_wide
-        ?runtime.wide_chunk_mirror:runtime.prefill_stream_mirror;
-    const int stream_mirror_slots=lend_wide
-        ?1:FlyweightV2QwenRuntime::kStreamMirrorSlots;
-    const std::uint64_t stream_scratch_base=lend_wide
-        ?runtime.prefill_lend_base+runtime.wide_chunk_scratch_offset
-        :runtime.prefill_stream_scratch;
-    const std::uint64_t stream_scratch_span=lend_wide
-        ?runtime.wide_chunk_scratch_span:runtime.prefill_stream_scratch_span;
-    const std::uint64_t stream_scratch_rows=lend_wide
-        ?runtime.wide_chunk_rows:runtime.prefill_stream_scratch_rows;
+    // all in the lent cache tail behind the workspace. A lent stream
+    // (prefill_stream_lent) sits behind a lent workspace or, for a short
+    // chunk, alone in the tail with scratch for base_rows_capacity rows;
+    // outside a lend it does not exist and nothing streams.
+    std::uint64_t stream_arena=runtime.prefill_stream_arena;
+    std::uint64_t stream_arena_bytes=runtime.prefill_stream_bytes;
+    void*stream_mirror=runtime.prefill_stream_mirror;
+    int stream_mirror_slots=FlyweightV2QwenRuntime::kStreamMirrorSlots;
+    std::uint64_t stream_scratch_base=runtime.prefill_stream_scratch;
+    std::uint64_t stream_scratch_span=runtime.prefill_stream_scratch_span;
+    std::uint64_t stream_scratch_rows=runtime.prefill_stream_scratch_rows;
+    if(lend_wide){
+        stream_arena=runtime.prefill_lend_base+runtime.wide_chunk_arena_offset;
+        stream_arena_bytes=runtime.wide_chunk_arena_bytes;
+        stream_mirror=runtime.wide_chunk_mirror;
+        stream_mirror_slots=1;
+        stream_scratch_base=runtime.prefill_lend_base+runtime.wide_chunk_scratch_offset;
+        stream_scratch_span=runtime.wide_chunk_scratch_span;
+        stream_scratch_rows=runtime.wide_chunk_rows;
+    }else if(runtime.prefill_stream_lent&&runtime.prefill_lend_active){
+        stream_arena=runtime.prefill_lend_base+runtime.stream_lend_arena_offset;
+        stream_scratch_base=runtime.prefill_lend_base+runtime.stream_lend_scratch_offset;
+    }else if(runtime.prefill_stream_lent&&runtime.stream_lend_small_base){
+        stream_arena=runtime.stream_lend_small_base;
+        stream_scratch_base=stream_arena+
+            device_align(runtime.prefill_stream_bytes);
+        stream_scratch_span=runtime.stream_lend_small_span;
+        stream_scratch_rows=std::max<std::uint32_t>(runtime.base_rows_capacity,9);
+    }else if(runtime.prefill_stream_lent){
+        stream_arena=0;
+        stream_arena_bytes=0;
+        stream_mirror=nullptr;
+        stream_scratch_base=0;
+        stream_scratch_span=0;
+        stream_scratch_rows=0;
+    }
+    if(runtime.prefill_stream_lent&&!lend_wide&&stream_scratch_rows&&
+       rows>static_cast<int>(stream_scratch_rows))
+        throw std::runtime_error("native Qwen rows forward exceeds the lent stream scratch");
     if(workspace_layout.bytes>rows_workspace_bytes)
         throw std::runtime_error("native Qwen rows forward workspace is too small");
     if(host_layout.bytes>runtime.host_staging_bytes)
@@ -1305,6 +1329,14 @@ void qwen_forward_rows(
         //             and the Q8 rows at the hidden-width stride they use there.
         enum class Addressing{absolute,core,experts};
         Addressing addressing=Addressing::absolute;
+        // A core sub-span leaves its routes and its expert input on the
+        // device: core_sub_spans brings the whole span's back after the last
+        // sub-span, and the one-chunk tier, whose experts all run on the GPU,
+        // leaves the input there (input_on_host) unless a CPU sweep turns out
+        // to need it. The input is 8 KB a row; sent per sub-span it idled the
+        // stream for 190 ms of a 14.7K-token prompt and moved 4.8 GB.
+        bool routes_deferred=false;
+        bool input_on_host=true;
     };
     // Prefill expert streaming stages one expert set per layer, chosen by
     // whichever half reaches the layer first, into the arena slice of the
@@ -2408,7 +2440,40 @@ void qwen_forward_rows(
             const bool verify_decode_attention=
                 rows<=kQ8RowBatch&&!qsa_chunk_selecting&&!laguna&&!ungated&&
                 qwen_verify_decode_attention_enabled();
+            // One fused tensor-core launch where a kernel exists for the
+            // shape (256-dim heads in 8-way groups: Qwen4-35B). It keeps the
+            // scores in registers, where the GEMM routine below writes them
+            // out, runs a softmax pass over them and reads them back.
+            // FLYWEIGHT_ATTN_PREFILL_MMA=0 restores the GEMM routine.
+            const char*mma_prefill_env=std::getenv("FLYWEIGHT_ATTN_PREFILL_MMA");
+            const bool mma_prefill_enabled=!(mma_prefill_env&&mma_prefill_env[0]=='0');
+            const char*mma_prefill_kernel=nullptr;
+            // Not on the CPU backend: a process that ran CUDA earlier still
+            // holds the module's handles, so the name lookup below succeeds
+            // there for a kernel the host corpus does not have.
+            if(mma_prefill_enabled&&!flyweight_backend_is_cpu()&&
+               !verify_decode_attention&&
+               !qsa_chunk_selecting&&!laguna&&!layer.attention_window&&
+               (cublas_prefill_forced||max_tokens>=512)&&!cublas_prefill_disabled&&
+               (runtime.options.cache_type_k==1||runtime.options.cache_type_k==2)&&
+               runtime.options.cache_type_v==runtime.options.cache_type_k&&
+               head_dim==256&&heads==kv_heads*8&&
+               static_cast<int>(runtime.position)+span_begin+rows<=capacity){
+                const bool bf16=runtime.options.cache_type_k==2;
+                const char*name=ungated
+                    ?(bf16?"qwen_attention_prefill_mma_bf16_256_s8"
+                          :"qwen_attention_prefill_mma_f16_256_s8")
+                    :(bf16?"qwen_attention_prefill_mma_gate_bf16_256_s8"
+                          :"qwen_attention_prefill_mma_gate_f16_256_s8");
+                if(flyweight_gpu_kernel_available(name))mma_prefill_kernel=name;
+            }
+            if(mma_prefill_kernel){
+                int base=static_cast<int>(runtime.position)+span_begin;
+                void*attention_args[]={const_cast<std::uint64_t*>(&queries),const_cast<std::uint64_t*>(&gates),&cache_keys,&cache_values,const_cast<std::uint64_t*>(&third),const_cast<int*>(&heads),const_cast<int*>(&kv_heads),&rows,&capacity,&base,&scale};
+                launch(mma_prefill_kernel,(static_cast<std::uint32_t>(rows)+15)/16,static_cast<std::uint32_t>(kv_heads),256,attention_args);
+            }
             const bool cublas_prefill_done=
+                mma_prefill_kernel||(
                 !verify_decode_attention&&
                 !qsa_chunk_selecting&&
                 cublas_prefill_requested&&!laguna&&!layer.attention_window&&
@@ -2430,7 +2495,7 @@ void qwen_forward_rows(
                     runtime.stream,heads,kv_heads,head_dim,rows,capacity,
                     static_cast<int>(runtime.position)+span_begin,
                     0,
-                    cublas_tile_rows,cublas_block_tokens,scale,ungated?0:1)==0;
+                    cublas_tile_rows,cublas_block_tokens,scale,ungated?0:1)==0);
             // FLYWEIGHT_ATTN_PREFILL_TRACE=1: which attention path actually ran,
             // printed for the first few layers. The cuBLAS attempt fails
             // silently by design (missing library, kernel, workspace), so a
@@ -2440,8 +2505,8 @@ void qwen_forward_rows(
                 static int shown=0;
                 if(shown<4){++shown;
                     std::fprintf(stderr,
-                        "[attn-prefill] layer=%u cublas=%d requested=%d tile=%d block=%d rows=%d\n",
-                        layer_number,(int)cublas_prefill_done,
+                        "[attn-prefill] layer=%u mma=%d cublas=%d requested=%d tile=%d block=%d rows=%d\n",
+                        layer_number,(int)(mma_prefill_kernel!=nullptr),(int)cublas_prefill_done,
                         (int)cublas_prefill_requested,cublas_tile_rows,
                         cublas_block_tokens,rows);}
             }
@@ -2806,8 +2871,10 @@ void qwen_forward_rows(
             static_cast<std::uint64_t>(rows)*top_k*sizeof(float);
         const auto input_bytes=
             static_cast<std::uint64_t>(rows)*hidden_size*sizeof(float);
-        if(flyweight_gpu_download(selected_host,selected_device,selected_bytes,runtime.stream)!=0||flyweight_gpu_download(weights_host,route_weights,weights_bytes,runtime.stream)!=0||flyweight_gpu_download(input_host,normalized,input_bytes,runtime.stream)!=0)
-            throw std::runtime_error("native Qwen rows forward route transfer failed");
+        if(!span.routes_deferred){
+            if(flyweight_gpu_download(selected_host,selected_device,selected_bytes,runtime.stream)!=0||flyweight_gpu_download(weights_host,route_weights,weights_bytes,runtime.stream)!=0||flyweight_gpu_download(input_host,normalized,input_bytes,runtime.stream)!=0)
+                throw std::runtime_error("native Qwen rows forward route transfer failed");
+        }
         if(flyweight_gpu_event_record(span.route_event,runtime.stream)!=0)throw std::runtime_error("native Qwen rows forward route event failed");
         // Shared expert gate/up as two tiled GEMMs into the halves of the
         // `first` scratch (silu_mul expects gate at [0, n) and up at [n, 2n)
@@ -3581,6 +3648,15 @@ void qwen_forward_rows(
             for(int route=0;route<rows*layer_top_k;++route)
                 if(weights_host[route]!=0.0f)++vp.cpu_routes;
         }
+        if(any_cpu&&!span.input_on_host){
+            // The one-chunk tier found routes its stream did not take.
+            if(flyweight_gpu_download(input_host,normalized,
+                   static_cast<std::uint64_t>(rows)*hidden_size*sizeof(float),
+                   runtime.stream)!=0||
+               flyweight_gpu_stream_sync(runtime.stream)!=0)
+                throw std::runtime_error("native Qwen rows forward input transfer failed");
+            span.input_on_host=true;
+        }
         if(any_cpu){
             const auto cpu_expert_started=std::chrono::steady_clock::now();
             if(runtime.nemotron){
@@ -3791,13 +3867,16 @@ void qwen_forward_rows(
                 !routed_gate.empty()&&!routed_up.empty()&&!routed_down.empty()&&
                 !routed_route_weights.empty();
             // Experts with enough routes take the 128-token tile, which decodes
-            // their weights a quarter as often. The _MIN shape has no wide
-            // variant, and a wide block must fit the per-tile scratch.
+            // their weights a quarter as often. Every role needs its "_w"
+            // kernel, and a wide block must fit the per-tile scratch.
             // FLYWEIGHT_ROUTED_WIDE=0 keeps every expert on the 32-token tile.
             static const char*wide_env=std::getenv("FLYWEIGHT_ROUTED_WIDE");
+            auto routed_has_wide=[&](const std::string&kernel){
+                return flyweight_gpu_kernel_available((kernel+"_w").c_str())!=0;
+            };
             const bool routed_wide=routed_moe&&!(wide_env&&wide_env[0]=='0')&&
-                !routed_is_min(gate_type)&&!routed_is_min(up_type)&&
-                !routed_is_min(down_type)&&
+                routed_has_wide(routed_gate)&&routed_has_wide(routed_up)&&
+                routed_has_wide(routed_down)&&
                 stream_cap>=static_cast<std::uint64_t>(
                     flyweight::v2::moe::kMmqWideBlockSize);
             if(routed_moe){
@@ -3915,12 +3994,16 @@ void qwen_forward_rows(
                                 const_cast<std::uint64_t*>(&output),
                                 &in_size,&out_size,token_map,scale_stride,
                                 &tile_count};
-                            const std::uint32_t row_tile=is_min?64u:128u;
+                            // Only the 32-token asymmetric kernel has its own
+                            // shape (64 rows, 16 warps); its "_w" kernel is the
+                            // plain 128-row, 8-warp tile.
+                            const bool min_shape=is_min&&!wide;
+                            const std::uint32_t row_tile=min_shape?64u:128u;
                             launch((name+suffix).c_str(),
                                    (static_cast<std::uint32_t>(out_size)+row_tile-1)
                                        /row_tile,
                                    static_cast<std::uint32_t>(count),
-                                   is_min?512u:256u,args);
+                                   min_shape?512u:256u,args);
                         };
                         routed_launch(routed_gate,routed_is_min(gate_type),
                             routed_role_ptrs[0],
@@ -4154,6 +4237,7 @@ void qwen_forward_rows(
             sub.begin=begin;
             sub.count=stop-begin;
             sub.addressing=RowsSpan::Addressing::core;
+            sub.routes_deferred=true;
             moe=queue_core(sub,layer);
             span.hidden=sub.hidden;
             span.residual=sub.residual;
@@ -4162,6 +4246,30 @@ void qwen_forward_rows(
                     qwen_prefill_snapshot_copy(runtime,checkpoint.device,false,
                                                static_cast<int>(layer));
             begin=stop;
+        }
+        if(moe&&span.count>0){
+            const auto row=static_cast<std::uint64_t>(span.begin);
+            const auto routes=static_cast<std::uint64_t>(span.count)*top_k;
+            if(flyweight_gpu_download(
+                   reinterpret_cast<std::int32_t*>(staging+host_layout.selected.offset)+row*top_k,
+                   workspace_layout.selected_device.address(rows_workspace)+
+                       row*top_k*sizeof(std::int32_t),
+                   routes*sizeof(std::int32_t),runtime.stream)!=0||
+               flyweight_gpu_download(
+                   reinterpret_cast<float*>(staging+host_layout.weights.offset)+row*top_k,
+                   workspace_layout.route_weights.address(rows_workspace)+
+                       row*top_k*sizeof(float),
+                   routes*sizeof(float),runtime.stream)!=0||
+               (!lend_wide&&flyweight_gpu_download(
+                   reinterpret_cast<float*>(staging+host_layout.input.offset)+row*hidden_size,
+                   workspace_layout.normalized.address(rows_workspace)+
+                       row*hidden_size*sizeof(float),
+                   static_cast<std::uint64_t>(span.count)*hidden_size*sizeof(float),
+                   runtime.stream)!=0))
+                throw std::runtime_error("native Qwen rows forward route transfer failed");
+            if(flyweight_gpu_event_record(span.route_event,runtime.stream)!=0)
+                throw std::runtime_error("native Qwen rows forward route event failed");
+            span.input_on_host=!lend_wide;
         }
         return moe;
     };
@@ -4379,10 +4487,13 @@ void qwen_prefill_rows(
     if(runtime.gemma4){gemma4_prefill_rows(runtime,tokens,rows);return;}
     const auto started=std::chrono::steady_clock::now();
     const bool had_mtp_target_hidden=runtime.mtp_has_target_hidden;
-    const QwenPrefillLend lend(runtime,runtime.prefill_lend&&runtime.prefill_lend_slots&&
-        rows>static_cast<int>(runtime.base_rows_capacity),
-        runtime.wide_chunk_slots&&
-        rows>static_cast<int>(runtime.prefill_stream_scratch_rows));
+    const bool lend_rows=runtime.prefill_lend&&runtime.prefill_lend_slots&&
+        rows>static_cast<int>(runtime.base_rows_capacity);
+    const QwenPrefillLend lend(runtime,
+        lend_rows||(runtime.prefill_stream_lent&&runtime.stream_lend_small_slots),
+        !lend_rows?QwenLendKind::stream
+        :runtime.wide_chunk_slots&&rows>static_cast<int>(runtime.prefill_stream_scratch_rows)
+            ?QwenLendKind::wide:QwenLendKind::rows);
     qwen_forward_rows(runtime,tokens,rows,nullptr,nullptr);
     if(runtime.options.mtp_drafts){
         const auto preserved=runtime.prefill_lend_active

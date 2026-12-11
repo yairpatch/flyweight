@@ -678,6 +678,12 @@ def _library() -> ctypes.CDLL:
                     ctypes.POINTER(ctypes.c_uint64),
                 ]
                 lib.flyweight_v2_model_chat_template.restype = ctypes.c_int
+                lib.flyweight_v2_model_open_ple.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                lib.flyweight_v2_model_open_ple.restype = ctypes.c_int
                 lib.flyweight_v2_model_attach_mtp.argtypes = [
                     ctypes.c_void_p,
                     ctypes.c_char_p,
@@ -2336,8 +2342,12 @@ class V2Model:
         *,
         mtp_model: str | Path | None = None,
         mmproj: str | Path | None = None,
+        ple: str | Path | None = None,
     ):
         self.path = Path(path)
+        # qwen4exp's n-gram table from a file of its own (a table-only GGUF,
+        # or the shard of another quant that holds it).
+        self.ple_path = Path(ple) if ple is not None else None
         self.mtp_model_path = Path(mtp_model) if mtp_model is not None else None
         self.mmproj_path = Path(mmproj) if mmproj is not None else None
         self._lib = _library()
@@ -2345,8 +2355,10 @@ class V2Model:
         self._tensor_catalog: dict[str, dict[str, object]] | None = None
         try:
             self._check(
-                self._lib.flyweight_v2_model_open(
-                    str(self.path).encode(), ctypes.byref(self._handle)
+                self._lib.flyweight_v2_model_open_ple(
+                    str(self.path).encode(),
+                    str(self.ple_path).encode() if self.ple_path is not None else None,
+                    ctypes.byref(self._handle),
                 )
             )
             if self.mtp_model_path is not None:
@@ -3861,6 +3873,7 @@ class V2QwenRuntime:
             "format": 1,
             "model": identity(self.model.path),
             "mtp_model": identity(self.model.mtp_model_path),
+            "ple": identity(self.model.ple_path),
             "mmproj": identity(self.model.mmproj_path),
             "native": identity(Path(self._lib._name)),
             "cache_type_k": info["cache_type_k"],

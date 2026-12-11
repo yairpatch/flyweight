@@ -464,6 +464,11 @@ FLYWEIGHT_V2_API int flyweight_v2_hf_quant_options(const char* directory,
     FlyweightV2HfQuantOption* out, uint32_t capacity, uint32_t* count);
 
 FLYWEIGHT_V2_API int flyweight_v2_model_open(const char* path, FlyweightV2Model** out);
+// As above, with qwen4exp's n-gram table (per_layer_token_embd.weight) read
+// from `ple_path` -- a table-only GGUF, or the shard of another quant that
+// holds it -- instead of from the model's own files. Null or empty `ple_path`
+// is flyweight_v2_model_open.
+FLYWEIGHT_V2_API int flyweight_v2_model_open_ple(const char* path, const char* ple_path, FlyweightV2Model** out);
 
 /* Vision: a llama.cpp-style `mmproj-*.gguf` (projector `qwen3vl_merger`)
    attached beside a Qwen checkpoint. Images reach the language model as
