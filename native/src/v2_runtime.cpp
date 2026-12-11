@@ -8421,7 +8421,13 @@ std::uint64_t qwen_cpu_moe_prefetch(
         mine += since_poll;
         touched.fetch_add(mine, std::memory_order_relaxed);
         // Keep the loads: the sum is never used, but the compiler cannot know.
+#if defined(_MSC_VER) && !defined(__clang__)
+        // MSVC has no GNU inline asm; a volatile store forces the same sum.
+        volatile std::uint64_t keep = sink;
+        (void)keep;
+#else
         __asm__ volatile("" : : "r"(sink) : "memory");
+#endif
     }
     if (stopped) *stopped = stop.load();
     return touched.load();
