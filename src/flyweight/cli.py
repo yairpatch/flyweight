@@ -603,6 +603,12 @@ def _add_runtime_options(
              "embedded in the target model is used",
     )
     add(
+        placement, "--ple", type=Path, metavar="PATH",
+        help="read a Qwen4 model's n-gram (PLE / Engram) table from this "
+             "file instead of the model's own last shard: a table-only GGUF, "
+             "or the shard of another quant of the same model that holds it",
+    )
+    add(
         placement, "--mmproj", type=Path, metavar="PATH",
         help="vision tower (llama.cpp mmproj-*.gguf, qwen3vl_merger projector) "
              "for image input on Qwen 3.5-family and Qwen3.8-Flash-Next "
@@ -1621,7 +1627,8 @@ def _plan(args: argparse.Namespace) -> int:
     _validate_runtime_args(args)
     _select_backend(args)
     mmproj = getattr(args, "mmproj", None)
-    with V2Model(args.model, mtp_model=args.mtp_model, mmproj=mmproj) as model:
+    with V2Model(args.model, mtp_model=args.mtp_model, mmproj=mmproj,
+                 ple=getattr(args, "ple", None)) as model:
         if str(model.config["architecture"]) == "raon1":
             from .v2 import RaonRuntime
 
@@ -1672,7 +1679,8 @@ def _benchmark(args: argparse.Namespace) -> int:
         raise SystemExit("invalid sampling options")
     if args.cold_cache:
         _drop_file_cache(args.model)
-    with V2Model(args.model, mtp_model=args.mtp_model) as model:
+    with V2Model(args.model, mtp_model=args.mtp_model,
+                     ple=getattr(args, "ple", None)) as model:
         prompt = _prompt_tokens(model, args)
         if not prompt:
             raise SystemExit("benchmark prompt must contain at least one token")
@@ -1824,7 +1832,7 @@ def _stop_tokens(model: V2Model) -> set[int]:
     return stops
 
 
-def _architecture(model_path: Path) -> str | None:
+def _architecture(model_path: Path, ple: Path | None = None) -> str | None:
     """The checkpoint's architecture, or None if it cannot be read.
 
     Used only to choose a service; a model that will not open is left to fail
@@ -1857,7 +1865,7 @@ def _architecture(model_path: Path) -> str | None:
 
     from .v2 import V2Error
     try:
-        with V2Model(model_path) as model:
+        with V2Model(model_path, ple=ple) as model:
             return str(model.config["architecture"])
     except (V2Error, OSError, KeyError):
         return None
@@ -1931,7 +1939,7 @@ def _deepseek4_service(args: argparse.Namespace, command: str):
 
 def _generate(args: argparse.Namespace) -> int:
     _validate_runtime_args(args)
-    if _architecture(args.model) == "deepseek4":
+    if _architecture(args.model, getattr(args, "ple", None)) == "deepseek4":
         service = _deepseek4_service(args, "generate")
     else:
         # `generate` accepted --backend and never acted on it: only `serve`
@@ -1942,6 +1950,7 @@ def _generate(args: argparse.Namespace) -> int:
             args.model,
             mtp_model_path=args.mtp_model,
             mmproj_path=getattr(args, "mmproj", None),
+            ple_path=getattr(args, "ple", None),
             image_max_tokens=getattr(args, "image_max_tokens", 1024),
             image_urls=getattr(args, "image_urls", "allow"),
             context_window=args.context_window,
@@ -2007,7 +2016,7 @@ def _sampling_overrides(args: argparse.Namespace) -> dict[str, float | int]:
 
 def _serve(args: argparse.Namespace) -> int:
     _validate_runtime_args(args)
-    if _architecture(args.model) == "deepseek4":
+    if _architecture(args.model, getattr(args, "ple", None)) == "deepseek4":
         return _serve_http(args, _deepseek4_service(args, "serve"))
     _select_backend(args)
     from .v2_server import NativeV2InferenceService
@@ -2021,6 +2030,7 @@ def _serve(args: argparse.Namespace) -> int:
         args.model,
         mtp_model_path=args.mtp_model,
         mmproj_path=getattr(args, "mmproj", None),
+        ple_path=getattr(args, "ple", None),
         image_max_tokens=getattr(args, "image_max_tokens", 1024),
         image_urls=getattr(args, "image_urls", "allow"),
         image_model_path=getattr(args, "image_model", None),
@@ -2137,7 +2147,7 @@ def _gather_imatrix(args: argparse.Namespace) -> int:
         print("calibration text is empty", file=sys.stderr)
         return 2
     chunk = max(32, int(args.chunk))
-    with V2Model(args.model) as model:
+    with V2Model(args.model, ple=getattr(args, "ple", None)) as model:
         tokens = model.tokenize(text, capacity=len(text.encode()) + 16)
         pieces = [tokens[i:i + chunk] for i in range(0, len(tokens), chunk)]
         # A short tail skews the statistics of every channel it touches
@@ -2641,7 +2651,7 @@ def _run(argv: list[str] | None = None) -> int:
         return desktop.main(flag)
     _resolve_quant(args)
     if args.command in {"inspect", "inspect-gguf-v2", "inspect-gguf"}:
-        with V2Model(args.model) as model:
+        with V2Model(args.model, ple=getattr(args, "ple", None)) as model:
             print(json.dumps({"model": model.info, "config": model.config,
                               "tensors": list(model.tensors())}, indent=2))
         return 0
@@ -2665,7 +2675,8 @@ def _run(argv: list[str] | None = None) -> int:
     if args.command in {"probe", "probe-native-v2", "probe-qwen-native-v2", "probe-native"}:
         _validate_runtime_args(args)
         _select_backend(args)
-        with V2Model(args.model, mtp_model=args.mtp_model) as model:
+        with V2Model(args.model, mtp_model=args.mtp_model,
+                     ple=getattr(args, "ple", None)) as model:
             prompt = _prompt_tokens(model, args)
             options = _runtime_options(args)
             options["context_limit"] = args.context

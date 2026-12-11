@@ -133,6 +133,9 @@ FLYWEIGHT_API int flyweight_gpu_attention_cache(
     std::int32_t capacity,
     float scale
 );
+// Current and maximum PCIe link speed of the active device in tenths of a
+// GT/s. 0 on success; -1 off Linux, on ROCm, or when sysfs has no answer.
+FLYWEIGHT_API int flyweight_gpu_pcie_link_speed(int* current_tenths, int* maximum_tenths);
 // 1 when the compiled kernel module defines `name`, 0 otherwise.
 FLYWEIGHT_API int flyweight_gpu_kernel_available(const char* name);
 // 1 when cuBLAS is loaded and available, 0 otherwise.

@@ -76,6 +76,7 @@ def split_gguf(
     stem: str = "model",
     metadata_only_first: bool = False,
     pad_empty: bool = True,
+    alone_last: str | None = None,
 ) -> Path:
     """Write `source` as `shards` files and return the path of the first.
 
@@ -83,6 +84,8 @@ def split_gguf(
     opened file holds all of the metadata and none of the tensors.
     ``pad_empty=False`` ends a tensorless shard right after its header, without
     padding up to the alignment, as some published splits do.
+    ``alone_last`` names a tensor that gets the last shard to itself, the way
+    Qwen4 checkpoints ship their n-gram table.
     """
     if shards < 1:
         raise ValueError("a split needs at least one shard")
@@ -133,8 +136,17 @@ def split_gguf(
     buckets: list[list[tuple[str, tuple[int, ...], int, int]]] = [[] for _ in range(shards)]
     carriers = shards - 1 if metadata_only_first and shards > 1 else shards
     first = 1 if metadata_only_first and shards > 1 else 0
-    for index, tensor in enumerate(tensors):
-        buckets[first + index * carriers // max(len(tensors), 1)].append(tensor)
+    spread = tensors
+    if alone_last is not None:
+        if shards < 2:
+            raise ValueError("alone_last needs a shard for the rest")
+        spread = [tensor for tensor in tensors if tensor[0] != alone_last]
+        buckets[-1] = [tensor for tensor in tensors if tensor[0] == alone_last]
+        if not buckets[-1]:
+            raise ValueError(f"no tensor named {alone_last}")
+        carriers -= 1
+    for index, tensor in enumerate(spread):
+        buckets[first + index * carriers // max(len(spread), 1)].append(tensor)
 
     paths = []
     for index, bucket in enumerate(buckets):

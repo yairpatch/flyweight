@@ -15,6 +15,7 @@
 #include <flyweight_cpu_backend.hpp>
 #include <flyweight_hip_prelude.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <cstdint>
@@ -1762,6 +1763,10 @@ extern "C" int flyweight_gpu_compile(
              "qwen_attention_query_f16", "kv_attention_softmax_f16",
              "qwen_attention_query_bf16", "kv_attention_softmax_bf16",
              "qwen_attention_prefill_pack_f16",
+             "qwen_attention_prefill_mma_gate_f16_256_s8",
+             "qwen_attention_prefill_mma_f16_256_s8",
+             "qwen_attention_prefill_mma_gate_bf16_256_s8",
+             "qwen_attention_prefill_mma_bf16_256_s8",
              "kv_attention_prefill_softmax_f16",
              "kv_attention_prefill_block_softmax_f16",
              "qwen_attention_prefill_pack_bf16",
@@ -1981,7 +1986,7 @@ extern "C" int flyweight_gpu_compile(
              "bailing_q4k_matvec",
              // qwen4exp gated residual + PLE glue
              "qwen4_hc_init", "qwen4_group_rms", "qwen4_silu_scale",
-             "qwen4_hc_mix", "qwen4_hc_inject", "qwen4_ple_gate",
+             "qwen4_hc_mix", "qwen4_hc_inject", "qwen4_hc_inject_rms_q8", "qwen4_ple_gate",
              "qwen4_ple_gv", "qwen4_ple_conv_step", "qwen4_ple_add",
              "qwen4_hc_init_rows", "qwen4_group_rms_rows",
              "qwen4_hc_mix_rows", "qwen4_hc_inject_rows",
@@ -2345,9 +2350,26 @@ extern "C" int flyweight_gpu_upload_sync(
 
     if (destination == 0 || source == nullptr || bytes == 0 || !driver_ready())
         return -1;
-    return g_api.cuMemcpyHtoD(
-        static_cast<CUdeviceptr>(destination), source, static_cast<size_t>(bytes)
-    ) == 0 ? 0 : -2;
+    const CUresult direct = g_api.cuMemcpyHtoD(
+        static_cast<CUdeviceptr>(destination), source, static_cast<size_t>(bytes));
+    if (direct == 0) return 0;
+    // A source that straddles the edge of a page-locked range is refused
+    // (CUDA_ERROR_INVALID_VALUE). That happens when another runtime on the
+    // same model has registered its expert spans for direct paging: a static
+    // tensor sharing a page with that span is half registered. The error is
+    // not sticky, so bounce the copy through ordinary heap memory instead.
+    if (direct != 1) return -2;
+    constexpr std::uint64_t kBounceBytes = 16ull << 20;
+    std::vector<std::uint8_t> bounce(static_cast<std::size_t>(std::min(bytes, kBounceBytes)));
+    const auto* bytes_in = static_cast<const std::uint8_t*>(source);
+    for (std::uint64_t offset = 0; offset < bytes; offset += kBounceBytes) {
+        const auto chunk = std::min(kBounceBytes, bytes - offset);
+        std::memcpy(bounce.data(), bytes_in + offset, static_cast<std::size_t>(chunk));
+        if (g_api.cuMemcpyHtoD(static_cast<CUdeviceptr>(destination + offset),
+                               bounce.data(), static_cast<size_t>(chunk)) != 0)
+            return -2;
+    }
+    return 0;
 }
 
 extern "C" int flyweight_gpu_download(
@@ -4109,6 +4131,47 @@ extern "C" int flyweight_gpu_launch_named(
 // tensor-core kernels on __CUDA_ARCH__, so on a device below the floor they are
 // simply absent -- asking the module is exact, where a compute-capability test
 // on this side would be a second copy of the same rule, free to drift from it.
+// The current and maximum PCIe link speed of the active device, in tenths of
+// a GT/s (80 = Gen3, 320 = Gen5). Linux only, from sysfs; -1 elsewhere or when
+// the device cannot be placed on the bus. A laptop GPU drops its link to a
+// slower generation when it looks idle, and copies alone do not wake it, so
+// a transfer probe taken then reads the power-saving rate, not the link's.
+extern "C" int flyweight_gpu_pcie_link_speed(int* current_tenths, int* maximum_tenths) {
+    if (current_tenths) *current_tenths = 0;
+    if (maximum_tenths) *maximum_tenths = 0;
+#if defined(__linux__)
+    if (g_device < 0 || platform_is_hip() || g_api.cuDeviceGetAttribute == nullptr)
+        return -1;
+    constexpr int kAttributePciBusId = 33;
+    constexpr int kAttributePciDeviceId = 34;
+    constexpr int kAttributePciDomainId = 50;
+    int bus = 0, slot = 0, domain = 0;
+    if (g_api.cuDeviceGetAttribute(&bus, kAttributePciBusId, g_device) != 0
+        || g_api.cuDeviceGetAttribute(&slot, kAttributePciDeviceId, g_device) != 0
+        || g_api.cuDeviceGetAttribute(&domain, kAttributePciDomainId, g_device) != 0)
+        return -1;
+    auto read_speed = [&](const char* file) -> int {
+        char path[128];
+        std::snprintf(path, sizeof(path), "/sys/bus/pci/devices/%04x:%02x:%02x.0/%s",
+                      domain, bus, slot, file);
+        std::FILE* handle = std::fopen(path, "r");
+        if (handle == nullptr) return 0;
+        double rate = 0.0;
+        const int read = std::fscanf(handle, "%lf", &rate);
+        std::fclose(handle);
+        return read == 1 ? static_cast<int>(rate * 10.0 + 0.5) : 0;
+    };
+    const int current = read_speed("current_link_speed");
+    const int maximum = read_speed("max_link_speed");
+    if (current <= 0 || maximum <= 0) return -1;
+    if (current_tenths) *current_tenths = current;
+    if (maximum_tenths) *maximum_tenths = maximum;
+    return 0;
+#else
+    return -1;
+#endif
+}
+
 extern "C" int flyweight_gpu_kernel_available(const char* name) {
     if (name == nullptr) return 0;
     const auto found = g_functions.find(name);

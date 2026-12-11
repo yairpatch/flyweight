@@ -560,7 +560,8 @@ int check_tiled(const char* kernel, const Format& format,
 // answer for some real token, not merely wasted work.
 int check_routed_mmq(const char* kernel, const Format& format,
                      std::uint32_t threads, int input_size = 512,
-                     std::size_t align_pad = 0) {
+                     std::size_t align_pad = 0,
+                     int block_size = flyweight::v2::moe::kMmqBlockSize) {
     std::mt19937 rng(20260828);
     const int output_size = 9;
     const int rows = 7, top_k = 3, experts = 4;
@@ -585,7 +586,7 @@ int check_routed_mmq(const char* kernel, const Format& format,
 
     flyweight::v2::moe::AlignedRoutes aligned;
     flyweight::v2::moe::align_blocks(selected.data(), nullptr, routes, experts,
-                                   flyweight::v2::moe::kMmqBlockSize, aligned);
+                                   block_size, aligned);
     const int blocks = static_cast<int>(aligned.block_experts.size());
     std::vector<unsigned long long> expert_ptrs(
         static_cast<std::size_t>(experts));
@@ -615,9 +616,9 @@ int check_routed_mmq(const char* kernel, const Format& format,
     int compared = 0;
     for (int block = 0; block < blocks; ++block) {
         const int expert = aligned.block_experts[block];
-        for (int s = 0; s < flyweight::v2::moe::kMmqBlockSize; ++s) {
+        for (int s = 0; s < block_size; ++s) {
             const std::size_t slot =
-                static_cast<std::size_t>(block) * flyweight::v2::moe::kMmqBlockSize + s;
+                static_cast<std::size_t>(block) * block_size + s;
             const auto route = aligned.sorted_routes[slot];
             for (int out = 0; out < output_size; ++out) {
                 const double got = output[slot * output_size + out];
@@ -1175,6 +1176,13 @@ int main() {
     failures += check_routed_mmq("q4k_q8_mmq_routed", kQ4k, kMmqMinRoutedThreads);
     failures += check_routed_mmq("q5k_q8_mmq_routed", kQ5k, kMmqMinRoutedThreads);
     failures += check_routed_mmq("q2k_q8_mmq_routed", kQ2k, kMmqMinRoutedThreads);
+    // The 128-token "_w" tiles. The asymmetric ones are the plain 128 x 128
+    // shape (256 threads) carrying the _MIN correction, not the 16-warp form.
+    const int kWide = flyweight::v2::moe::kMmqWideBlockSize;
+    failures += check_routed_mmq("q6k_q8_mmq_routed_w", kQ6k, kMmqThreads, 512, 0, kWide);
+    failures += check_routed_mmq("q4k_q8_mmq_routed_w", kQ4k, kMmqThreads, 512, 0, kWide);
+    failures += check_routed_mmq("q5k_q8_mmq_routed_w", kQ5k, kMmqThreads, 512, 0, kWide);
+    failures += check_routed_mmq("q2k_q8_mmq_routed_w", kQ2k, kMmqThreads, 512, 0, kWide);
     failures += check_tiled("iq2xxs_q8_matmul_tiled", kIq2xxs, kTiledThreads);
     failures += check_tiled("iq3xxs_q8_matmul_tiled", kIq3xxs, kTiledThreads);
     failures += check_tiled("iq2xs_q8_matmul_tiled", kIq2xs, kTiledThreads);

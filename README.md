@@ -281,6 +281,7 @@ app's **Set up GPU** button does, and `flyweight serve` uses the result.
 | `--dense-requant auto\|q8\|off` | off | optionally repack BF16 dense weights to Q8_0 on the GPU; `auto` uses VRAM pressure and `q8` forces conversion |
 | `--mtp-drafts N` | 0 | speculative decode with the checkpoint's draft block, up to 8 |
 | `--mtp-model PATH` | | a standalone draft GGUF (Qwen MTP files, DSpark for DeepSeek-V4) |
+| `--ple PATH` | | a Qwen4 n-gram (PLE / Engram) table from its own file: a table-only GGUF, or another quant's last shard. Use it when the model's own table shard is absent or you want a different table precision |
 | `--backend auto\|cuda\|rocm\|cpu` | auto | `rocm` runs on an AMD RDNA GPU; `cpu` runs every kernel on the host |
 
 Expert modes:

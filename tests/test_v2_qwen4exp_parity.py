@@ -406,6 +406,74 @@ class Qwen4ExpCoreSubSpanTest(unittest.TestCase):
         self.assertEqual(whole, split)
 
 
+class Qwen4ExpFusedPrefillAttentionTest(unittest.TestCase):
+    """Prefill attention at the released checkpoint's head geometry (256-dim
+    heads, eight query heads to a KV head) runs as one tensor-core launch that
+    keeps the scores in registers. It must give the tokens the GEMM routine
+    it replaces gives, and the CPU backend's."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._directory = tempfile.TemporaryDirectory()
+        cls.path = Path(cls._directory.name) / "qwen4exp_fused_attention.gguf"
+        build_qwen4exp_gguf(
+            cls.path, Qwen4ExpSpec(heads=8, kv_heads=1, head_dim=256))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._directory.cleanup()
+
+    def _continue(self, backend: str, environment: dict[str, str]) -> tuple[list[int], str]:
+        # Three chunks, so the second and third attend over a prefix the
+        # chunk did not write, and a last chunk that is not a whole number of
+        # 16-row tiles.
+        prompt = [(7 * i + 3) % 88 + 6 for i in range(700)]
+        generated: list[int] = []
+        environment = {"FLYWEIGHT_PREFILL_ROWS": "256",
+                       "FLYWEIGHT_ATTN_PREFILL_TRACE": "1", **environment}
+        previous = {key: os.environ.get(key) for key in environment}
+        os.environ.update(environment)
+        V2Model.select_backend(backend)
+        # The trace goes to the C runtime's stderr, not sys.stderr.
+        saved = os.dup(2)
+        with tempfile.TemporaryFile() as captured:
+            os.dup2(captured.fileno(), 2)
+            try:
+                with V2Model(str(self.path)) as model:
+                    with model.native_qwen_runtime(context_limit=1024) as runtime:
+                        runtime.prepare()
+                        runtime.generate(
+                            prompt, 8,
+                            lambda token: (generated.append(token) or len(generated) < 8))
+            finally:
+                os.dup2(saved, 2)
+                os.close(saved)
+                for key, value in previous.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+                V2Model.select_backend("auto")
+            captured.seek(0)
+            trace = captured.read().decode(errors="replace")
+        return generated, trace
+
+    def test_fused_kernel_matches_the_gemm_routine_and_the_cpu(self) -> None:
+        if not V2Model.gpu_info()["available"]:
+            raise unittest.SkipTest("native CUDA runtime is unavailable")
+        forced = {"FLYWEIGHT_CUBLAS_PREFILL_ATTENTION": "1"}
+        fused, trace = self._continue("cuda", forced)
+        if "mma=1" not in trace:
+            raise unittest.SkipTest("the device has no f16 tensor-core attention kernel")
+        gemm, gemm_trace = self._continue(
+            "cuda", {**forced, "FLYWEIGHT_ATTN_PREFILL_MMA": "0"})
+        self.assertNotIn("mma=1", gemm_trace)
+        reference, _ = self._continue("cpu", {})
+        self.assertEqual(len(fused), 8)
+        self.assertEqual(fused, gemm)
+        self.assertEqual(fused, reference)
+
+
 class Qwen4ExpQsaPathTest(unittest.TestCase):
     """QSA on the paths transformers cannot referee: CUDA and multi-sequence.
 

@@ -348,6 +348,10 @@ struct FlyweightV2Model : flyweight::v2::WeightProvider { const uint8_t* data=nu
     // `split.tensors.count` is the descriptor total across every shard. A zero
     // count means an ordinary single-file checkpoint.
     std::uint32_t split_no=0, split_count=0; std::uint64_t split_tensors=0;
+    // Set before parsing a file opened only for its tensors -- a sibling
+    // shard, or a --ple table: it may name the architecture without carrying
+    // the metadata the architecture's own checks require of a model.
+    bool tensors_only=false;
     // Shards other than the one that was opened. Their descriptors are merged
     // into `tensors` with Tensor::source pointing at the shard mapping, so a
     // split checkpoint is indistinguishable downstream from a single file.
@@ -1252,6 +1256,11 @@ struct FlyweightV2QwenRuntime {
     std::uint32_t wide_chunk_rows = 0;
     std::uint32_t wide_chunk_min_rows = 0;
     flyweight::v2::workspace::QwenRowsWorkspaceLayout wide_chunk_layout;
+    // The one-chunk tier runs its core in wider sub-spans than the ordinary
+    // chunks when the lend can afford their scratch (wide_chunk_core_rows);
+    // wide_chunk_fallback_layout is the same chunk at prefill_core_rows.
+    flyweight::v2::workspace::QwenRowsWorkspaceLayout wide_chunk_fallback_layout;
+    std::uint32_t wide_chunk_core_rows = 0;
     std::size_t wide_chunk_slots = 0;
     std::uint64_t wide_chunk_arena_offset = 0;
     std::uint64_t wide_chunk_arena_bytes = 0;
@@ -1626,6 +1635,11 @@ struct FlyweightV2QwenRuntime {
     std::uint64_t verify_admit_bytes = 0;
     std::uint64_t verify_admit_event = 0;
     bool verify_admit_pending = false;
+    // Decode admissions under direct paging ride the same fence: the slot
+    // upload goes on the prefetch stream (after admit_order_event, recorded on
+    // the decode stream, so a victim's old weights are no longer being read)
+    // instead of in front of the layer's grouped kernels.
+    std::uint64_t admit_order_event = 0;
     // qwen4exp's 2048-row prefill chunk, when its workspace would leave the
     // hybrid expert cache nothing: prepare asks for a retry, and the retry
     // caps the chunk here.
@@ -2342,25 +2356,33 @@ std::size_t select_expert_cache_slot(
     }
     const auto open_epoch = runtime.expert_route_epoch;
     auto victim = std::min_element(begin, end, [&](const QwenExpertSlot& left, const QwenExpertSlot& right) {
-        const bool left_protected =
-            left.pinned || left.prefetch_pins || left.route_epoch == open_epoch;
-        const bool right_protected =
-            right.pinned || right.prefetch_pins || right.route_epoch == open_epoch;
+        // A seed pin only breaks ties. As a protected class it kept the
+        // prompt's experts resident for the whole generation whatever decode
+        // went on to route: the victim was always the coldest *unpinned*
+        // slot, usually hotter than the candidate, so the candidate was
+        // refused while colder pinned slots sat untouched. On Qwen4-35B that
+        // was 108 misses a token against 78 with no seed at all.
+        static const bool hard_pins = [] {
+            const char* value = std::getenv("FLYWEIGHT_EXPERT_SEED_HARD_PINS");
+            return value && value[0] == '1';
+        }();
+        const bool left_protected = (hard_pins && left.pinned)
+            || left.prefetch_pins || left.route_epoch == open_epoch;
+        const bool right_protected = (hard_pins && right.pinned)
+            || right.prefetch_pins || right.route_epoch == open_epoch;
         if (left_protected != right_protected) return !left_protected;
         const auto left_expert = static_cast<std::uint32_t>(left.key);
         const auto right_expert = static_cast<std::uint32_t>(right.key);
         const auto& left_history = runtime.expert_history[static_cast<std::size_t>(layer) * runtime.model->config.expert_count + left_expert];
         const auto& right_history = runtime.expert_history[static_cast<std::size_t>(layer) * runtime.model->config.expert_count + right_expert];
-        return left_history.frequency != right_history.frequency
-            ? left_history.frequency < right_history.frequency
-            : left.last_used < right.last_used;
+        if (left_history.frequency != right_history.frequency)
+            return left_history.frequency < right_history.frequency;
+        if (left.pinned != right.pinned) return !left.pinned;
+        return left.last_used < right.last_used;
     });
     // Only an in-flight prefetch is a hard block: its upload is still landing in
-    // the slot. A seed pin is a placement preference, and the comparator above
-    // already sorts pinned slots last, so a seeded expert is only ever the
-    // victim once every unpinned slot in the layer is hotter than it. Treating
-    // the seed pin as absolute left the cache unable to replace a single slot
-    // after seeding -- evictions stayed at 0 for whole generations.
+    // the slot. A seed pin is a placement preference and competes on
+    // frequency like any other resident (see the comparator above).
     if (victim->prefetch_pins || victim->route_epoch == open_epoch) {
         ++runtime.expert_cache_rejections;
         return kNoExpertSlot;
@@ -2745,6 +2767,8 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     runtime.route_prior_host.clear();
     if (runtime.verify_admit_event) flyweight_gpu_event_destroy(runtime.verify_admit_event);
     runtime.verify_admit_event = 0;
+    if (runtime.admit_order_event) flyweight_gpu_event_destroy(runtime.admit_order_event);
+    runtime.admit_order_event = 0;
     runtime.verify_admit_pending = false;
     flyweight_gpu_stream_destroy(runtime.prefetch_stream);
     runtime.prefetch_stream = 0;
@@ -3252,7 +3276,7 @@ int parse(FlyweightV2Model& m) {
     // qwen4exp: the novel blocks are driven entirely by metadata, and a
     // missing array degrades to fluent-wrong output rather than an error
     // later, so the shape of the metadata is checked here once.
-    if(m.architecture=="qwen4exp"){
+    if(m.architecture=="qwen4exp"&&!m.tensors_only){
         if(!m.config.hyper_connection_count||!m.config.hyper_connection_low_rank)
             throw std::runtime_error(
                 "qwen4exp GGUF is missing the hyper_connection count/low_rank keys");
@@ -9381,6 +9405,8 @@ static double qwen_probe_pinned_h2d_gbs() {
         return 0.0;
     }
     std::memset(host, 1, static_cast<std::size_t>(kProbeBytes));
+    int link_before = 0, link_maximum = 0;
+    flyweight_gpu_pcie_link_speed(&link_before, &link_maximum);
     auto timed_copy = [&]() -> double {
         if (flyweight_gpu_event_record(start_ev, stream) != 0 ||
             flyweight_gpu_upload(device, host, kProbeBytes, stream) != 0 ||
@@ -9412,13 +9438,31 @@ static double qwen_probe_pinned_h2d_gbs() {
     }
     cleanup();
     if (samples.empty()) return 0.0;
-    // The fastest copy, not the median of the last few: a laptop link can sit
-    // in a low-power state for the whole probe and report a quarter of what
-    // it delivers under load (7.2 GB/s at startup against 26.7 measured with
-    // the server warm, same boot), and the budget below shrinks with it. A
-    // copy can only be as fast as the link allows, so the maximum is a rate
-    // the link has actually delivered.
-    return *std::max_element(samples.begin(), samples.end());
+    // The fastest copy, not the median of the last few: a copy can only be as
+    // fast as the link allows, so the maximum is a rate it has delivered.
+    double rate = *std::max_element(samples.begin(), samples.end());
+    // ...at the generation it ran at. A laptop link drops from Gen5 to Gen3
+    // when the GPU looks idle and copy-only traffic does not count as busy:
+    // on the 5070 Ti laptop it even falls back mid-probe, after ~1.3 s of
+    // pure copies, and retrains only under real compute. Probed then it reads
+    // 7.2 GB/s against 28.8 under load, and the stream budget and token floor
+    // were sized on the low number for the life of the process. Copies run at
+    // the same ~91% of line rate at either generation (7.2 of 7.9, 28.8 of
+    // 31.5), so a reading taken below the link's top speed is scaled up to it.
+    // FLYWEIGHT_STREAM_PCIE_SCALE=0 keeps the raw reading.
+    int link_after = 0, link_top = 0;
+    const char* scale_setting = std::getenv("FLYWEIGHT_STREAM_PCIE_SCALE");
+    if (!(scale_setting && scale_setting[0] == '0') &&
+        flyweight_gpu_pcie_link_speed(&link_after, &link_top) == 0) {
+        // Only when the link was below its top speed at both ends: one that
+        // started fast and fell back mid-probe already gave a fast sample,
+        // and one that retrained during it did too.
+        const int top = std::max(link_top, link_maximum);
+        const int ran_at = std::max(link_before, link_after);
+        if (link_before > 0 && link_after > 0 && top > ran_at)
+            rate *= static_cast<double>(top) / static_cast<double>(ran_at);
+    }
+    return rate;
 }
 
 #if !defined(_WIN32)
@@ -9666,25 +9710,71 @@ std::string split_shard_path(const std::string& path, std::uint32_t index, std::
 // Merge the remaining shards of a split checkpoint into `m`. Their descriptors
 // keep pointing at their own mapping through Tensor::source, so downstream code
 // never learns the model arrived in pieces.
-void attach_split_shards(FlyweightV2Model& m) {
-    if(m.split_count<=1)return;
-    if(m.split_no>=m.split_count)
-        throw std::runtime_error("split GGUF shard index is outside its own split count");
-    m.shards.reserve(m.split_count-1);
-    for(std::uint32_t index=0;index<m.split_count;++index){
-        if(index==m.split_no)continue;
-        const auto path=split_shard_path(m.path,index,m.split_count);
-        auto shard=std::make_unique<FlyweightV2Model>();
-        map_and_parse(path.c_str(),*shard);
-        if(shard->split_count!=m.split_count||shard->split_no!=index)
-            throw std::runtime_error("split GGUF shard disagrees about its place in the split: "+path);
-        for(const auto& tensor:shard->tensors){
-            auto merged=tensor;
-            merged.source=shard->data;
-            m.tensors.push_back(std::move(merged));
+//
+// `table` is a qwen4exp n-gram table supplied from its own file (--ple). The
+// publishers of these checkpoints put the table alone in the last shard and
+// also ship it separately at several precisions, so a main shard is routinely
+// paired with a table that is not its sibling: the table then stands in for
+// whatever shard would have carried it, and that shard is not opened.
+constexpr const char* kPleTableName="per_layer_token_embd.weight";
+void attach_split_shards(FlyweightV2Model& m,
+                         std::unique_ptr<FlyweightV2Model> table=nullptr) {
+    const auto is_table=[](const Tensor& tensor){return tensor.name==kPleTableName;};
+    if(table){
+        const auto found=std::find_if(table->tensors.begin(),table->tensors.end(),is_table);
+        if(found==table->tensors.end())
+            throw std::runtime_error(std::string("--ple file carries no ")+kPleTableName+": "+table->path);
+        const auto own=std::find_if(m.tensors.begin(),m.tensors.end(),is_table);
+        if(own!=m.tensors.end()){
+            if(own->shape!=found->shape)
+                throw std::runtime_error("--ple table does not have the shape of the model's own: "+table->path);
+            m.tensors.erase(own);
         }
-        m.shards.push_back(std::move(shard));
     }
+    // With the table supplied, a main shard that is one tensor short of the
+    // split's total is complete without its siblings.
+    const bool siblings=m.split_count>1&&
+        !(table&&m.split_tensors&&m.tensors.size()+1==m.split_tensors);
+    if(siblings){
+        if(m.split_no>=m.split_count)
+            throw std::runtime_error("split GGUF shard index is outside its own split count");
+        std::unordered_set<std::string> names;
+        names.reserve(m.tensors.size()*2);
+        for(const auto& tensor:m.tensors)names.insert(tensor.name);
+        m.shards.reserve(m.split_count);
+        for(std::uint32_t index=0;index<m.split_count;++index){
+            if(index==m.split_no)continue;
+            const auto path=split_shard_path(m.path,index,m.split_count);
+            auto shard=std::make_unique<FlyweightV2Model>();
+            shard->tensors_only=true;
+            map_and_parse(path.c_str(),*shard);
+            if(shard->split_count!=m.split_count||shard->split_no!=index)
+                throw std::runtime_error("split GGUF shard disagrees about its place in the split: "+path);
+            for(const auto& tensor:shard->tensors){
+                if(table&&is_table(tensor))continue;
+                // Two uploads of one model can cut the split at different
+                // tensors under the same file names; mixed, they repeat some
+                // tensors and leave others out, and the count check below
+                // would only say that the totals disagree.
+                if(!names.insert(tensor.name).second)
+                    throw std::runtime_error(
+                        "split GGUF shard repeats tensor \""+tensor.name+
+                        "\", which an earlier shard already holds: the shards are "
+                        "not from the same split of this model (re-download the set): "+path);
+                auto merged=tensor;
+                merged.source=shard->data;
+                m.tensors.push_back(std::move(merged));
+            }
+            m.shards.push_back(std::move(shard));
+        }
+    }
+    if(table){
+        auto merged=*std::find_if(table->tensors.begin(),table->tensors.end(),is_table);
+        merged.source=table->data;
+        m.tensors.push_back(std::move(merged));
+        m.shards.push_back(std::move(table));
+    }
+    if(m.split_count<=1)return;
     if(m.split_tensors&&m.tensors.size()!=m.split_tensors)
         throw std::runtime_error("split GGUF holds "+std::to_string(m.tensors.size())+
             " tensors but declares "+std::to_string(m.split_tensors));
@@ -16206,14 +16296,26 @@ int flyweight_v2_hf_quant_options(const char* directory,
     *count=static_cast<std::uint32_t>(options);
     return 0; }); }
 
-int flyweight_v2_model_open(const char* path, FlyweightV2Model** out) { return guarded([&]{
+int flyweight_v2_model_open(const char* path, FlyweightV2Model** out) {
+    return flyweight_v2_model_open_ple(path,nullptr,out); }
+int flyweight_v2_model_open_ple(const char* path, const char* ple_path, FlyweightV2Model** out) { return guarded([&]{
     if(!path||!out) throw std::runtime_error("path and output are required");
+    const bool ple=ple_path&&ple_path[0];
     auto m=std::make_unique<FlyweightV2Model>();
     if(is_hf_directory(path)){
+        if(ple)throw std::runtime_error("--ple pairs an n-gram table with a GGUF, not with a checkpoint directory");
         load_hf(path,*m);
     }else{
         map_and_parse(path,*m);
-        attach_split_shards(*m);
+        std::unique_ptr<FlyweightV2Model> table;
+        if(ple){
+            if(m->architecture!="qwen4exp")
+                throw std::runtime_error("--ple supplies a qwen4exp n-gram table; this model is "+m->architecture);
+            table=std::make_unique<FlyweightV2Model>();
+            table->tensors_only=true;
+            map_and_parse(ple_path,*table);
+        }
+        attach_split_shards(*m,std::move(table));
         // After the shards attach, so a split checkpoint's tensors are all
         // visible to the adaptation and to the plan check alike.
         if(m->architecture=="bailingmoe3"){
@@ -21428,7 +21530,21 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             if(wide>rows&&wide>=minimum){
                 runtime->wide_chunk_rows=static_cast<std::uint32_t>(wide);
                 runtime->wide_chunk_min_rows=static_cast<std::uint32_t>(minimum);
-                runtime->wide_chunk_layout=rows_layout(wide,runtime->prefill_core_rows);
+                // 2048-row sub-spans fill the card better than 1024 (the
+                // dense MMQ grids double): 14.7K tokens in 6.57 s against
+                // 6.82 s, for ~180 MiB more of the lend. 3072 no longer fits
+                // under the lend ceiling on a 12 GB card. Confirmed with the
+                // rest of the tier; FLYWEIGHT_PREFILL_WIDE_CORE_ROWS overrides.
+                const char*core_env=std::getenv("FLYWEIGHT_PREFILL_WIDE_CORE_ROWS");
+                const std::uint64_t base_core=runtime->prefill_core_rows;
+                std::uint64_t wide_core=core_env
+                    ?static_cast<std::uint64_t>(std::max(0L,std::strtol(core_env,nullptr,10)))
+                    :std::uint64_t{2048};
+                wide_core=std::max(wide_core/base_core*base_core,base_core);
+                if(wide%wide_core)wide_core=base_core;
+                runtime->wide_chunk_core_rows=static_cast<std::uint32_t>(wide_core);
+                runtime->wide_chunk_layout=rows_layout(wide,wide_core);
+                runtime->wide_chunk_fallback_layout=rows_layout(wide,base_core);
                 runtime->forward_rows_capacity=runtime->wide_chunk_rows;
             }
         }
@@ -23308,15 +23424,25 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             // under the same 85% ceiling; and the arena's pinned mirror (one
             // slot: a slice is reused two layers on, long after its upload).
             const auto slots=runtime->expert_slots.size();
-            runtime->wide_chunk_arena_offset=
-                device_align(runtime->wide_chunk_layout.bytes);
-            runtime->wide_chunk_scratch_offset=
-                runtime->wide_chunk_arena_offset+runtime->wide_chunk_arena_bytes;
-            const std::uint64_t total=runtime->wide_chunk_scratch_offset+
-                2*runtime->wide_chunk_scratch_span;
-            const auto need=runtime->expert_slot_bytes
-                ?(total+runtime->expert_slot_bytes-1)/runtime->expert_slot_bytes:0;
-            const bool fits=runtime->prefill_lend_slots&&need&&need*100<=slots*85;
+            std::uint64_t need=0;
+            auto place=[&]{
+                runtime->wide_chunk_arena_offset=
+                    device_align(runtime->wide_chunk_layout.bytes);
+                runtime->wide_chunk_scratch_offset=
+                    runtime->wide_chunk_arena_offset+runtime->wide_chunk_arena_bytes;
+                const std::uint64_t total=runtime->wide_chunk_scratch_offset+
+                    2*runtime->wide_chunk_scratch_span;
+                need=runtime->expert_slot_bytes
+                    ?(total+runtime->expert_slot_bytes-1)/runtime->expert_slot_bytes:0;
+                return runtime->prefill_lend_slots&&need&&need*100<=slots*85;
+            };
+            bool fits=place();
+            if(!fits&&runtime->wide_chunk_core_rows>runtime->prefill_core_rows){
+                // The wider sub-spans' scratch is what does not fit.
+                runtime->wide_chunk_core_rows=runtime->prefill_core_rows;
+                runtime->wide_chunk_layout=runtime->wide_chunk_fallback_layout;
+                fits=place();
+            }
             if(fits&&!runtime->wide_chunk_mirror&&
                flyweight_gpu_host_alloc(runtime->wide_chunk_arena_bytes,
                                         &runtime->wide_chunk_mirror)!=0)
@@ -23325,9 +23451,10 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 runtime->wide_chunk_slots=static_cast<std::size_t>(need);
                 std::fprintf(stderr,
                     "[flyweight] prompt chunks of %u rows and up run as one chunk of up "
-                    "to %u with every expert on the GPU, lending %zu of %zu expert "
-                    "slots (%llu MiB)\n",runtime->wide_chunk_min_rows,
-                    runtime->wide_chunk_rows,runtime->wide_chunk_slots,slots,
+                    "to %u (%u-row sub-spans) with every expert on the GPU, lending "
+                    "%zu of %zu expert slots (%llu MiB)\n",runtime->wide_chunk_min_rows,
+                    runtime->wide_chunk_rows,runtime->wide_chunk_core_rows,
+                    runtime->wide_chunk_slots,slots,
                     static_cast<unsigned long long>(need*runtime->expert_slot_bytes/(1024ull*1024)));
             }else{
                 runtime->wide_chunk_rows=0;
@@ -23640,13 +23767,51 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         // waits for it before the grouped kernels run, and staged it costs a
         // host memcpy first (0.9 ms of a 12 ms token on LFM2.5-24B Q6_K, where
         // direct measured 88.4 against 83.9 tok/s in interleaved pairs).
+        // Prefill expert streaming puts the uploads on the critical path too:
+        // each layer of a chunk waits for its streamed experts, and staged
+        // they are packed by a host memcpy first, which also competes with
+        // the CPU sweep for memory bandwidth. Qwen4-35B Q6_K, 2026-12-11,
+        // interleaved: agent follow-up turns of 24/100/350/1100 tokens
+        // 0.31/0.64/0.80/1.12 s -> 0.21/0.36/0.66/0.98 s to the first token,
+        // 3K prompts +8-15% (first request included), 7K +6-10%, 14.7K level,
+        // decode +3%; registration (23.5 GiB) ends within 10 s, beside the
+        // first prompt, without slowing it.
         const bool upload_bound=
             runtime->expert_mode==flyweight::v2::ExpertExecutionMode::streamed_gpu||
+            runtime->prefill_stream_bytes>0||
             qwen_spec_drafts(*runtime)>0||
             (runtime->expert_mode==flyweight::v2::ExpertExecutionMode::hybrid&&
              qwen_hybrid_gpu_miss_mode()>0);
+        // What direct paging pins is the experts, not the file. Counting the
+        // whole mapping refused Qwen4-35B's 23.5 GiB of experts on a 60 GiB
+        // box because of its 20 GiB n-gram table, which PleReader reads with
+        // direct I/O and which never sits in page cache. So the experts also
+        // qualify on their own when they and the headroom fit beside any
+        // table that does stay in page cache, and take at most half of the
+        // available RAM: Flash-Next's 40 GiB pinned on the same box left too
+        // little for a long prompt's cache and swapped (2026-10-27).
+        const bool expert_ram_for_direct=[&]{
+            std::uint64_t experts_total=0;
+            const int roles=runtime->nemotron?2:3;
+            for(const auto& layer:runtime->layers){
+                if(!qwen_layer_expert_count(*runtime,layer))continue;
+                for(int role=0;role<roles;++role)
+                    experts_total+=runtime->model->tensors[layer.expert_tensors[role]].size;
+                if(layer.mova_v_exps!=std::numeric_limits<std::uint64_t>::max())
+                    experts_total+=runtime->model->tensors[layer.mova_v_exps].size;
+            }
+            std::uint64_t resident=0;
+            if(runtime->ple_table!=std::numeric_limits<std::uint64_t>::max()&&
+               !qwen4_ple_direct_planned())
+                resident+=runtime->model->tensors[runtime->ple_table].size;
+            const auto available=runtime->host_available_bytes;
+            return experts_total>0&&
+                available>=experts_total+registration_headroom+resident&&
+                2*experts_total<=available;
+        }();
         const bool ram_for_direct=
-            runtime->host_available_bytes>=model_bytes+registration_headroom;
+            runtime->host_available_bytes>=model_bytes+registration_headroom||
+            expert_ram_for_direct;
         const bool auto_direct=runtime->options.expert_paging==0&&
             ram_for_direct&&upload_bound;
         // Partial coverage: register what fits when the whole mapping does not.
@@ -27468,6 +27633,9 @@ static void qwen_run_hybrid_experts(
            flyweight_gpu_event_record(event,runtime.stream)!=0)
             throw std::runtime_error("native Qwen expert subprofile event failed");
     };
+    // Whether the prefetch stream has been ordered behind this call's
+    // earlier decode-stream work yet (side admissions, below).
+    bool side_ordered = false;
     static const bool persistent = [] {
         const char* setting = std::getenv("FLYWEIGHT_NVFP4_PERSISTENT");
         return setting && setting[0] == '1';
@@ -27525,6 +27693,17 @@ static void qwen_run_hybrid_experts(
         if (resident != runtime.expert_residency.end()) {
             const auto slot_index = resident->second;
             auto& slot = runtime.expert_slots[slot_index];
+            // Admitted on the prefetch stream earlier and not fenced yet.
+            if (runtime.verify_admit_pending &&
+                slot_index < runtime.verify_admit_inflight.size() &&
+                runtime.verify_admit_inflight[slot_index]) {
+                if (flyweight_gpu_stream_wait_event(
+                        runtime.stream, runtime.verify_admit_event) != 0)
+                    throw std::runtime_error("native hybrid MoE admission fence failed");
+                runtime.verify_admit_pending = false;
+                std::fill(runtime.verify_admit_inflight.begin(),
+                          runtime.verify_admit_inflight.end(), 0);
+            }
             const double t_access = moe_now();
             const auto& history = record_expert_access(runtime, layer_number, expert);
             if (expert_policy.residency_may_change())
@@ -27693,7 +27872,51 @@ static void qwen_run_hybrid_experts(
         const auto slot_base =
             runtime.expert_cache + slot_index * runtime.expert_slot_bytes;
         const int roles = runtime.nemotron ? 2 : 3;
-        if (layer.expert_dma) {
+        // An admission this token computes on the CPU is not read until a
+        // later token (decode routes an expert once per layer), so its copy
+        // need not hold up this layer's grouped kernels: it goes on the
+        // prefetch stream, fenced like the verify ring's admissions.
+        // FLYWEIGHT_SIDE_ADMIT=0 keeps it on the decode stream.
+        static const bool side_admit_enabled = [] {
+            const char* setting = std::getenv("FLYWEIGHT_SIDE_ADMIT");
+            return !setting || setting[0] != '0';
+        }();
+        const bool side_admit = side_admit_enabled && layer.expert_dma && !gpu_miss &&
+            !runtime.expert_native_cache && runtime.prefetch_stream &&
+            !flyweight_backend_is_cpu();
+        if (side_admit) {
+            if ((!runtime.verify_admit_event &&
+                 flyweight_gpu_event_create(&runtime.verify_admit_event) != 0) ||
+                (!runtime.admit_order_event &&
+                 flyweight_gpu_event_create(&runtime.admit_order_event) != 0))
+                throw std::runtime_error("native hybrid MoE admission event failed");
+            if (!side_ordered) {
+                if (flyweight_gpu_event_record(runtime.admit_order_event, runtime.stream) != 0 ||
+                    flyweight_gpu_stream_wait_event(
+                        runtime.prefetch_stream, runtime.admit_order_event) != 0)
+                    throw std::runtime_error("native hybrid MoE admission order failed");
+                side_ordered = true;
+            }
+            std::uint64_t role_offset = 0;
+            for (int role = 0; role < roles; ++role) {
+                const auto& tensor = runtime.model->tensors[layer.expert_tensors[role]];
+                const auto bytes = tensor.size / experts;
+                const auto offset = static_cast<std::uint64_t>(expert) * bytes;
+                if (flyweight_gpu_upload(
+                        slot_base + role_offset,
+                        tensor_data(*runtime.model, tensor) + offset, bytes,
+                        runtime.prefetch_stream) != 0)
+                    throw std::runtime_error("native hybrid MoE DMA cache upload failed");
+                role_offset += bytes;
+            }
+            if (flyweight_gpu_event_record(
+                    runtime.verify_admit_event, runtime.prefetch_stream) != 0)
+                throw std::runtime_error("native hybrid MoE admission event failed");
+            runtime.verify_admit_pending = true;
+            if (runtime.verify_admit_inflight.size() < runtime.expert_slots.size())
+                runtime.verify_admit_inflight.resize(runtime.expert_slots.size(), 0);
+            runtime.verify_admit_inflight[slot_index] = 1;
+        } else if (layer.expert_dma) {
             std::uint64_t role_offset = 0;
             for (int role = 0; role < roles; ++role) {
                 const auto& tensor = runtime.model->tensors[layer.expert_tensors[role]];
@@ -28337,13 +28560,32 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
     // and leaves the raw inject logits in hc_gates. hc_post replaces the
     // residual add: streams += 2*sigmoid(logits/hc) x block_output, on the
     // PRE-norm streams. The head collapse is hc_pre without an inject.
+    // hc_post can fold the next hc_pre's grouped rms and Q8 quantization into
+    // its inject (qwen4_hc_inject_rms_q8): 80 launches a token become one
+    // instead of three. Which hc_post folds is fixed per call site and layer
+    // (never by run-time state), so a graph captured with the skip below
+    // always replays after a launch that did the norm. hc_prenormed names the
+    // norm weights that were applied; any other hc_pre norms afresh.
+    // FLYWEIGHT_HC_FUSED_INJECT=0 restores the three launches for A/B.
+    static const bool env_hc_fused_inject=[]{
+        const char*s=std::getenv("FLYWEIGHT_HC_FUSED_INJECT");return !s||s[0]!='0';}();
+    const bool hc_fold_norm=runtime->qwen4exp&&env_hc_fused_inject&&
+        !flyweight_backend_is_cpu()&&hidden_size%32==0&&hc_low_rank%32==0&&
+        !runtime->layers.empty()&&
+        runtime->layers[0].hc_attn_down!=std::numeric_limits<std::uint64_t>::max()&&
+        qwen_device_type(*runtime,runtime->layers[0].hc_attn_down)==8&&
+        qwen_device_type(*runtime,runtime->layers[0].hc_attn_up)==8&&
+        flyweight_gpu_kernel_available("qwen4_hc_inject_rms_q8");
+    std::uint64_t hc_prenormed=0;
     auto hc_pre=[&](std::uint64_t norm_weights,std::uint64_t down_index,
                     std::uint64_t up_index,std::uint64_t inject_index){
         const int hc_wide_size=hc_count*hidden_size;
+        const bool prenormed=hc_prenormed!=0&&hc_prenormed==norm_weights;
+        hc_prenormed=0;
         void*norm_args[]={const_cast<std::uint64_t*>(&hc_streams),&norm_weights,
             const_cast<std::uint64_t*>(&hc_normed),
             const_cast<int*>(&hidden_size),const_cast<float*>(&epsilon)};
-        launch_named("qwen4_group_rms",hc_count,1,256,norm_args);
+        if(!prenormed)launch_named("qwen4_group_rms",hc_count,1,256,norm_args);
         // Three launches instead of six when the mixers are bf16 (every
         // released qwen4exp GGUF): the down projection and inject logits in
         // one, the silu, up projection and stream mix in the other. 38.5 ->
@@ -28396,7 +28638,8 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
             void*quant_args[]={const_cast<std::uint64_t*>(&hc_normed),
                 const_cast<std::uint64_t*>(&dense_q8),
                 const_cast<std::uint64_t*>(&dense_q8_scales),&wide};
-            launch_named("quantize_q8_blocks",static_cast<std::uint32_t>((wide+31)/32),1,32,quant_args);
+            if(!prenormed)
+                launch_named("quantize_q8_blocks",static_cast<std::uint32_t>((wide+31)/32),1,32,quant_args);
             void*down_args[]={const_cast<std::uint64_t*>(&dense_q8),
                 const_cast<std::uint64_t*>(&dense_q8_scales),&down,&inject,
                 const_cast<std::uint64_t*>(&hc_low),
@@ -28435,8 +28678,24 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         // `normalized` was rewritten behind the rms memo's back.
         q8_cached_input=0;
     };
-    auto hc_post=[&](std::uint64_t block_output){
+    auto hc_post=[&](std::uint64_t block_output,std::uint64_t next_norm){
         const int hc_wide_size=hc_count*hidden_size;
+        hc_prenormed=0;
+        if(hc_fold_norm&&next_norm){
+            void*fused_args[]={const_cast<std::uint64_t*>(&hc_streams),&block_output,
+                const_cast<std::uint64_t*>(&hc_gates),&next_norm,
+                const_cast<std::uint64_t*>(&hc_normed),
+                const_cast<std::uint64_t*>(&dense_q8),
+                const_cast<std::uint64_t*>(&dense_q8_scales),
+                const_cast<int*>(&hc_count),const_cast<int*>(&hidden_size),
+                const_cast<float*>(&epsilon)};
+            launch_named("qwen4_hc_inject_rms_q8",
+                static_cast<std::uint32_t>(hc_count),1,256,fused_args);
+            hc_prenormed=next_norm;
+            // dense_q8 now holds the normed streams, not the memo's vector.
+            q8_cached_input=0;
+            return;
+        }
         void*inject_args[]={const_cast<std::uint64_t*>(&hc_streams),
             &block_output,const_cast<std::uint64_t*>(&hc_gates),
             const_cast<int*>(&hc_count),const_cast<int*>(&hidden_size)};
@@ -28981,7 +29240,7 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
                 hc_pre(tensor(0),layer.hc_attn_down,layer.hc_attn_up,
                        layer.hc_attn_inject);
                 enqueue_delta();
-                hc_post(residual);
+                hc_post(residual,tensor(10));
                 hc_pre(tensor(10),layer.hc_ffn_down,layer.hc_ffn_up,
                        layer.hc_ffn_inject);
                 enqueue_router(10);
@@ -29043,7 +29302,7 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
                 // hc_pre records.
                 front_done=true;
                 q8_cached_input=0;
-            }else if(runtime->qwen4exp)hc_post(residual);
+            }else if(runtime->qwen4exp)hc_post(residual,tensor(10));
             moe_base=10;
         }else if(runtime->lfm2){
             // LFM2 attention: plain Q/K/V projections, per-head QK RMS norm and
@@ -29404,7 +29663,7 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
                 void*gate_args[]={&attended,&gates,&gated,&elements};
                 launch_named("qwen_attention_gate",(elements+255)/256,1,256,gate_args);
                 dense(4,gated,residual,elements,hidden_size);
-                if(runtime->qwen4exp)hc_post(residual);
+                if(runtime->qwen4exp)hc_post(residual,tensor(moe_base));
                 else add(residual,hidden);
             };
             auto enqueue_tail=[&]{
@@ -29788,7 +30047,18 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         // The feed-forward output takes its own norm before rejoining the
         // residual stream, mirroring the post-attention norm above.
         if(runtime->muse)post_rms(third,tensor(13));
-        if(runtime->qwen4exp)hc_post(third);
+        if(runtime->qwen4exp){
+            // The next hc_pre is the following layer's attention boundary, or
+            // the head collapse after the last layer; a PLE block in between
+            // reads and rewrites the streams first, so that layer is not folded.
+            std::uint64_t next_norm=0;
+            if(layer_number+1<runtime->layers.size()){
+                const auto&next=runtime->layers[layer_number+1];
+                if(next.ple_conv==std::numeric_limits<std::uint64_t>::max())
+                    next_norm=runtime->device_tensors[next.static_tensors.at(0)];
+            }else next_norm=runtime->device_tensors[runtime->output_hc_norm];
+            hc_post(third,next_norm);
+        }
         else add(residual,third);
         if(profile)profile_record(profile->expert_end);
         }

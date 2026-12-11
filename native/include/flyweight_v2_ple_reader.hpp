@@ -390,7 +390,14 @@ private:
                 const ssize_t got = ::pread(fd_, target + done,
                     block.bytes - done, static_cast<off_t>(block.start + done));
                 if (got < 0 && errno == EINTR) continue;
-                if (got <= 0) { ok = false; break; }
+                if (got < 0) { ok = false; break; }
+                // End of file inside the page span: the table is the last
+                // thing in a table-only shard, so its final rows sit on a
+                // short page. The rows themselves lie inside the file.
+                if (got == 0) {
+                    std::memset(target + done, 0, block.bytes - done);
+                    break;
+                }
                 done += static_cast<std::uint64_t>(got);
             }
             // The page is in the buffer now; dropping it keeps the table out
