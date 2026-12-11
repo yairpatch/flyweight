@@ -2455,15 +2455,22 @@ void qwen_forward_rows(
                !verify_decode_attention&&
                !qsa_chunk_selecting&&!laguna&&!layer.attention_window&&
                (cublas_prefill_forced||max_tokens>=512)&&!cublas_prefill_disabled&&
-               (runtime.options.cache_type_k==1||runtime.options.cache_type_k==2)&&
+               (runtime.options.cache_type_k==1||runtime.options.cache_type_k==2||
+                runtime.options.cache_type_k==3)&&
                runtime.options.cache_type_v==runtime.options.cache_type_k&&
                head_dim==256&&heads==kv_heads*8&&
                static_cast<int>(runtime.position)+span_begin+rows<=capacity){
+                // q8_0 widens to f16 operands while it stages a tile, so it
+                // takes the f16 arithmetic; before it had no fused kernel and
+                // went through the f16 window staging (14.7K prompt -5%).
                 const bool bf16=runtime.options.cache_type_k==2;
+                const bool q8=runtime.options.cache_type_k==3;
                 const char*name=ungated
-                    ?(bf16?"qwen_attention_prefill_mma_bf16_256_s8"
+                    ?(q8?"qwen_attention_prefill_mma_q8_256_s8"
+                     :bf16?"qwen_attention_prefill_mma_bf16_256_s8"
                           :"qwen_attention_prefill_mma_f16_256_s8")
-                    :(bf16?"qwen_attention_prefill_mma_gate_bf16_256_s8"
+                    :(q8?"qwen_attention_prefill_mma_gate_q8_256_s8"
+                     :bf16?"qwen_attention_prefill_mma_gate_bf16_256_s8"
                           :"qwen_attention_prefill_mma_gate_f16_256_s8");
                 if(flyweight_gpu_kernel_available(name))mma_prefill_kernel=name;
             }
@@ -2502,7 +2509,11 @@ void qwen_forward_rows(
             // fallback is invisible without this -- and a dormant tensor-core
             // path looks exactly like a slow one.
             if(std::getenv("FLYWEIGHT_ATTN_PREFILL_TRACE")){
+                // The first few layers, and again whenever the kernel changes
+                // (another cache type later in the same process).
                 static int shown=0;
+                static const char*last_kernel=nullptr;
+                if(mma_prefill_kernel!=last_kernel){last_kernel=mma_prefill_kernel;shown=0;}
                 if(shown<4){++shown;
                     std::fprintf(stderr,
                         "[attn-prefill] layer=%u mma=%d cublas=%d requested=%d tile=%d block=%d rows=%d\n",

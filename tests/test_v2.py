@@ -547,6 +547,16 @@ class V2RuntimeTests(unittest.TestCase):
                 self.assertIn(symbol, kernels)
                 self.assertIn(symbol, driver)
                 self.assertIn(symbol, runtime)
+        # q8_0 at 8-way 256-dim also has the cp.async kernel (whole rows into
+        # shared memory, grid sized to whole waves at run time) and a fused
+        # prefill kernel that widens the cache while it stages a tile.
+        for symbol in ("kv_attention_gqa_q8x_256_s8",
+                       "qwen_attention_prefill_mma_q8_256_s8",
+                       "qwen_attention_prefill_mma_gate_q8_256_s8"):
+            self.assertIn(symbol, kernels)
+            self.assertIn(symbol, driver)
+        self.assertIn("kv_attention_gqa_q8x_256_s8", runtime)
+        self.assertIn("cp.async.cg.shared.global", kernels)
         # Below the instruction floor the kernels are not defined at all, and
         # the host asks the module rather than re-deriving the rule.
         self.assertIn("flyweight_gpu_kernel_available", driver)
