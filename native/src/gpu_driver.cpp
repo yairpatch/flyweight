@@ -1770,6 +1770,8 @@ extern "C" int flyweight_gpu_compile(
              "qwen_attention_prefill_mma_f16_256_s8",
              "qwen_attention_prefill_mma_gate_bf16_256_s8",
              "qwen_attention_prefill_mma_bf16_256_s8",
+             "qwen_attention_prefill_mma_gate_q8_256_s8",
+             "qwen_attention_prefill_mma_q8_256_s8",
              "kv_attention_prefill_softmax_f16",
              "kv_attention_prefill_block_softmax_f16",
              "qwen_attention_prefill_pack_bf16",
@@ -1924,6 +1926,7 @@ extern "C" int flyweight_gpu_compile(
              "kv_attention_gqa_mma_turbo4_256_s6_t256", "kv_attention_gqa_mma_turbo4_256_s6_t512",
              "kv_attention_gqa_mma_turbo3_128_s4_t256", "kv_attention_gqa_mma_turbo3_128_s4_t512",
              "kv_attention_gqa_mma_turbo4_128_s4_t256", "kv_attention_gqa_mma_turbo4_128_s4_t512",
+             "kv_attention_gqa_q8x_256_s8",
              // Flash-Next: 256-dim heads, 12 query heads per KV head. One full
              // mma tile of 8 plus a partial tile of 4, sharing one cache load.
              // Turbo variants decode the codebook in that load.
@@ -4149,6 +4152,16 @@ extern "C" int flyweight_gpu_launch_named(
 // the device cannot be placed on the bus. A laptop GPU drops its link to a
 // slower generation when it looks idle, and copies alone do not wake it, so
 // a transfer probe taken then reads the power-saving rate, not the link's.
+// Streaming multiprocessors on the current device (0 when unknown), for
+// kernels that size their grid to whole waves.
+extern "C" int flyweight_gpu_multiprocessor_count() {
+    if (g_device < 0 || g_api.cuDeviceGetAttribute == nullptr) return 0;
+    constexpr int kAttributeMultiprocessorCount = 16;
+    int count = 0;
+    if (g_api.cuDeviceGetAttribute(&count, kAttributeMultiprocessorCount, g_device) != 0)
+        return 0;
+    return count;
+}
 extern "C" int flyweight_gpu_pcie_link_speed(int* current_tenths, int* maximum_tenths) {
     if (current_tenths) *current_tenths = 0;
     if (maximum_tenths) *maximum_tenths = 0;

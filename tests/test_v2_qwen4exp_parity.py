@@ -423,7 +423,8 @@ class Qwen4ExpFusedPrefillAttentionTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._directory.cleanup()
 
-    def _continue(self, backend: str, environment: dict[str, str]) -> tuple[list[int], str]:
+    def _continue(self, backend: str, environment: dict[str, str],
+                  cache_type: str = "f16") -> tuple[list[int], str]:
         # Three chunks, so the second and third attend over a prefix the
         # chunk did not write, and a last chunk that is not a whole number of
         # 16-row tiles.
@@ -440,7 +441,9 @@ class Qwen4ExpFusedPrefillAttentionTest(unittest.TestCase):
             os.dup2(captured.fileno(), 2)
             try:
                 with V2Model(str(self.path)) as model:
-                    with model.native_qwen_runtime(context_limit=1024) as runtime:
+                    with model.native_qwen_runtime(
+                            context_limit=1024, cache_type_k=cache_type,
+                            cache_type_v=cache_type) as runtime:
                         runtime.prepare()
                         runtime.generate(
                             prompt, 8,
@@ -471,6 +474,29 @@ class Qwen4ExpFusedPrefillAttentionTest(unittest.TestCase):
         reference, _ = self._continue("cpu", {})
         self.assertEqual(len(fused), 8)
         self.assertEqual(fused, gemm)
+        self.assertEqual(fused, reference)
+
+    def test_q8_cache_kernels_match_the_staging_paths_and_the_cpu(self) -> None:
+        """A q8_0 cache through the fused prefill kernel (widened to f16 while
+        a tile is staged) and the cp.async decode kernel
+        (kv_attention_gqa_q8x_256_s8) gives the tokens of the f16 window
+        staging + GEMM prefill with the 8-warp decode kernel, and the CPU's."""
+        if not V2Model.gpu_info()["available"]:
+            raise unittest.SkipTest("native CUDA runtime is unavailable")
+        forced = {"FLYWEIGHT_CUBLAS_PREFILL_ATTENTION": "1",
+                  "FLYWEIGHT_ATTENTION_DIAG": "1"}
+        fused, trace = self._continue("cuda", forced, "q8_0")
+        if "mma=1" not in trace:
+            raise unittest.SkipTest("the device has no tensor-core attention kernel")
+        self.assertIn("kv_attention_gqa_q8x_256_s8", trace)
+        staged, staged_trace = self._continue(
+            "cuda", {**forced, "FLYWEIGHT_ATTN_PREFILL_MMA": "0",
+                     "FLYWEIGHT_Q8X_ATTENTION": "0"}, "q8_0")
+        self.assertNotIn("mma=1", staged_trace)
+        self.assertNotIn("kv_attention_gqa_q8x_256_s8", staged_trace)
+        reference, _ = self._continue("cpu", {}, "q8_0")
+        self.assertEqual(len(fused), 8)
+        self.assertEqual(fused, staged)
         self.assertEqual(fused, reference)
 
 

@@ -24603,6 +24603,38 @@ inline int kv_gqa_rows_tile_tokens(
     }
     return 0;
 }
+// Tile for kv_attention_gqa_q8x_256_s8 (q8_0 cache, 256-dim heads in groups
+// of 8), or 0 when that kernel does not apply. The tile is sized so the grid
+// is one whole wave of two 4-warp blocks per SM: on 46 SMs a fixed 256-token
+// tile left 25K tokens 2.1 waves, the last nearly empty (68 -> 59 us). Then
+// widened until the partial records fit the scores buffer and the merge's
+// 512-tile cap. FLYWEIGHT_Q8X_ATTENTION=0 falls back to the 8-warp kernel.
+inline int kv_q8x_tile_tokens(
+    const FlyweightV2QwenRuntime& r,int tokens,int head_dim,int heads,int kv_heads
+){
+    static const bool enabled=[]{
+        const char*env=std::getenv("FLYWEIGHT_Q8X_ATTENTION");
+        return !env||env[0]!='0';
+    }();
+    if(!enabled||!r.fused_attention||flyweight_backend_is_cpu()||tokens<=0||
+       head_dim!=256||kv_heads<=0||heads!=kv_heads*8||
+       r.options.cache_type_k!=3||r.options.cache_type_v!=3||
+       !flyweight_gpu_kernel_available("kv_attention_gqa_q8x_256_s8"))
+        return 0;
+    static const int sms=std::max(1,flyweight_gpu_multiprocessor_count());
+    const int blocks=std::max(1,sms*2/kv_heads);
+    int tile=(tokens+blocks-1)/blocks;
+    tile=std::max(64,(tile+15)/16*16);
+    const int stride=kv_fused_record_stride(256);
+    for(;;){
+        const std::uint64_t records=(static_cast<std::uint64_t>(tokens)+tile-1)/tile;
+        if(records<=512&&records*static_cast<std::uint64_t>(stride)<=
+           static_cast<std::uint64_t>(r.options.context_limit))
+            return tile;
+        if(tile>=tokens)return 0;
+        tile*=2;
+    }
+}
 // A K/V pair of different types that the staging paths can still widen to f16
 // one side at a time: each side f16, q8_0 or turbo. Every other batched kernel
 // is instantiated for one cache type, so before this a mismatched pair (say
@@ -24992,6 +25024,13 @@ void qwen_decode_attention_128(
 // the serial ring pair -- writing `attended`. Shared with the rows forward, whose
 // MTP verify rows each attend over their own prefix through it (see
 // qwen_verify_decode_attention).
+// FLYWEIGHT_ATTENTION_DIAG: the decode path, each time it changes.
+inline void qwen_announce_decode_path(const char* chosen){
+    static const char* announced=nullptr;
+    if(announced==chosen)return;
+    announced=chosen;
+    std::fprintf(stderr,"[attention] decode path: %s\n",chosen);
+}
 template<typename Launch>
 void qwen_decode_attention_full(
     FlyweightV2QwenRuntime& runtime, Launch& launch_named,
@@ -25001,6 +25040,17 @@ void qwen_decode_attention_full(
     int heads, int kv_heads, int head_dim, int tokens, int capacity,
     int first_slot, float scale
 ) {
+    if(int q8x_tile=kv_q8x_tile_tokens(runtime,tokens,head_dim,heads,kv_heads)){
+        int tile_count=(tokens+q8x_tile-1)/q8x_tile;
+        if(std::getenv("FLYWEIGHT_ATTENTION_DIAG"))
+            qwen_announce_decode_path("kv_attention_gqa_q8x_256_s8");
+        void*args[]={&queries,&cache_keys,&cache_values,&attention_scores,
+            &heads,&kv_heads,&head_dim,&tokens,&capacity,&first_slot,&scale,&q8x_tile};
+        launch_named("kv_attention_gqa_q8x_256_s8",kv_heads,tile_count,128,args);
+        void*merge_args[]={&attention_scores,&attended,&heads,&head_dim,&tile_count};
+        launch_named(kv_fused_merge_kernel_name(runtime,256),heads,1,256,merge_args);
+        return;
+    }
     const char* fused_tiles=kv_fused_tiles_kernel(runtime);
     const int fused_tile_tokens=kv_fused_tile_tokens(runtime);
     // The staging path keeps its priority by measurement, not theory:
@@ -25060,16 +25110,10 @@ void qwen_decode_attention_full(
     // them is correct and they differ only in speed, so a silent
     // fallback looks exactly like a fast path that is not engaged --
     // which is what an A/B measures instead of what it meant to.
-    if(std::getenv("FLYWEIGHT_ATTENTION_DIAG")){
-        static const char*announced=nullptr;
-        const char*chosen=cublas_done?"cublas"
+    if(std::getenv("FLYWEIGHT_ATTENTION_DIAG"))
+        qwen_announce_decode_path(cublas_done?"cublas"
             :gqa_done?gqa_tiles
-            :runtime.fused_attention?"fused per-head tiles":"serial ring";
-        if(announced!=chosen){
-            announced=chosen;
-            std::fprintf(stderr,"[attention] decode path: %s\n",chosen);
-        }
-    }
+            :runtime.fused_attention?"fused per-head tiles":"serial ring");
     if(cublas_done){
         // Turbo or tensor-core attention already wrote `attended`.
     }else if(gqa_done){
@@ -34917,7 +34961,23 @@ static void qwen_decode_multi(FlyweightV2QwenRuntime* runtime, std::size_t n,
                     ? kv_gqa_mma_kernel(
                           *runtime,head_dim,heads,kv_heads,gqa_tile_tokens)
                     : nullptr;
-                if(mma_tiles){
+                int q8x_tile=kv_q8x_tile_tokens(
+                    *runtime,tokens,head_dim,heads,kv_heads);
+                if(q8x_tile){
+                    int q8x_count=(tokens+q8x_tile-1)/q8x_tile;
+                    void* q8x_args[]={&queries,&cache_keys,&cache_values,
+                        const_cast<std::uint64_t*>(&s.attention_scores),
+                        const_cast<int*>(&heads),const_cast<int*>(&kv_heads),
+                        const_cast<int*>(&head_dim),&tokens,&capacity,
+                        &first_slot,&scale,&q8x_tile};
+                    launch_named("kv_attention_gqa_q8x_256_s8",kv_heads,q8x_count,128,q8x_args);
+                    void* merge_args[]={
+                        const_cast<std::uint64_t*>(&s.attention_scores),
+                        &attended,const_cast<int*>(&heads),
+                        const_cast<int*>(&head_dim),&q8x_count};
+                    launch_named(kv_fused_merge_kernel_name(*runtime,256),
+                                 heads,1,256,merge_args);
+                }else if(mma_tiles){
                     const int gqa_tile_count=
                         (tokens+gqa_tile_tokens-1)/gqa_tile_tokens;
                     void* gqa_args[]={&queries,&cache_keys,&cache_values,

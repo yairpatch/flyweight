@@ -12353,6 +12353,28 @@ __device__ __forceinline__ void kv_store_q8_impl(
     const int blocks = head_dim / 32;
     unsigned char* row = cache + ((long long)head * capacity + position) * blocks * 34;
     const float* src = current + head * head_dim;
+    // A warp per 32-element block, a lane per element: the serial loop below
+    // left 8 of 256 threads busy on a 256-dim head (2.3 us a store against
+    // f16's 0.9). The maximum is exact in any order and every element rounds
+    // the same way, so the bytes are identical.
+    const int warps = blockDim.x >> 5;
+    if (warps > 0) {
+        const int lane = threadIdx.x & 31;
+        for (int b = threadIdx.x >> 5; b < blocks; b += warps) {
+            const float value = src[b * 32 + lane];
+            float amax = fabsf(value);
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset));
+            const float scale = amax / 127.0f;
+            const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+            unsigned char* dst = row + b * 34;
+            if (lane == 0) *((__half*)dst) = __float2half(scale);
+            const int v = __float2int_rn(value * inv);
+            ((signed char*)(dst + 2))[lane] = (signed char)max(-127, min(127, v));
+        }
+        return;
+    }
     for (int b = threadIdx.x; b < blocks; b += blockDim.x) {
         const float* blk = src + b * 32;
         float amax = 0.0f;
@@ -14609,10 +14631,17 @@ __device__ __forceinline__ void kv_mma_load8(
     const unsigned char* block =
         cache + row * (head_dim / 32) * 34 + (dimension >> 5) * 34;
     const float factor = __half2float(*(const __half*)block);
-    const signed char* quantized = (const signed char*)(block + 2) + (dimension & 31);
+    // The eight bytes sit at an even offset (34-byte blocks, steps of 8), so
+    // four 2-byte loads rather than eight single bytes.
+    // (unsigned short, not char2: the CPU backend compiles this header too.)
+    const unsigned short* quantized =
+        reinterpret_cast<const unsigned short*>(block + 2 + (dimension & 31));
     #pragma unroll
-    for (int step = 0; step < 8; ++step)
-        out[step] = __float2half(factor * (float)quantized[step]);
+    for (int pair = 0; pair < 4; ++pair) {
+        const unsigned short two = quantized[pair];
+        out[2 * pair] = __float2half(factor * (float)(signed char)(two & 0xffu));
+        out[2 * pair + 1] = __float2half(factor * (float)(signed char)(two >> 8));
+    }
 }
 // Turbo is the same eight-wide load, but the row is a blocked codebook rather
 // than q8_0. Eight consecutive elements stay inside one 32-wide block (the
@@ -15740,6 +15769,275 @@ KV_ATTENTION_GQA_MMA_TURBO(kv_attention_gqa_mma_turbo4_128_s4_t512, 128, 4, 512,
 KV_ATTENTION_GQA_MMA_TURBO(kv_attention_gqa_mma_turbo4_128_s4_t256, 128, 4, 256, 4)
 #endif
 #undef KV_ATTENTION_GQA_MMA_TURBO
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// q8_0 decode attention for 256-dim heads in groups of 8 (Qwen4-35B-A3B,
+// Ornith: 16 heads on 2 KV heads). The 8-warp kernel above widens each q8 row
+// into f16 shared memory a byte at a time -- q8_0's 34-byte blocks are only
+// 2-byte aligned -- and its synchronous 64-dim chunks keep a few hundred bytes
+// in flight per warp, so it read the cache at ~140 GB/s, slower than f16 at
+// twice the bytes. Here each warp copies whole 272-byte rows of its 16 keys
+// with cp.async (rows are 16-byte aligned), the next window's keys while this
+// window's softmax and P.V run, and dequantizes straight from shared memory
+// into the mma operands, rounding factor * q to f16 per element exactly as the
+// staging did. Four warps keep the block inside static shared memory, two
+// blocks to an SM, and the tile is a runtime argument so the host can size
+// the grid to whole waves. Cold L2 at the runtime's shape: 8K 70 -> 27 us,
+// 25K 172 -> 59 us, against 43 / 115 us for an f16 cache; plain reads of the
+// same bytes take ~20 / ~51 us. Records match the 256-dim merge.
+__device__ __forceinline__ void kv_attention_gqa_q8x_impl(
+    const float* query, const unsigned char* keys, const unsigned char* values,
+    float* partial, const int heads, const int kv_heads, const int head_dim,
+    const int tokens, const int capacity, const int first, const float scale,
+    const int tile_tokens
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int warp_count = 4;
+    constexpr int share = 8;
+    constexpr int dim = 256;
+    constexpr int keys_per_step = 16;
+    constexpr int fragments = dim / 16;
+    constexpr int row_bytes = (dim / 32) * 34;      // 272
+    constexpr int row_vectors = row_bytes / 16;     // 17
+    constexpr float negative = -3.402823466e+38F / 2.0f;
+
+    const int kv_head = blockIdx.x;
+    const int tile = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int group = lane >> 2;
+    const int quad = lane & 3;
+    if (kv_head >= kv_heads || head_dim != dim || heads != kv_heads * share) return;
+
+    __shared__ __align__(16) unsigned char raw_keys[warp_count][keys_per_step * row_bytes];
+    __shared__ __align__(16) unsigned char raw_values[warp_count][keys_per_step * row_bytes];
+    __shared__ float merged[warp_count][dim];
+    __shared__ float warp_maximum[warp_count];
+    __shared__ float warp_denominator[warp_count];
+    __shared__ float warp_scale[warp_count];
+    __shared__ float tile_maximum;
+    __shared__ float tile_denominator;
+    unsigned char* my_keys = raw_keys[warp];
+    unsigned char* my_values = raw_values[warp];
+
+    const int tile_begin = tile * tile_tokens;
+    const int tile_end = min(tokens, tile_begin + tile_tokens);
+    const int head_base = kv_head * share;
+
+    unsigned int query_operand[fragments][2];
+    {
+        const float* row = query + (long long)(head_base + group) * head_dim;
+        #pragma unroll
+        for (int fragment = 0; fragment < fragments; ++fragment) {
+            const int start = fragment * 16 + 2 * quad;
+            query_operand[fragment][0] = kv_mma_pack<__half>(
+                row[start] * scale, row[start + 1] * scale);
+            query_operand[fragment][1] = kv_mma_pack<__half>(
+                row[start + 8] * scale, row[start + 9] * scale);
+        }
+    }
+    float output[fragments][4];
+    #pragma unroll
+    for (int fragment = 0; fragment < fragments; ++fragment) {
+        #pragma unroll
+        for (int element = 0; element < 4; ++element) output[fragment][element] = 0.0f;
+    }
+    float running_maximum[2] = {negative, negative};
+    float running_denominator[2] = {0.0f, 0.0f};
+
+    const unsigned int keys_shared = (unsigned int)__cvta_generic_to_shared(my_keys);
+    const unsigned int values_shared = (unsigned int)__cvta_generic_to_shared(my_values);
+    // Copy one 16-key window of a cache into a warp's raw rows. Rows past
+    // the tile are zeroed: a garbage f16 there would turn its zero
+    // probability into NaN in the P.V product.
+    auto fetch = [&](const unsigned char* cache, unsigned char* raw,
+                     const unsigned int raw_shared, const int base) {
+        const int live = min(keys_per_step, tile_end - base);
+        for (int index = lane; index < keys_per_step * row_vectors; index += 32) {
+            const int row = index / row_vectors;
+            const int column = index - row * row_vectors;
+            const int offset = row * row_bytes + column * 16;
+            if (row >= live) {
+                const uint4 zero = {0u, 0u, 0u, 0u};
+                *reinterpret_cast<uint4*>(raw + offset) = zero;
+                continue;
+            }
+            int slot = first + base + row;
+            if (slot >= capacity) slot -= capacity;
+            const long long source = ((long long)kv_head * capacity + slot) * row_bytes + column * 16;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         :: "r"(raw_shared + offset), "l"(cache + source));
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    // Groups go out K, V, K, V...: the next window's keys are copied while
+    // this window's softmax and P.V run, its values while the next scores do.
+    const int stride_keys = warp_count * keys_per_step;
+    int base = tile_begin + warp * keys_per_step;
+    if (base < tile_end) { fetch(keys, my_keys, keys_shared, base); fetch(values, my_values, values_shared, base); }
+    for (; base < tile_end; base += stride_keys) {
+        const int live = min(keys_per_step, tile_end - base);
+        const int next = base + stride_keys;
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncwarp();
+        // Scores: A = K (key x dim), straight out of the raw rows.
+        float score[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int fragment = 0; fragment < fragments; ++fragment) {
+            const int block = fragment >> 1;
+            const int within = (fragment & 1) * 16 + 2 * quad;
+            const unsigned char* low = my_keys + group * row_bytes + block * 34;
+            const unsigned char* high = low + 8 * row_bytes;
+            const float low_factor = __half2float(*reinterpret_cast<const __half*>(low));
+            const float high_factor = __half2float(*reinterpret_cast<const __half*>(high));
+            const char2 a0 = *reinterpret_cast<const char2*>(low + 2 + within);
+            const char2 a1 = *reinterpret_cast<const char2*>(high + 2 + within);
+            const char2 a2 = *reinterpret_cast<const char2*>(low + 2 + within + 8);
+            const char2 a3 = *reinterpret_cast<const char2*>(high + 2 + within + 8);
+            unsigned int operand[4];
+            operand[0] = kv_mma_pack<__half>(low_factor * (float)a0.x, low_factor * (float)a0.y);
+            operand[1] = kv_mma_pack<__half>(high_factor * (float)a1.x, high_factor * (float)a1.y);
+            operand[2] = kv_mma_pack<__half>(low_factor * (float)a2.x, low_factor * (float)a2.y);
+            operand[3] = kv_mma_pack<__half>(high_factor * (float)a3.x, high_factor * (float)a3.y);
+            kv_mma_m16n8k16(score, operand, query_operand[fragment], (const __half*)nullptr);
+        }
+        #pragma unroll
+        for (int element = 0; element < 4; ++element)
+            if (8 * (element / 2) + group >= live) score[element] = negative;
+        float updated[2] = {fmaxf(score[0], score[2]), fmaxf(score[1], score[3])};
+        #pragma unroll
+        for (int offset = 4; offset <= 16; offset <<= 1) {
+            updated[0] = fmaxf(updated[0], __shfl_xor_sync(0xffffffff, updated[0], offset));
+            updated[1] = fmaxf(updated[1], __shfl_xor_sync(0xffffffff, updated[1], offset));
+        }
+        float rescale[2];
+        #pragma unroll
+        for (int column = 0; column < 2; ++column) {
+            updated[column] = fmaxf(running_maximum[column], updated[column]);
+            rescale[column] = __expf(running_maximum[column] - updated[column]);
+            running_maximum[column] = updated[column];
+            running_denominator[column] *= rescale[column];
+        }
+        #pragma unroll
+        for (int fragment = 0; fragment < fragments; ++fragment) {
+            #pragma unroll
+            for (int element = 0; element < 4; ++element)
+                output[fragment][element] *= rescale[element & 1];
+        }
+        float probability[4];
+        #pragma unroll
+        for (int element = 0; element < 4; ++element)
+            probability[element] = __expf(score[element] - running_maximum[element & 1]);
+        float sum[2] = {probability[0] + probability[2], probability[1] + probability[3]};
+        #pragma unroll
+        for (int offset = 4; offset <= 16; offset <<= 1) {
+            sum[0] += __shfl_xor_sync(0xffffffff, sum[0], offset);
+            sum[1] += __shfl_xor_sync(0xffffffff, sum[1], offset);
+        }
+        running_denominator[0] += sum[0];
+        running_denominator[1] += sum[1];
+        __syncwarp();
+        if (next < tile_end) fetch(keys, my_keys, keys_shared, next);
+        else asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncwarp();
+        unsigned int probability_operand[2];
+        probability_operand[0] = kv_mma_movmatrix(kv_mma_pack<__half>(probability[0], probability[1]));
+        probability_operand[1] = kv_mma_movmatrix(kv_mma_pack<__half>(probability[2], probability[3]));
+
+        // P.V: A = V^T (dim x key). Keys 2q, 2q+1, 2q+8, 2q+9 of dims g, g+8.
+        const unsigned char* key0 = my_values + (2 * quad) * row_bytes;
+        const unsigned char* key1 = key0 + row_bytes;
+        const unsigned char* key8 = key0 + 8 * row_bytes;
+        const unsigned char* key9 = key8 + row_bytes;
+        #pragma unroll
+        for (int block = 0; block < dim / 32; ++block) {
+            const int at = block * 34;
+            const float f0 = __half2float(*reinterpret_cast<const __half*>(key0 + at));
+            const float f1 = __half2float(*reinterpret_cast<const __half*>(key1 + at));
+            const float f8 = __half2float(*reinterpret_cast<const __half*>(key8 + at));
+            const float f9 = __half2float(*reinterpret_cast<const __half*>(key9 + at));
+            #pragma unroll
+            for (int half_block = 0; half_block < 2; ++half_block) {
+                const int d0 = at + 2 + half_block * 16 + group;
+                const int d1 = d0 + 8;
+                unsigned int operand[4];
+                operand[0] = kv_mma_pack<__half>(f0 * (float)(signed char)key0[d0], f1 * (float)(signed char)key1[d0]);
+                operand[1] = kv_mma_pack<__half>(f0 * (float)(signed char)key0[d1], f1 * (float)(signed char)key1[d1]);
+                operand[2] = kv_mma_pack<__half>(f8 * (float)(signed char)key8[d0], f9 * (float)(signed char)key9[d0]);
+                operand[3] = kv_mma_pack<__half>(f8 * (float)(signed char)key8[d1], f9 * (float)(signed char)key9[d1]);
+                kv_mma_m16n8k16(output[block * 2 + half_block], operand,
+                                probability_operand, (const __half*)nullptr);
+            }
+        }
+        __syncwarp();
+        if (next < tile_end) fetch(values, my_values, values_shared, next);
+        else asm volatile("cp.async.commit_group;\n" ::);
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+
+    const int tile_count = (tokens + tile_tokens - 1) / tile_tokens;
+    #pragma unroll
+    for (int index = 0; index < share; ++index) {
+        __syncthreads();
+        if (quad == index / 2) {
+            if (group == 0) {
+                warp_maximum[warp] = running_maximum[index & 1];
+                warp_denominator[warp] = running_denominator[index & 1];
+            }
+            #pragma unroll
+            for (int fragment = 0; fragment < fragments; ++fragment) {
+                merged[warp][fragment * 16 + group] = output[fragment][index & 1];
+                merged[warp][fragment * 16 + 8 + group] = output[fragment][2 + (index & 1)];
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float maximum = warp_maximum[0];
+            #pragma unroll
+            for (int other = 1; other < warp_count; ++other)
+                maximum = fmaxf(maximum, warp_maximum[other]);
+            float denominator = 0.0f;
+            #pragma unroll
+            for (int other = 0; other < warp_count; ++other) {
+                const float factor = warp_denominator[other] == 0.0f
+                    ? 0.0f : __expf(warp_maximum[other] - maximum);
+                warp_scale[other] = factor;
+                denominator += warp_denominator[other] * factor;
+            }
+            tile_maximum = maximum;
+            tile_denominator = denominator;
+        }
+        __syncthreads();
+        float* record = partial + ((long long)(head_base + index) * tile_count + tile) * (dim + 2);
+        if (threadIdx.x == 0) { record[0] = tile_maximum; record[1] = tile_denominator; }
+        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            float result = 0.0f;
+            #pragma unroll
+            for (int other = 0; other < warp_count; ++other)
+                result += merged[other][d] * warp_scale[other];
+            record[d + 2] = result;
+        }
+    }
+#else
+    (void)query; (void)keys; (void)values; (void)partial; (void)heads;
+    (void)kv_heads; (void)head_dim; (void)tokens; (void)capacity; (void)first;
+    (void)scale; (void)tile_tokens;
+#endif
+}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+extern "C" __global__ __launch_bounds__(128, 2) void kv_attention_gqa_q8x_256_s8(
+    const float* query, const unsigned char* keys, const unsigned char* values,
+    float* partial, const int heads, const int kv_heads, const int head_dim,
+    const int tokens, const int capacity, const int first, const float scale,
+    const int tile_tokens
+) {
+    kv_attention_gqa_q8x_impl(query, keys, values, partial, heads, kv_heads,
+                              head_dim, tokens, capacity, first, scale, tile_tokens);
+}
+#endif
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // bf16 operands are one step later than f16 ones.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 KV_ATTENTION_GQA_MMA(
@@ -15812,10 +16110,13 @@ __device__ __forceinline__ void kv_prefill_ldmatrix_x4_transposed(
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(kv_prefill_shared_address(source)));
 }
-template<typename Operand, int head_dim, bool GATE>
+// `Cache` is the stored element: the operand type itself, or unsigned char for
+// a q8_0 cache, which kv_mma_load8 widens to f16 on the way into the staged
+// tile exactly as the decode kernels do (one scale per eight elements).
+template<typename Operand, int head_dim, bool GATE, typename Cache = Operand>
 __device__ __forceinline__ void qwen_attention_prefill_mma_impl(
-    const float* queries, const float* gates, const Operand* keys,
-    const Operand* values, float* output, const int heads, const int kv_heads,
+    const float* queries, const float* gates, const Cache* keys,
+    const Cache* values, float* output, const int heads, const int kv_heads,
     const int rows, const int capacity, const int base_position,
     const float scale
 ) {
@@ -15869,22 +16170,23 @@ __device__ __forceinline__ void qwen_attention_prefill_mma_impl(
     const int last_low = base_position + tile_start + quad;
     const int last_high = last_low + 8;
     const int key_end = base_position + min(tile_start + 16, rows);
-    const Operand* key_rows = keys + (long long)kv_head * capacity * head_dim;
-    const Operand* value_rows = values + (long long)kv_head * capacity * head_dim;
+    const long long head_row = (long long)kv_head * capacity;
     for (int key_base = 0; key_base < key_end; key_base += staged_keys) {
         const int live = min(staged_keys, key_end - key_base);
         #pragma unroll
         for (int index = threadIdx.x; index < staged_keys * dim_groups; index += 256) {
             const int key = index / dim_groups;
             const int column = (index - key * dim_groups) * 8;
-            uint4 key_bits = {0u, 0u, 0u, 0u}, value_bits = {0u, 0u, 0u, 0u};
+            Operand* key_out = shared_keys + key * stride + column;
+            Operand* value_out = shared_values + key * stride + column;
             if (key < live) {
-                const long long at = (long long)(key_base + key) * head_dim + column;
-                key_bits = *reinterpret_cast<const uint4*>(key_rows + at);
-                value_bits = *reinterpret_cast<const uint4*>(value_rows + at);
+                kv_mma_load8(keys, head_row + key_base + key, column, head_dim, key_out);
+                kv_mma_load8(values, head_row + key_base + key, column, head_dim, value_out);
+            } else {
+                const uint4 zero = {0u, 0u, 0u, 0u};
+                *reinterpret_cast<uint4*>(key_out) = zero;
+                *reinterpret_cast<uint4*>(value_out) = zero;
             }
-            *reinterpret_cast<uint4*>(shared_keys + key * stride + column) = key_bits;
-            *reinterpret_cast<uint4*>(shared_values + key * stride + column) = value_bits;
         }
         __syncthreads();
         const int steps = (live + 15) >> 4;
@@ -16003,22 +16305,27 @@ __device__ __forceinline__ void qwen_attention_prefill_mma_impl(
 // One block per SM at 256 dims: a lane holds 128 output sums and 64 query
 // registers, and capping it at the 128 registers two blocks would need
 // spills and runs 1.7x slower.
-#define QWEN_ATTENTION_PREFILL_MMA(name, OPERAND, DIM, GATE) \
+#define QWEN_ATTENTION_PREFILL_MMA_CACHE(name, OPERAND, DIM, GATE, CACHE) \
 extern "C" __global__ __launch_bounds__(256, 1) void name( \
-    const float* queries, const float* gates, const OPERAND* keys, \
-    const OPERAND* values, float* output, const int heads, \
+    const float* queries, const float* gates, const CACHE* keys, \
+    const CACHE* values, float* output, const int heads, \
     const int kv_heads, const int rows, const int capacity, \
     const int base_position, const float scale \
 ) { \
-    qwen_attention_prefill_mma_impl<OPERAND, DIM, GATE>( \
+    qwen_attention_prefill_mma_impl<OPERAND, DIM, GATE, CACHE>( \
         queries, gates, keys, values, output, heads, kv_heads, rows, \
         capacity, base_position, scale); \
 }
+#define QWEN_ATTENTION_PREFILL_MMA(name, OPERAND, DIM, GATE) \
+    QWEN_ATTENTION_PREFILL_MMA_CACHE(name, OPERAND, DIM, GATE, OPERAND)
 QWEN_ATTENTION_PREFILL_MMA(qwen_attention_prefill_mma_gate_f16_256_s8, __half, 256, true)
 QWEN_ATTENTION_PREFILL_MMA(qwen_attention_prefill_mma_f16_256_s8, __half, 256, false)
 QWEN_ATTENTION_PREFILL_MMA(qwen_attention_prefill_mma_gate_bf16_256_s8, __nv_bfloat16, 256, true)
 QWEN_ATTENTION_PREFILL_MMA(qwen_attention_prefill_mma_bf16_256_s8, __nv_bfloat16, 256, false)
+QWEN_ATTENTION_PREFILL_MMA_CACHE(qwen_attention_prefill_mma_gate_q8_256_s8, __half, 256, true, unsigned char)
+QWEN_ATTENTION_PREFILL_MMA_CACHE(qwen_attention_prefill_mma_q8_256_s8, __half, 256, false, unsigned char)
 #undef QWEN_ATTENTION_PREFILL_MMA
+#undef QWEN_ATTENTION_PREFILL_MMA_CACHE
 #endif
 
 )FLYWEIGHT_CUDA"
