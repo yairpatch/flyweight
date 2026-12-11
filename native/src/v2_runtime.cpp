@@ -8,6 +8,9 @@
 #include <flyweight_backend.hpp>
 
 #include <atomic>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 #include "flyweight_v2_provider.hpp"
 #include "flyweight_v2_config.hpp"
 #include "flyweight_v2_attention_policy.hpp"
@@ -72,6 +75,7 @@
 #include <exception>
 #include <set>
 #include <mutex>
+#include <condition_variable>
 #include <memory>
 #include <queue>
 #include <stdexcept>
@@ -122,6 +126,32 @@ bool timing_enabled() {
 // written and read by the same thread, so the per-layer flags need no atomics and
 // a layer can never change execution path mid-token.
 struct FlyweightV2QwenRuntime;
+struct QwenCpuMoeWorker;
+// A spin-wait hint for the worker and its waiters.
+// VRAM the auto-fit leaves free for the CUDA context, activations and other
+// apps: max(1 GiB, 1/12 of the card). It was max(2 GiB, 1/8); on Qwen4-35B
+// Q6_K (12 GB laptop card) the extra GiB is ~400 expert slots, misses 84 -> 60
+// a token and decode 81.5 -> 86.4 tok/s. Running the card nearly full is what
+// hurts (~150 MiB free decoded at 6 tok/s with a display on the card); Basalt
+// leaves 0.86 GiB here. FLYWEIGHT_VRAM_MARGIN_MIB sets it outright. Every
+// auto-fit check takes it from here, so the passes agree.
+inline std::uint64_t qwen_auto_fit_margin(std::uint64_t total_memory) {
+    static const long long margin_mib = [] {
+        const char* s = std::getenv("FLYWEIGHT_VRAM_MARGIN_MIB");
+        return s ? std::atoll(s) : -1LL;
+    }();
+    if (margin_mib >= 0) return static_cast<std::uint64_t>(margin_mib) * 1024 * 1024;
+    return std::max<std::uint64_t>(1024ull * 1024 * 1024, total_memory / 12);
+}
+inline void qwen_cpu_relax() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#else
+    std::this_thread::yield();
+#endif
+}
 void qwen_absorb_registration(FlyweightV2QwenRuntime& runtime);
 
 // Host RAM left unpinned when expert tensors are registered for direct paging.
@@ -1278,6 +1308,20 @@ struct FlyweightV2QwenRuntime {
     std::size_t prefill_lend_slots = 0;
     bool prefill_lend_active = false;
     std::uint64_t prefill_lend_base = 0;
+    // FLYWEIGHT_PREFILL_STREAM_LEND (on wherever the lend is): the expert
+    // stream's arena and scratch are not allocated either. A lent chunk
+    // carries them behind its workspace (stream_lend_*_offset); a chunk of
+    // base_rows_capacity rows or fewer lends only them, with scratch for that
+    // many rows (stream_lend_small_*), so short agent turns keep the stream
+    // -- without it 254-token prompts prefill at half speed. Decode keeps the
+    // VRAM: 475 MiB, ~190 slots on Qwen4-35B-A3B Q6_K. Rows passes outside a
+    // lend (verify) see no arena, and they never stream.
+    bool prefill_stream_lent = false;
+    std::uint64_t stream_lend_arena_offset = 0;
+    std::uint64_t stream_lend_scratch_offset = 0;
+    std::size_t stream_lend_small_slots = 0;
+    std::uint64_t stream_lend_small_span = 0;
+    std::uint64_t stream_lend_small_base = 0;
     // Last probe result in GB/s (0 = not probed / disabled / failed).
     float prefill_stream_pcie_gbs = 0.0f;
     // One-shot hugepage collapse after the first prompt has faulted expert pages.
@@ -1640,6 +1684,25 @@ struct FlyweightV2QwenRuntime {
     // the decode stream, so a victim's old weights are no longer being read)
     // instead of in front of the layer's grouped kernels.
     std::uint64_t admit_order_event = 0;
+    // Decode miss prefetch (FLYWEIGHT_MISS_PREFETCH): while layer L waits on
+    // its CPU experts, layer L+1's router runs on layer L's feed-forward input
+    // on predict_stream (its own buffers, so a late or wrong guess can only
+    // cost prefetch quality); the ids land in predict_host for the host to
+    // prefetch from while the GPU runs layer L+1's front.
+    std::uint64_t predict_stream = 0, predict_start_event = 0, predict_ready_event = 0;
+    std::uint64_t predict_device = 0;
+    int* predict_host = nullptr;
+    // Mapped handoff of decode CPU-expert results (see QwenDeferredCpuMoe):
+    // the host bumps the word once the layer's CPU output is written; the
+    // combine kernel enqueued ahead of it waits for that value.
+    std::uint32_t* cpu_flag_host = nullptr;
+    std::uint64_t cpu_flag_device = 0;
+    std::uint32_t cpu_flag_seq = 0;
+    // The decode CPU-expert thread (QwenCpuMoeWorker), created on first use.
+    std::shared_ptr<QwenCpuMoeWorker> cpu_worker;
+    std::uint64_t cpu_worker_mismatches = 0;
+    int predict_layer = -1;
+    std::uint64_t miss_prefetch_bytes = 0, miss_prefetch_layers = 0, miss_prefetch_stopped = 0;
     // qwen4exp's 2048-row prefill chunk, when its workspace would leave the
     // hybrid expert cache nothing: prepare asks for a retry, and the retry
     // caps the chunk here.
@@ -1694,6 +1757,13 @@ struct FlyweightV2QwenRuntime {
     std::atomic<bool> registration_cancel{false};
     bool model_registered = false; // whether we cuMemHostRegister'd model->data
 };
+
+// The expert stream's device bytes held outside the expert cache: none when
+// the lend carries them (prefill_stream_lent).
+static inline std::uint64_t qwen_stream_base_bytes(const FlyweightV2QwenRuntime& runtime) {
+    return runtime.prefill_stream_lent
+        ? 0 : runtime.prefill_stream_bytes + runtime.prefill_stream_scratch_bytes;
+}
 
 // Speculative row budget: the draft block's drafts when the checkpoint has one,
 // otherwise the prompt-lookup budget. Everything the batched verify needs
@@ -2556,6 +2626,9 @@ static const std::vector<QwenImageSpan>& qwen_slot_spans(
 }
 
 void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
+    // The CPU-expert thread reads the model and the host staging: stop it
+    // before either goes.
+    runtime.cpu_worker.reset();
     qwen_vision_release(runtime);
     for (auto& task : runtime.engine_tasks) qwen_task_free_images(task);
     for (auto& task : runtime.engine_pending) qwen_task_free_images(task);
@@ -2661,6 +2734,10 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     runtime.prefill_stream_scratch = 0;
     runtime.prefill_stream_scratch_bytes = 0;
     runtime.prefill_stream_scratch_span = 0;
+    runtime.prefill_stream_lent = false;
+    runtime.stream_lend_arena_offset = runtime.stream_lend_scratch_offset = 0;
+    runtime.stream_lend_small_slots = 0;
+    runtime.stream_lend_small_span = runtime.stream_lend_small_base = 0;
     flyweight_gpu_free(runtime.imatrix_sums);
     runtime.imatrix_sums = 0;
     runtime.imatrix_elements = 0;
@@ -2769,6 +2846,23 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     runtime.verify_admit_event = 0;
     if (runtime.admit_order_event) flyweight_gpu_event_destroy(runtime.admit_order_event);
     runtime.admit_order_event = 0;
+    if (runtime.predict_stream) {
+        flyweight_gpu_stream_sync(runtime.predict_stream);
+        flyweight_gpu_stream_destroy(runtime.predict_stream);
+        runtime.predict_stream = 0;
+    }
+    if (runtime.predict_start_event) flyweight_gpu_event_destroy(runtime.predict_start_event);
+    if (runtime.predict_ready_event) flyweight_gpu_event_destroy(runtime.predict_ready_event);
+    runtime.predict_start_event = runtime.predict_ready_event = 0;
+    if (runtime.predict_device) flyweight_gpu_free(runtime.predict_device);
+    runtime.predict_device = 0;
+    flyweight_gpu_host_free(runtime.predict_host);
+    runtime.predict_host = nullptr;
+    flyweight_gpu_host_free(runtime.cpu_flag_host);
+    runtime.cpu_flag_host = nullptr;
+    runtime.cpu_flag_device = 0;
+    runtime.cpu_flag_seq = 0;
+    runtime.predict_layer = -1;
     runtime.verify_admit_pending = false;
     flyweight_gpu_stream_destroy(runtime.prefetch_stream);
     runtime.prefetch_stream = 0;
@@ -5584,10 +5678,16 @@ bool qwen_codebook_experts(const FlyweightV2QwenRuntime& runtime) {
     }
     return false;
 }
+// Set on the CPU-expert worker thread (QwenCpuMoeWorker): its team leaves a
+// core to the decode host thread, which keeps launching and waiting beside it.
+// A team of every core plus that thread put two busy threads on one core, and
+// with equal static slices the whole layer waited for that member.
+thread_local int qwen_decode_team_reserve = 0;
 int qwen_cpu_decode_thread_count(const FlyweightV2QwenRuntime& runtime) {
-    return qwen_cpu_team(runtime, qwen_codebook_experts(runtime)
+    const int team = qwen_cpu_team(runtime, qwen_codebook_experts(runtime)
         ? flyweight::cpu_topology::batch_threads()
         : flyweight::cpu_topology::decode_threads());
+    return std::max(1, team - qwen_decode_team_reserve);
 }
 #endif
 
@@ -8240,6 +8340,93 @@ extern "C" FLYWEIGHT_BACKEND_API void flyweight_moe_profile_dump() {
         down, 100*down/total);
 }
 
+// The rows of a projection a decode-team member owns: [begin, end) of `total`,
+// cut in units of `align` rows. The CPU MoE's generic path and the miss
+// prefetch below use the same slices, so the core that pulled an expert's rows
+// into its own L2 is the core that later reads them.
+inline void qwen_cpu_moe_slice(int total, int align, int member, int team,
+                               int& begin, int& end) {
+    const int units = (total + align - 1) / align;
+    begin = std::min(total, static_cast<int>(static_cast<long long>(units) * member / team) * align);
+    end = std::min(total, static_cast<int>(static_cast<long long>(units) * (member + 1) / team) * align);
+}
+
+// Decode miss prefetch: while the GPU runs a layer's front, the decode team is
+// idle, so each member reads its slice of the experts the next routing is
+// predicted to send to the CPU, and the CPU MoE then finds them in L2 instead
+// of DRAM (152 -> 51 us a layer measured warm on Qwen4-35B Q6_K). Stops as
+// soon as `stop_event` (the layer's routes) completes. Returns bytes touched.
+std::uint64_t qwen_cpu_moe_prefetch(
+    const FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
+    const int* experts_list, int count, const std::function<bool()>& should_stop,
+    bool* stopped
+) {
+    if (count <= 0) return 0;
+    const int experts = runtime.model->config.expert_count;
+    const int hidden = runtime.model->config.hidden_size;
+    const int intermediate = runtime.moe_intermediate;
+    const std::uint8_t* bases[3];
+    std::uint64_t expert_bytes[3], row_bytes[3];
+    for (int role = 0; role < 3; ++role) {
+        const auto& t = runtime.model->tensors[layer.expert_tensors[role]];
+        bases[role] = tensor_data(*runtime.model, t);
+        expert_bytes[role] = t.size / experts;
+        row_bytes[role] = expert_bytes[role] / static_cast<std::uint64_t>(role < 2 ? intermediate : hidden);
+    }
+    // How often a member looks for the stop: the first member also queries
+    // the route event then. Coarse checks cost the layer the rest of a chunk
+    // and the region's exit after its routes land.
+    static const std::uint64_t miss_prefetch_poll_bytes = [] {
+        const char* s = std::getenv("FLYWEIGHT_MISS_PREFETCH_POLL");
+        return static_cast<std::uint64_t>(s ? std::max(64, std::atoi(s)) : 4096);
+    }();
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> touched{0};
+#if defined(_OPENMP)
+    const int team = qwen_cpu_decode_thread_count(runtime);
+    const QwenDecodeCaller decode_caller(team);
+#pragma omp parallel num_threads(team)
+#endif
+    {
+        qwen_pin_decode_member();
+#if defined(_OPENMP)
+        const int member = omp_get_thread_num(), size = omp_get_num_threads();
+#else
+        const int member = 0, size = 1;
+#endif
+        std::uint64_t sink = 0, mine = 0, since_poll = 0;
+        for (int k = 0; k < count && !stop.load(std::memory_order_relaxed); ++k) {
+            const int expert = experts_list[k];
+            if (expert < 0 || expert >= experts) continue;
+            for (int role = 0; role < 3 && !stop.load(std::memory_order_relaxed); ++role) {
+                int begin = 0, end = 0;
+                if (role < 2) qwen_cpu_moe_slice(intermediate, 1, member, size, begin, end);
+                else qwen_cpu_moe_slice(hidden, 4, member, size, begin, end);
+                const std::uint8_t* first = bases[role] +
+                    static_cast<std::uint64_t>(expert) * expert_bytes[role] +
+                    static_cast<std::uint64_t>(begin) * row_bytes[role];
+                const std::uint64_t span = static_cast<std::uint64_t>(end - begin) * row_bytes[role];
+                for (std::uint64_t offset = 0; offset < span; offset += 64) {
+                    sink += *reinterpret_cast<const std::uint64_t*>(first + offset);
+                    since_poll += 64;
+                    if (since_poll >= miss_prefetch_poll_bytes) {
+                        mine += since_poll; since_poll = 0;
+                        if (member == 0 && should_stop())
+                            stop.store(true, std::memory_order_relaxed);
+                        if (stop.load(std::memory_order_relaxed)) break;
+                    }
+                }
+            }
+        }
+        mine += since_poll;
+        touched.fetch_add(mine, std::memory_order_relaxed);
+        // Keep the loads: the sum is never used, but the compiler cannot know.
+        __asm__ volatile("" : : "r"(sink) : "memory");
+    }
+    if (stopped) *stopped = stop.load();
+    return touched.load();
+}
+
 void qwen_cpu_moe(
     const FlyweightV2QwenRuntime& runtime,
     const QwenLayerPlan& layer,
@@ -8565,11 +8752,23 @@ void qwen_cpu_moe(
                     }
                 }
             } else {
+                // Each member takes the same slice of rows of every expert
+                // (qwen_cpu_moe_slice, as the miss prefetch reads them): the
+                // same tasks, computed by the same function, only assigned
+                // differently, so the outputs do not change.
 #if defined(_OPENMP)
-#pragma omp for schedule(static)
+                const int member = omp_get_thread_num(), size = omp_get_num_threads();
+#else
+                const int member = 0, size = 1;
 #endif
-                for (int task = 0; task < routed_count * intermediate; ++task)
-                    gate_up_task(task);
+                int begin = 0, end = 0;
+                qwen_cpu_moe_slice(intermediate, 1, member, size, begin, end);
+                for (int rank = 0; rank < routed_count; ++rank)
+                    for (int row = begin; row < end; ++row)
+                        gate_up_task(rank * intermediate + row);
+#if defined(_OPENMP)
+#pragma omp barrier
+#endif
             }
 #if defined(_OPENMP)
 #pragma omp master
@@ -8577,10 +8776,24 @@ void qwen_cpu_moe(
             if (profile)
                 qwen_cpu_moe_note_phase(
                     g_moe_gate_up_ns, qwen_moe_profile().cpu_gate_up, mark, split);
+            if (!q4_tiled && !(iq1s_q8 && gate_type == 19 && (cpu_features & 8u) != 0)) {
+#if defined(_OPENMP)
+                const int member = omp_get_thread_num(), size = omp_get_num_threads();
+#else
+                const int member = 0, size = 1;
+#endif
+                int begin = 0, end = 0;
+                qwen_cpu_moe_slice(hidden, 4, member, size, begin, end);
+                for (int row = begin; row < end; row += 4) down_tile(row);
+#if defined(_OPENMP)
+#pragma omp barrier
+#endif
+            } else {
 #if defined(_OPENMP)
 #pragma omp for schedule(static)
 #endif
             for (int row = 0; row < hidden; row += 4) down_tile(row);
+            }
 #if defined(_OPENMP)
 #pragma omp master
 #endif
@@ -20659,7 +20872,7 @@ int flyweight_v2_qwen_runtime_plan(const FlyweightV2QwenRuntime*runtime,Flyweigh
     out->expert_cache_bytes=runtime->expert_cache_bytes+runtime->expert_native_cache_bytes;
     out->expert_staging_bytes=runtime->expert_staging_bytes;
     out->value_expert_bytes=runtime->mova_cache_bytes+runtime->mova_workspace_bytes;
-    out->prefill_stream_bytes=runtime->prefill_stream_bytes+runtime->prefill_stream_scratch_bytes;
+    out->prefill_stream_bytes=qwen_stream_base_bytes(*runtime);
     out->host_ffn_stage_bytes=runtime->host_ffn_stage_bytes;
     out->turbo_kv_bytes=runtime->turbo_kv_stage_bytes+runtime->turbo_prefill_expanded_bytes;
     out->embedding_stage_bytes=runtime->embedding_stage_bytes;
@@ -21664,7 +21877,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     // Every 96 MiB left unused here is another block whose
                     // feed-forward has to be re-read from RAM on every token.
                     // Deliberately tighter than the auto-fit check's
-                    // max(2 GiB, VRAM/8), and it stays that way: raising it to
+                    // qwen_auto_fit_margin, and it stays that way: raising it to
                     // match was measured twice and reverted both times. The two
                     // margins encode different policies -- keep weights on the
                     // GPU for speed here, leave the desktop its headroom there
@@ -21764,8 +21977,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 std::uint64_t check_budget=0;
                 if(gpu_probe(check,runtime->options.device)==0&&check.free_memory>0){
                     // The allocation-check margin, as the pass below takes it.
-                    const std::uint64_t check_margin=std::max<std::uint64_t>(
-                        2048ull*1024*1024,check.total_memory/8);
+                    const std::uint64_t check_margin=qwen_auto_fit_margin(check.total_memory);
                     check_budget=check.free_memory>check_margin
                         ?check.free_memory-check_margin:0;
                 }
@@ -21961,7 +22173,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 }
             }
             // The spill above keeps every block the tight margin can hold.
-            // The allocation check further down reserves max(2 GiB, VRAM/8)
+            // The allocation check further down reserves qwen_auto_fit_margin
             // and refuses a plan that misses it, after the host re-encode.
             // Spill more only when that check would fail. A model the check
             // already accepts does not move another block, so its tokens stay
@@ -21969,8 +22181,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             if(!forced&&!runtime->options.gpu_cache_bytes){
                 FlyweightV2GpuInfo check{};
                 if(gpu_probe(check,runtime->options.device)==0&&check.free_memory>0){
-                    const std::uint64_t check_margin=std::max<std::uint64_t>(
-                        2048ull*1024*1024,check.total_memory/8);
+                    const std::uint64_t check_margin=qwen_auto_fit_margin(check.total_memory);
                     const std::uint64_t check_budget=check.free_memory>check_margin
                         ?check.free_memory-check_margin:0;
                     // Alignment and the prefill-stream arena are sized after
@@ -22411,8 +22622,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             if(requant_mode==0&&auto_budget==0){
                 FlyweightV2GpuInfo gi{};
                 if(gpu_probe(gi,runtime->options.device)==0&&gi.free_memory>0){
-                    const std::uint64_t margin=std::max<std::uint64_t>(
-                        2048ull*1024*1024,gi.total_memory/8);
+                    const std::uint64_t margin=qwen_auto_fit_margin(gi.total_memory);
                     if(gi.free_memory>margin)auto_budget=gi.free_memory-margin;
                 }
             }
@@ -22714,6 +22924,14 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             runtime->prefill_stream_scratch_span=span;
             runtime->prefill_stream_scratch_bytes=2*span;
         }
+        static const bool stream_lend_requested=[]{
+            const char*setting=std::getenv("FLYWEIGHT_PREFILL_STREAM_LEND");
+            return !setting||setting[0]!='0';
+        }();
+        runtime->prefill_stream_lent=stream_lend_requested&&
+            runtime->prefill_lend&&runtime->prefill_stream_bytes!=0;
+        runtime->stream_lend_small_span=runtime->prefill_stream_lent
+            ?stream_scratch_span(std::max<std::uint32_t>(runtime->base_rows_capacity,9)):0;
         // The wide tier runs its experts through the stream and nothing
         // else: it needs the stream on, the prefill policy that feeds it,
         // and every layer's experts in a form the staged GEMMs take.
@@ -22778,7 +22996,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             runtime->vision_workspace_bytes=vision_workspace_reservation(
                 runtime->model->vision_sidecar->vision,
                 runtime->options.vision_max_tokens);
-        const auto base_total=runtime->vision_workspace_bytes+runtime->static_arena_bytes+runtime->workspace_bytes+runtime->slots_state_bytes+runtime->expert_staging_bytes+runtime->mova_workspace_bytes+slot_count*runtime->prefill_snapshots.size()*runtime->prefill_snapshot_bytes+runtime->host_ffn_stage_bytes+runtime->prefill_stream_bytes+runtime->prefill_stream_scratch_bytes;
+        const auto base_total=runtime->vision_workspace_bytes+runtime->static_arena_bytes+runtime->workspace_bytes+runtime->slots_state_bytes+runtime->expert_staging_bytes+runtime->mova_workspace_bytes+slot_count*runtime->prefill_snapshots.size()*runtime->prefill_snapshot_bytes+runtime->host_ffn_stage_bytes+qwen_stream_base_bytes(*runtime);
         const char* nvfp4_persistent_env =
             std::getenv("FLYWEIGHT_NVFP4_PERSISTENT");
         const bool persistent_nvfp4_eligible=
@@ -22817,10 +23035,8 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             FlyweightV2GpuInfo gi{};
             if(gpu_probe(gi,runtime->options.device)==0&&gi.free_memory>0){
                 // Leave headroom for the CUDA context, activations and other
-                // apps. A flat margin starves tight cards (leaving <2 GiB free
-                // measurably slows decode via memory pressure), so scale it
-                // with total VRAM: max(2 GiB, 1/8 of the card).
-                const std::uint64_t margin=std::max<std::uint64_t>(2048ull*1024*1024, gi.total_memory/8);
+                // apps (qwen_auto_fit_margin).
+                const std::uint64_t margin=qwen_auto_fit_margin(gi.total_memory);
                 if(gi.free_memory>margin)gpu_budget=gi.free_memory-margin;
             }
         }
@@ -22831,7 +23047,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         // budget, auto drops to zero where an explicit request would fail
         // prepare below.
         std::uint64_t base_total_resolved=base_total;
-        if(stream_auto&&gpu_budget&&base_total_resolved>gpu_budget&&
+        if(stream_auto&&!runtime->prefill_stream_lent&&gpu_budget&&base_total_resolved>gpu_budget&&
            base_total_resolved-runtime->prefill_stream_bytes-
                runtime->prefill_stream_scratch_bytes<=gpu_budget){
             // Step down before giving up: a 128K context window leaves a
@@ -22948,7 +23164,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 m(slot_count*runtime->prefill_snapshots.size()*
                   runtime->prefill_snapshot_bytes),
                 m(runtime->host_ffn_stage_bytes),
-                m(runtime->prefill_stream_bytes+runtime->prefill_stream_scratch_bytes),
+                m(qwen_stream_base_bytes(*runtime)),
                 m(runtime->turbo_kv_stage_bytes),
                 m(base_total_resolved),m(gpu_budget),auto_fit?"auto":"explicit",
                 m(now.free_memory));
@@ -22964,8 +23180,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             // Every term base_total_resolved carries, so the sum reads back.
             const std::uint64_t snapshot_total=slot_count*
                 runtime->prefill_snapshots.size()*runtime->prefill_snapshot_bytes;
-            const std::uint64_t stream_total=runtime->prefill_stream_bytes+
-                runtime->prefill_stream_scratch_bytes;
+            const std::uint64_t stream_total=qwen_stream_base_bytes(*runtime);
             throw std::runtime_error(
                 "native Qwen base CUDA allocations ("+mib(base_total_resolved)+" MiB = static weights "
                 +mib(runtime->static_arena_bytes)+" + workspace "+mib(runtime->workspace_bytes)
@@ -23204,11 +23419,11 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         if(flyweight_gpu_alloc(runtime->static_arena_bytes,&runtime->static_arena)!=0||
            flyweight_gpu_alloc(runtime->workspace_bytes,&runtime->workspace)!=0||
            (runtime->expert_staging_bytes&&flyweight_gpu_alloc(runtime->expert_staging_bytes,&runtime->expert_staging)!=0)||
-           (runtime->prefill_stream_bytes&&flyweight_gpu_alloc(runtime->prefill_stream_bytes,&runtime->prefill_stream_arena)!=0)||
+           (runtime->prefill_stream_bytes&&!runtime->prefill_stream_lent&&flyweight_gpu_alloc(runtime->prefill_stream_bytes,&runtime->prefill_stream_arena)!=0)||
            (runtime->prefill_stream_bytes&&flyweight_gpu_host_alloc(
                runtime->prefill_stream_bytes*FlyweightV2QwenRuntime::kStreamMirrorSlots,
                &runtime->prefill_stream_mirror)!=0)||
-           (runtime->prefill_stream_scratch_bytes&&flyweight_gpu_alloc(runtime->prefill_stream_scratch_bytes,&runtime->prefill_stream_scratch)!=0)||
+           (runtime->prefill_stream_scratch_bytes&&!runtime->prefill_stream_lent&&flyweight_gpu_alloc(runtime->prefill_stream_scratch_bytes,&runtime->prefill_stream_scratch)!=0)||
            (runtime->host_staging_bytes&&
             flyweight_gpu_host_alloc_mapped(runtime->host_staging_bytes,&runtime->host_staging,&runtime->host_staging_device)!=0&&
             (runtime->host_staging_device=0,flyweight_gpu_host_alloc(runtime->host_staging_bytes,&runtime->host_staging)!=0)))throw std::runtime_error("failed to allocate native Qwen CUDA arenas");
@@ -23404,19 +23619,43 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             // keeps a working set through the prompt; below that, or with no
             // cache to lend from, prepare again with the chunk workspace in
             // the base allocation.
+            // A lent stream rides behind the workspace in the same slots, and
+            // the short chunks' lend holds just the arena and its scratch.
             const auto slots=runtime->expert_slots.size();
-            const auto need=runtime->expert_slot_bytes
-                ?(runtime->prefill_workspace_layout.bytes+runtime->expert_slot_bytes-1)/
-                    runtime->expert_slot_bytes:0;
+            const auto slot_bytes=runtime->expert_slot_bytes;
+            auto slots_for=[&](std::uint64_t bytes){
+                return slot_bytes?(bytes+slot_bytes-1)/slot_bytes:0;
+            };
+            std::uint64_t lend_bytes=runtime->prefill_workspace_layout.bytes;
+            std::uint64_t small_need=0;
+            if(runtime->prefill_stream_lent){
+                runtime->stream_lend_arena_offset=device_align(lend_bytes);
+                runtime->stream_lend_scratch_offset=device_align(
+                    runtime->stream_lend_arena_offset+runtime->prefill_stream_bytes);
+                lend_bytes=runtime->stream_lend_scratch_offset+
+                    runtime->prefill_stream_scratch_bytes;
+                small_need=slots_for(device_align(runtime->prefill_stream_bytes)+
+                    2*runtime->stream_lend_small_span);
+            }
+            const auto need=slots_for(lend_bytes);
             if(!slots||!need||need*100>slots*85||!runtime->whole_expert_layer_slots.empty())
                 runtime->prefill_lend_retry=true;
             else{
+                runtime->stream_lend_small_slots=static_cast<std::size_t>(small_need);
                 runtime->prefill_lend_slots=static_cast<std::size_t>(need);
                 std::fprintf(stderr,
                     "[flyweight] prefill lends %zu of %zu expert slots (%llu MiB) for "
-                    "%u-row chunks\n",runtime->prefill_lend_slots,slots,
+                    "%u-row chunks%s\n",runtime->prefill_lend_slots,slots,
                     static_cast<unsigned long long>(need*runtime->expert_slot_bytes/(1024ull*1024)),
-                    runtime->prefill_stream_scratch_rows);
+                    runtime->prefill_stream_scratch_rows,
+                    runtime->prefill_stream_lent?" with the expert stream":"");
+                if(runtime->prefill_stream_lent)
+                    std::fprintf(stderr,
+                        "[flyweight] prompt chunks of up to %u rows lend %zu slots "
+                        "(%llu MiB) for the expert stream\n",runtime->base_rows_capacity,
+                        runtime->stream_lend_small_slots,
+                        static_cast<unsigned long long>(
+                            small_need*runtime->expert_slot_bytes/(1024ull*1024)));
             }
         }
         if(runtime->wide_chunk_rows){
@@ -24053,7 +24292,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         // allocate from the same pool, and when they cannot they do not fail
         // loudly -- they paint stale or torn tiles, which reads as the chat UI
         // corrupting itself rather than as anything to do with the model. Auto
-        // fit already reserves max(2 GiB, VRAM/8); an explicit --gpu-cache-mib
+        // fit already reserves qwen_auto_fit_margin; an explicit --gpu-cache-mib
         // reserves nothing, so this is the only warning such a run ever gets.
         {
             FlyweightV2GpuInfo after{};
@@ -26539,13 +26778,18 @@ static bool qwen_layer_streams_whole(
 // expert to a slot is rebuilt from expert_slots (residency here, the route
 // prior mask by the refresh, the GPU tables per routing pass), and uploads
 // that may still be landing in the slots ride the prefetch stream.
-static void qwen_lend_expert_cache_tail(FlyweightV2QwenRuntime& runtime, bool wide) {
+// The lend's three sizes: the wide tier, a chunk-sized workspace (with the
+// stream behind it when that is lent), or the stream alone for short chunks.
+enum class QwenLendKind { stream, rows, wide };
+static void qwen_lend_expert_cache_tail(FlyweightV2QwenRuntime& runtime, QwenLendKind kind) {
     if (runtime.prefetch_stream &&
         flyweight_gpu_stream_sync(runtime.prefetch_stream) != 0)
         throw std::runtime_error("native Qwen prefill lend fence failed");
     const auto slots = runtime.expert_slots.size();
     const auto first = slots -
-        (wide ? runtime.wide_chunk_slots : runtime.prefill_lend_slots);
+        (kind == QwenLendKind::wide ? runtime.wide_chunk_slots
+         : kind == QwenLendKind::rows ? runtime.prefill_lend_slots
+         : runtime.stream_lend_small_slots);
     for (std::size_t index = first; index < slots; ++index) {
         auto& slot = runtime.expert_slots[index];
         if (slot.valid) {
@@ -26555,25 +26799,31 @@ static void qwen_lend_expert_cache_tail(FlyweightV2QwenRuntime& runtime, bool wi
         }
         slot = QwenExpertSlot{};
     }
-    runtime.prefill_lend_base =
+    const auto base =
         runtime.expert_cache + static_cast<std::uint64_t>(first) * runtime.expert_slot_bytes;
-    runtime.prefill_lend_active = true;
-    runtime.prefill_lend_wide = wide;
+    if (kind == QwenLendKind::stream) {
+        runtime.stream_lend_small_base = base;
+    } else {
+        runtime.prefill_lend_base = base;
+        runtime.prefill_lend_active = true;
+        runtime.prefill_lend_wide = kind == QwenLendKind::wide;
+    }
     qwen_route_prior_refresh(runtime);
 }
 // The lent slots return empty; admission and the prompt's seed refill them.
 struct QwenPrefillLend {
     FlyweightV2QwenRuntime& runtime;
     bool active;
-    QwenPrefillLend(FlyweightV2QwenRuntime& value, bool lend, bool wide)
+    QwenPrefillLend(FlyweightV2QwenRuntime& value, bool lend, QwenLendKind kind)
         : runtime(value), active(lend) {
-        if (active) qwen_lend_expert_cache_tail(runtime, wide);
+        if (active) qwen_lend_expert_cache_tail(runtime, kind);
     }
     ~QwenPrefillLend() {
         if (!active) return;
         runtime.prefill_lend_active = false;
         runtime.prefill_lend_wide = false;
         runtime.prefill_lend_base = 0;
+        runtime.stream_lend_small_base = 0;
     }
     QwenPrefillLend(const QwenPrefillLend&) = delete;
     QwenPrefillLend& operator=(const QwenPrefillLend&) = delete;
@@ -27609,6 +27859,185 @@ static int gemma4_decode(FlyweightV2QwenRuntime& runtime, std::uint32_t input_to
 int flyweight_v2_qwen_runtime_synchronize(FlyweightV2QwenRuntime*runtime){return guarded([&]{if(!runtime||!runtime->stream)throw std::runtime_error("native Qwen runtime is not prepared");if(flyweight_gpu_stream_sync(runtime->stream)!=0)throw std::runtime_error("native Qwen CUDA synchronization failed");return 0;});}
 }
 
+// Decode CPU experts on their own thread, handed back through mapped memory.
+//
+// The decode host thread used to do a routed layer's work in one line: wait
+// for the routes, look up and admit experts, launch the GPU hits, compute the
+// CPU misses, upload their output, add it, launch the next layer. The CPU
+// misses are the critical path (the GPU hits finish well inside them), so the
+// ~30 us of setup before them and the ~20 us of launches after them were
+// added to every layer. Now the host posts the miss list to this worker right
+// after the routes land and does the rest while the worker's team computes.
+// The worker writes the output into mapped host memory and stores the layer's
+// sequence number into a mapped flag; qwen_flag_wait_add, enqueued ahead of
+// the next layer, waits for that value and adds the output (the sum the
+// upload + scaled_add made). The worker stores the flag on every path, a
+// throw included, so the stream is never left waiting.
+//
+// Nothing needs fencing on the host side: the next layer's route publish,
+// which rewrites the buffers the worker reads, is queued behind the wait.
+struct QwenDeferredCpuMoe {
+    const QwenLayerPlan* layer = nullptr;
+    int count = 0;
+    std::array<std::int32_t, 256> selected{};
+    std::array<float, 256> weights{};
+    const float* input = nullptr;
+    float* activated = nullptr;
+    float* output = nullptr;
+    std::uint32_t target = 0;
+};
+
+static void qwen_release_cpu_flag(FlyweightV2QwenRuntime& runtime, std::uint32_t target) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    *reinterpret_cast<volatile std::uint32_t*>(runtime.cpu_flag_host) = target;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+struct QwenCpuMoeWorker {
+    FlyweightV2QwenRuntime& runtime;
+    // Posted/finished counters. A compute job is posted only after the
+    // previous one finished (the next layer's routes wait on its flag), so one
+    // job slot is enough; a prefetch request may be posted while a compute
+    // runs and is served after it, until the next compute is posted.
+    std::atomic<std::uint64_t> compute_posted{0}, compute_done{0};
+    std::atomic<std::uint64_t> prefetch_posted{0}, prefetch_done{0};
+    std::atomic<std::uint64_t> cancel{0};
+    std::atomic<std::uint32_t> wake{0};
+    std::atomic<bool> stop{false}, sleeping{false};
+    std::mutex sleep_mutex;
+    std::condition_variable sleep_cv;
+    QwenDeferredCpuMoe job;
+    const QwenLayerPlan* prefetch_layer = nullptr;
+    int prefetch_list[64]{};
+    int prefetch_count = 0;
+    std::atomic<std::uint64_t> prefetch_bytes{0}, prefetch_layers{0}, prefetch_stopped{0};
+    std::mutex error_mutex;
+    std::exception_ptr error;
+    std::thread thread;
+
+    explicit QwenCpuMoeWorker(FlyweightV2QwenRuntime& value) : runtime(value) {
+        thread = std::thread([this] { loop(); });
+    }
+    ~QwenCpuMoeWorker() {
+        stop.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(sleep_mutex);
+            wake.fetch_add(1, std::memory_order_seq_cst);
+        }
+        sleep_cv.notify_all();
+        if (thread.joinable()) thread.join();
+    }
+    // A post costs an atomic add while the worker spins; the lock and the
+    // wake-up only when it has gone to sleep.
+    void notify() {
+        wake.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping.load(std::memory_order_seq_cst)) {
+            { std::lock_guard<std::mutex> lock(sleep_mutex); }
+            sleep_cv.notify_one();
+        }
+    }
+    void post_compute() {
+        compute_posted.fetch_add(1, std::memory_order_release);
+        notify();
+    }
+    void post_prefetch() {
+        prefetch_posted.fetch_add(1, std::memory_order_release);
+        notify();
+    }
+    void wait_compute() const {
+        while (compute_done.load(std::memory_order_acquire) !=
+               compute_posted.load(std::memory_order_relaxed))
+            qwen_cpu_relax();
+    }
+    // Stops a prefetch in flight and waits until the worker is idle; the
+    // caller then owns the cores (and the decode team) again.
+    void quiesce() {
+        cancel.fetch_add(1, std::memory_order_release);
+        wait_compute();
+        while (prefetch_done.load(std::memory_order_acquire) !=
+               prefetch_posted.load(std::memory_order_relaxed))
+            qwen_cpu_relax();
+    }
+    void rethrow() {
+        std::exception_ptr pending;
+        {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            std::swap(pending, error);
+        }
+        if (pending) std::rethrow_exception(pending);
+    }
+    void loop() {
+        static const int reserve = [] {
+            const char* s = std::getenv("FLYWEIGHT_CPU_WORKER_RESERVE");
+            return s ? std::max(0, std::atoi(s)) : 1;
+        }();
+        qwen_decode_team_reserve = reserve;
+        std::uint64_t seen_compute = 0, seen_prefetch = 0;
+        int idle_spins = 0;
+        while (!stop.load(std::memory_order_acquire)) {
+            const auto observed = wake.load(std::memory_order_acquire);
+            const auto compute = compute_posted.load(std::memory_order_acquire);
+            if (compute != seen_compute) {
+                seen_compute = compute;
+                try {
+                    qwen_cpu_moe(runtime, *job.layer, job.selected.data(),
+                                 job.weights.data(), job.count, job.input,
+                                 job.activated, job.output);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(error_mutex);
+                    if (!error) error = std::current_exception();
+                }
+                qwen_release_cpu_flag(runtime, job.target);
+                compute_done.store(compute, std::memory_order_release);
+                idle_spins = 0;
+                continue;
+            }
+            const auto prefetch = prefetch_posted.load(std::memory_order_acquire);
+            if (prefetch != seen_prefetch) {
+                seen_prefetch = prefetch;
+                const auto cancel_seen = cancel.load(std::memory_order_acquire);
+                bool stopped = false;
+                try {
+                    prefetch_bytes += qwen_cpu_moe_prefetch(
+                        runtime, *prefetch_layer, prefetch_list, prefetch_count,
+                        [&] {
+                            return compute_posted.load(std::memory_order_relaxed) != seen_compute ||
+                                cancel.load(std::memory_order_relaxed) != cancel_seen;
+                        },
+                        &stopped);
+                } catch (...) {}
+                ++prefetch_layers;
+                if (stopped) ++prefetch_stopped;
+                prefetch_done.store(prefetch, std::memory_order_release);
+                idle_spins = 0;
+                continue;
+            }
+            // Layers arrive every few hundred microseconds while decoding:
+            // spin through those gaps, sleep once the stream goes quiet.
+            if (++idle_spins < 200000) {
+                qwen_cpu_relax();
+                continue;
+            }
+            {
+                std::unique_lock<std::mutex> lock(sleep_mutex);
+                sleeping.store(true, std::memory_order_seq_cst);
+                sleep_cv.wait(lock, [&] {
+                    return wake.load(std::memory_order_seq_cst) != observed ||
+                        stop.load(std::memory_order_acquire);
+                });
+                sleeping.store(false, std::memory_order_seq_cst);
+            }
+            idle_spins = 0;
+        }
+    }
+};
+
+static QwenCpuMoeWorker* qwen_cpu_moe_worker(FlyweightV2QwenRuntime& runtime) {
+    if (!runtime.cpu_worker)
+        runtime.cpu_worker = std::make_shared<QwenCpuMoeWorker>(runtime);
+    return runtime.cpu_worker.get();
+}
+
 // One hybrid routed-expert step, shared by single-token decode and
 // multi-decode. Resident experts run on the GPU; misses run on the CPU and
 // are admitted into the cache. `fence_staging` is the multi-decode case,
@@ -27626,7 +28055,8 @@ static void qwen_run_hybrid_experts(
     std::uint64_t normalized, std::uint64_t activated,
     std::uint64_t third, std::uint64_t fourth,
     bool fence_staging, Launch& launch,
-    QwenCudaLayerProfile* profile=nullptr
+    QwenCudaLayerProfile* profile=nullptr,
+    QwenCpuMoeWorker* worker=nullptr
 ) {
     auto profile_record=[&](std::uint64_t event){
         if(profile&&runtime.cuda_profile&&
@@ -27678,6 +28108,63 @@ static void qwen_run_hybrid_experts(
         256ull * (3 * sizeof(std::uint64_t) + 4 * sizeof(float)));
     auto& moe_prof = qwen_moe_profile();
     const QwenRouteEpoch route_epoch(runtime);
+    // A CPU miss's route weight, the expert's down scale folded in.
+    auto cpu_route_weight = [&](int rank, int expert) {
+        float weight = route_weights[rank];
+        if (layer.expert_down_scale != std::numeric_limits<std::uint64_t>::max()) {
+            const auto& scale_tensor = runtime.model->tensors[layer.expert_down_scale];
+            const auto scale_bytes =
+                scale_tensor.size / runtime.model->config.expert_count;
+            float down_scale = 1.0f;
+            std::memcpy(
+                &down_scale,
+                tensor_data(*runtime.model, scale_tensor) +
+                    static_cast<std::uint64_t>(expert) * scale_bytes,
+                sizeof(float));
+            weight *= down_scale;
+        }
+        return weight;
+    };
+    // With the CPU-expert worker: find the misses first and post them, so the
+    // worker computes while this thread admits, uploads and launches. The
+    // loop below derives the list again and the two are compared: an
+    // admission there can evict an expert a later rank of this layer hits
+    // (~0.2% of layers), and that layer then takes the path without the
+    // worker, so the result never depends on it. (Protecting the hits here
+    // would avoid the fallback but change which experts the CPU computes.)
+    const bool use_worker = worker && !gpu_miss && !runtime.nemotron &&
+        runtime.cpu_flag_host && runtime.host_staging_device;
+    bool worker_posted = false;
+    struct DeferredAdmit { std::size_t slot_index; int expert; };
+    std::array<DeferredAdmit, 256> deferred_admits{};
+    int deferred_admit_count = 0;
+    if (use_worker) {
+        auto& job = worker->job;
+        int count = 0;
+        for (int rank = 0; rank < route_count; ++rank) {
+            const int expert = selected[rank];
+            if (expert < 0 || expert >= experts)
+                throw std::runtime_error("native hybrid MoE selected an invalid expert");
+            const auto cache_key = (static_cast<std::uint64_t>(layer_number) << 32) |
+                static_cast<std::uint32_t>(expert);
+            auto resident = runtime.expert_residency.find(cache_key);
+            if (resident != runtime.expert_residency.end()) continue;
+            if (qwen_route_tail_skip() > 0 && rank >= qwen_route_tail_skip()) continue;
+            job.selected[count] = expert;
+            job.weights[count] = cpu_route_weight(rank, expert);
+            ++count;
+        }
+        if (count) {
+            job.layer = &layer;
+            job.count = count;
+            job.input = cpu_input;
+            job.activated = cpu_activated;
+            job.output = cpu_output;
+            job.target = ++runtime.cpu_flag_seq;
+            worker->post_compute();
+            worker_posted = true;
+        }
+    }
     for (int rank = 0; rank < route_count; ++rank) {
         const int expert = selected[rank];
         if (expert < 0 || expert >= experts)
@@ -27839,19 +28326,7 @@ static void qwen_run_hybrid_experts(
         }
         if (!gpu_miss || gpu_slot == kNoExpertSlot) {
             cpu_selected[cpu_count] = expert;
-            cpu_compact_weights[cpu_count] = route_weights[rank];
-            if (layer.expert_down_scale != std::numeric_limits<std::uint64_t>::max()) {
-                const auto& scale_tensor = runtime.model->tensors[layer.expert_down_scale];
-                const auto scale_bytes =
-                    scale_tensor.size / runtime.model->config.expert_count;
-                float down_scale = 1.0f;
-                std::memcpy(
-                    &down_scale,
-                    tensor_data(*runtime.model, scale_tensor) +
-                        static_cast<std::uint64_t>(expert) * scale_bytes,
-                    sizeof(float));
-                cpu_compact_weights[cpu_count] *= down_scale;
-            }
+            cpu_compact_weights[cpu_count] = cpu_route_weight(rank, expert);
             ++cpu_count;
         }
         const double t_admit = moe_now();
@@ -27884,7 +28359,12 @@ static void qwen_run_hybrid_experts(
         const bool side_admit = side_admit_enabled && layer.expert_dma && !gpu_miss &&
             !runtime.expert_native_cache && runtime.prefetch_stream &&
             !flyweight_backend_is_cpu();
-        if (side_admit) {
+        if (side_admit && worker_posted) {
+            // The CPU is reading this expert from DRAM right now; its copy
+            // into the slot would read the same bytes beside it at bus speed
+            // and slow the CPU down. Issued after the layer's CPU wait below.
+            deferred_admits[deferred_admit_count++] = {slot_index, expert};
+        } else if (side_admit) {
             if ((!runtime.verify_admit_event &&
                  flyweight_gpu_event_create(&runtime.verify_admit_event) != 0) ||
                 (!runtime.admit_order_event &&
@@ -28209,6 +28689,76 @@ static void qwen_run_hybrid_experts(
     if (fence_staging &&
         flyweight_gpu_event_record(runtime.staging_event, runtime.stream) != 0)
         throw std::runtime_error("native Qwen staging event failed");
+    // The admissions held back while the worker reads the same experts: on
+    // the prefetch stream behind the layer's CPU wait (or, on the fallback
+    // path, behind its upload), fenced like every side admission.
+    auto flush_deferred_admits = [&]() {
+        if (deferred_admit_count) {
+            if ((!runtime.verify_admit_event &&
+                 flyweight_gpu_event_create(&runtime.verify_admit_event) != 0) ||
+                (!runtime.admit_order_event &&
+                 flyweight_gpu_event_create(&runtime.admit_order_event) != 0) ||
+                flyweight_gpu_event_record(runtime.admit_order_event, runtime.stream) != 0 ||
+                flyweight_gpu_stream_wait_event(
+                    runtime.prefetch_stream, runtime.admit_order_event) != 0)
+                throw std::runtime_error("native hybrid MoE admission order failed");
+            const int roles = 3;
+            for (int index = 0; index < deferred_admit_count; ++index) {
+                const auto& admit = deferred_admits[index];
+                const auto slot_base =
+                    runtime.expert_cache + admit.slot_index * runtime.expert_slot_bytes;
+                std::uint64_t role_offset = 0;
+                for (int role = 0; role < roles; ++role) {
+                    const auto& tensor = runtime.model->tensors[layer.expert_tensors[role]];
+                    const auto bytes = tensor.size / experts;
+                    const auto offset = static_cast<std::uint64_t>(admit.expert) * bytes;
+                    if (flyweight_gpu_upload(
+                            slot_base + role_offset,
+                            tensor_data(*runtime.model, tensor) + offset, bytes,
+                            runtime.prefetch_stream) != 0)
+                        throw std::runtime_error("native hybrid MoE DMA cache upload failed");
+                    role_offset += bytes;
+                }
+            }
+            if (flyweight_gpu_event_record(
+                    runtime.verify_admit_event, runtime.prefetch_stream) != 0)
+                throw std::runtime_error("native hybrid MoE admission event failed");
+            runtime.verify_admit_pending = true;
+            if (runtime.verify_admit_inflight.size() < runtime.expert_slots.size())
+                runtime.verify_admit_inflight.resize(runtime.expert_slots.size(), 0);
+            for (int index = 0; index < deferred_admit_count; ++index)
+                runtime.verify_admit_inflight[deferred_admits[index].slot_index] = 1;
+        }
+        deferred_admit_count = 0;
+    };
+    if (worker_posted) {
+        const auto& job = worker->job;
+        const bool same = job.count == cpu_count &&
+            std::equal(cpu_selected.begin(), cpu_selected.begin() + cpu_count,
+                       job.selected.begin()) &&
+            std::equal(cpu_compact_weights.begin(), cpu_compact_weights.begin() + cpu_count,
+                       job.weights.begin());
+        if (same) {
+            std::uint64_t flag = runtime.cpu_flag_device;
+            unsigned int target = job.target;
+            std::uint64_t values = runtime.host_staging_device +
+                static_cast<std::uint64_t>(reinterpret_cast<std::uint8_t*>(cpu_output) -
+                                           static_cast<std::uint8_t*>(runtime.host_staging));
+            int count = hidden_size;
+            void* wait_args[] = {&flag, &target, &values, &third, &count};
+            launch("qwen_flag_wait_add", 1, 1, 1024, wait_args);
+            flush_deferred_admits();
+            return;
+        }
+        // The loop's list differs: compute it here, as without the worker,
+        // once the worker is done with the posted one.
+        ++runtime.cpu_worker_mismatches;
+        worker->wait_compute();
+        worker->rethrow();
+        flush_deferred_admits();
+    } else if (use_worker && cpu_count) {
+        ++runtime.cpu_worker_mismatches;
+    }
     if (cpu_count) {
         profile_record(profile?profile->expert_cpu_start:0);
         const double t_cpu = moe_now();
@@ -28811,6 +29361,81 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
     static const bool env_graph_delta=[]{const char*s=std::getenv("FLYWEIGHT_CUDA_GRAPH_DELTA");return !s||s[0]!='0';}();
     // Same, for the dense SwiGLU capture.
     static const bool env_graph_ffn=[]{const char*s=std::getenv("FLYWEIGHT_CUDA_GRAPH_FFN");return !s||s[0]!='0';}();
+    // Decode miss prefetch: how many predicted, non-resident experts a layer
+    // prefetches (0 turns it off) out of the top-N predicted routes.
+    // Qwen4-35B Q6_K on a 9955HX: the front of a layer (~150 us) has room for
+    // ~3 experts at DRAM speed; predicting from the previous layer's input
+    // covers ~45% of the misses at that budget (top-16: 68% of misses).
+    static const int miss_prefetch_budget=[]{
+        const char*s=std::getenv("FLYWEIGHT_MISS_PREFETCH");
+        return s?std::max(0,std::min(64,std::atoi(s))):3;}();
+    static const int miss_predict_n=[]{
+        const char*s=std::getenv("FLYWEIGHT_MISS_PREDICT_N");
+        return s?std::max(1,std::min(64,std::atoi(s))):16;}();
+    runtime->predict_layer=-1;
+    // CPU experts on the worker thread, handed back through mapped memory
+    // (QwenCpuMoeWorker). Opt-in, FLYWEIGHT_CPU_HANDOFF=1: on Qwen4-35B Q6_K
+    // (9955HX, 5070 Ti laptop) it is -2.4% ms/token with a 2899-slot cache but
+    // +1% at the default 2071 slots, where the CPU experts run at the DRAM
+    // roof and moving work around them does not shorten them.
+    static const bool env_cpu_handoff=[]{const char*s=std::getenv("FLYWEIGHT_CPU_HANDOFF");return s&&s[0]=='1';}();
+    // Leaves the worker idle on every exit, so whatever runs after this token
+    // has the cores and the host buffers to itself.
+    struct WorkerQuiesce{FlyweightV2QwenRuntime*runtime;~WorkerQuiesce(){if(runtime->cpu_worker)runtime->cpu_worker->quiesce();}} worker_quiesce{runtime};
+    if(env_cpu_handoff&&!runtime->cpu_flag_host&&runtime->host_staging_device&&
+       !flyweight_backend_is_cpu()&&flyweight_gpu_kernel_available("qwen_flag_wait_add")){
+        void*flag=nullptr;std::uint64_t device=0;
+        if(flyweight_gpu_host_alloc_mapped(64,&flag,&device)==0){
+            runtime->cpu_flag_host=static_cast<std::uint32_t*>(flag);
+            runtime->cpu_flag_device=device;
+            std::memset(flag,0,64);
+            runtime->cpu_flag_seq=0;
+        }
+    }
+    auto predict_next_routes=[&](std::uint32_t current){
+        runtime->predict_layer=-1;
+        if(!miss_prefetch_budget||!runtime->qwen4exp||flyweight_backend_is_cpu())return;
+        if(current+1>=runtime->layers.size())return;
+        const auto&next=runtime->layers[current+1];
+        if(next.dense_ffn||!next.expert_tensors[0])return;
+        if(qwen_sigmoid_bias_router(*runtime)||qwen_route_prior()!=0.0f)return;
+        // The logits, ids and weights each take a 1 KiB third of
+        // predict_device, and top-k cannot ask for more than every expert.
+        const int predict_n=std::min(miss_predict_n,experts);
+        if(experts<=0||experts>256||predict_n<=0)return;
+        const std::size_t router=next.static_tensors.at((next.attention?7:10)+1);
+        if(qwen_device_type(*runtime,router)!=0)return;
+        if(!runtime->predict_stream){
+            if(flyweight_gpu_stream_create(&runtime->predict_stream)!=0||
+               flyweight_gpu_event_create(&runtime->predict_start_event)!=0||
+               flyweight_gpu_event_create(&runtime->predict_ready_event)!=0||
+               flyweight_gpu_alloc(4096,&runtime->predict_device)!=0||
+               flyweight_gpu_host_alloc(4096,reinterpret_cast<void**>(&runtime->predict_host))!=0)
+                throw std::runtime_error("native Qwen miss prediction setup failed");
+        }
+        // `normalized` (this layer's feed-forward input) is ready once the
+        // router has run; order the prediction after it on its own stream.
+        if(flyweight_gpu_event_record(runtime->predict_start_event,runtime->stream)!=0||
+           flyweight_gpu_stream_wait_event(runtime->predict_stream,runtime->predict_start_event)!=0)
+            throw std::runtime_error("native Qwen miss prediction order failed");
+        std::uint64_t matrix=runtime->device_tensors[router];
+        std::uint64_t input=normalized;
+        std::uint64_t logits=runtime->predict_device;
+        std::uint64_t ids=runtime->predict_device+1024;
+        std::uint64_t weights=runtime->predict_device+2048;
+        int columns=hidden_size,rows=experts;
+        void*args[]={&matrix,&input,&logits,&columns,&rows};
+        const auto saved_stream=launch_stream;
+        launch_stream=runtime->predict_stream;
+        launch_named("qwen_f32_matvec_warp",static_cast<std::uint32_t>((experts+7)/8),1,256,args);
+        launch_stream=saved_stream;
+        if(flyweight_gpu_route_topk(logits,ids,weights,experts,predict_n,runtime->predict_stream)!=0||
+           flyweight_gpu_download(runtime->predict_host,ids,
+               static_cast<std::uint64_t>(predict_n)*sizeof(int),runtime->predict_stream)!=0||
+           flyweight_gpu_event_record(runtime->predict_ready_event,runtime->predict_stream)!=0)
+            throw std::runtime_error("native Qwen miss prediction failed");
+        runtime->predict_layer=static_cast<int>(current+1);
+    };
     for(std::uint32_t layer_number=0;layer_number<runtime->layers.size();++layer_number){
         auto&layer=runtime->layers[layer_number];
         auto*profile=runtime->cuda_profile?&runtime->cuda_layer_profiles[layer_number]:nullptr;
@@ -28842,6 +29467,12 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         static const bool env_mapped_routes=[]{const char*s=std::getenv("FLYWEIGHT_MAPPED_ROUTES");return !s||s[0]!='0';}();
         const bool mapped_routes=env_mapped_routes&&runtime->host_staging_device!=0;
         const bool publish_cpu_inputs=expert_policy.routed_cpu_execution_allowed();
+        // Softmax routing with mapped routes: the top-k and the publish as one
+        // launch (route_topk_publish, same selection code as route_topk).
+        // FLYWEIGHT_ROUTE_FUSED=0 keeps the two launches for A/B.
+        static const bool env_route_fused=[]{const char*s=std::getenv("FLYWEIGHT_ROUTE_FUSED");return !s||s[0]!='0';}();
+        const bool fused_route_publish=mapped_routes&&env_route_fused&&
+            flyweight_gpu_kernel_available("route_topk_publish");
         auto enqueue_route_publish=[&]{
             const auto weights_offset=device_align(top_k*sizeof(std::int32_t));
             const auto input_offset=weights_offset+device_align(top_k*sizeof(float));
@@ -28882,6 +29513,22 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
                                    const_cast<int*>(&experts),const_cast<int*>(&top_k)};
                 launch_named("route_topk_prior_rows",1,1,256,route_args,
                              static_cast<std::uint32_t>(2*experts*sizeof(float)));
+            }else if(fused_route_publish){
+                const auto weights_offset=device_align(top_k*sizeof(std::int32_t));
+                const auto input_offset=weights_offset+device_align(top_k*sizeof(float));
+                std::uint64_t host_ids=runtime->host_staging_device;
+                std::uint64_t host_weights=publish_cpu_inputs?host_ids+weights_offset:0;
+                std::uint64_t host_input=publish_cpu_inputs?host_ids+input_offset:0;
+                void*route_args[]={const_cast<std::uint64_t*>(&router_logits),
+                    const_cast<std::uint64_t*>(&selected_device),
+                    const_cast<std::uint64_t*>(&route_weights),
+                    const_cast<std::uint64_t*>(&normalized),
+                    &host_ids,&host_weights,&host_input,
+                    const_cast<int*>(&experts),const_cast<int*>(&top_k),
+                    const_cast<int*>(&hidden_size)};
+                launch_named("route_topk_publish",1,1,256,route_args,
+                             static_cast<std::uint32_t>(experts*sizeof(float)));
+                return;
             }else if(flyweight_gpu_route_topk(router_logits,selected_device,route_weights,experts,top_k,launch_stream)!=0)throw std::runtime_error("native Qwen routing failed");
             if(mapped_routes)enqueue_route_publish();
         };
@@ -29867,6 +30514,60 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         if(!shared_launched)enqueue_shared();
         if(profile)profile_record(profile->shared_end);
         const auto route_wait_started=timing_enabled()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+        // Decode miss prefetch: layer L's expert phase predicted this layer's
+        // routes (predict_next_routes below). While the GPU runs the front
+        // above, the decode team reads the predicted experts that are not
+        // GPU-resident into its L2, in the slices the CPU MoE will compute,
+        // and stops as soon as the real routes land. Exact: only what is in
+        // cache changes.
+        if(runtime->predict_layer==static_cast<int>(layer_number)){
+            runtime->predict_layer=-1;
+            // With the worker the host gets here while the previous layer's
+            // experts still compute, possibly before the prediction lands;
+            // it has nothing to do but wait for the routes, so it waits for
+            // the prediction first instead of skipping the prefetch.
+            const bool worker_mode=runtime->cpu_worker&&env_cpu_handoff;
+            if(expert_policy.is_hybrid()&&
+               (worker_mode?flyweight_gpu_event_sync(runtime->predict_ready_event)==0
+                           :flyweight_gpu_event_query(runtime->predict_ready_event)==1)){
+                int list[64];int count=0;
+                for(int k=0;k<std::min(miss_predict_n,experts)&&count<miss_prefetch_budget;++k){
+                    const int expert=runtime->predict_host[k];
+                    if(expert<0||expert>=experts)continue;
+                    const auto key=(static_cast<std::uint64_t>(layer_number)<<32)|
+                        static_cast<std::uint32_t>(expert);
+                    if(runtime->expert_residency.count(key))continue;
+                    list[count++]=expert;
+                }
+                QwenCpuMoeWorker*worker=runtime->cpu_worker.get();
+                if(worker&&env_cpu_handoff){
+                    // The worker serves it after the previous layer's experts
+                    // and drops it when this layer's are posted.
+                    if(worker->prefetch_done.load(std::memory_order_acquire)==
+                       worker->prefetch_posted.load(std::memory_order_relaxed)&&count){
+                        worker->prefetch_layer=&layer;
+                        std::copy_n(list,count,worker->prefetch_list);
+                        worker->prefetch_count=count;
+                        worker->post_prefetch();
+                    }
+                    count=0;
+                }
+                bool stopped=false;
+                const auto route_event=runtime->route_event;
+                runtime->miss_prefetch_bytes+=qwen_cpu_moe_prefetch(
+                    *runtime,layer,list,count,
+                    [route_event]{return flyweight_gpu_event_query(route_event)!=0;},
+                    &stopped);
+                ++runtime->miss_prefetch_layers;
+                if(stopped)++runtime->miss_prefetch_stopped;
+                static const bool trace=std::getenv("FLYWEIGHT_MISS_PREFETCH_TRACE")!=nullptr;
+                if(trace&&runtime->miss_prefetch_layers%2000==0)
+                    std::fprintf(stderr,"[miss-prefetch] %llu layers, %.2f MiB a layer, stopped early %.1f%%\n",
+                        static_cast<unsigned long long>(runtime->miss_prefetch_layers),
+                        runtime->miss_prefetch_bytes/1048576.0/runtime->miss_prefetch_layers,
+                        100.0*runtime->miss_prefetch_stopped/runtime->miss_prefetch_layers);
+            }
+        }
         if(flyweight_gpu_event_sync(runtime->route_event)!=0)throw std::runtime_error("native Qwen route event failed");
         if(timing_enabled())runtime->route_wait_nanoseconds+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-route_wait_started).count();
         if(profile)profile_record(profile->expert_start);
@@ -29910,12 +30611,16 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
             if(flyweight_gpu_upload(fourth,cpu_output,hidden_size*sizeof(float),runtime->stream)!=0)throw std::runtime_error("native CPU MoE output upload failed");
             add(third,fourth);
         }else if(expert_policy.is_hybrid()){
+            predict_next_routes(layer_number);
+            const bool use_worker=env_cpu_handoff&&runtime->cpu_flag_host&&
+                !profile&&!env_lm_diag;
             qwen_run_hybrid_experts(
                 *runtime,layer,layer_number,expert_policy,route_count,
                 hidden_size,intermediate,experts,staging,
                 device_align(cpu_output_offset+hidden_size*sizeof(float)),
                 selected_host,cpu_weights,cpu_input,cpu_activated,cpu_output,
-                normalized,activated,third,fourth,false,launch_named,profile);
+                normalized,activated,third,fourth,false,launch_named,profile,
+                use_worker?qwen_cpu_moe_worker(*runtime):nullptr);
         }else{
         std::uint64_t staging_cursor=device_align(top_k*sizeof(std::int32_t));
         bool has_uncached_expert=false;
@@ -30080,6 +30785,7 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         if(env_wddm_flush&&flyweight_gpu_wddm())
             (void)flyweight_gpu_stream_query(runtime->stream);
     }
+    if(runtime->cpu_worker)runtime->cpu_worker->rethrow();
     // No PLE layer ran (or none exists): do not leave reads in flight.
     if(runtime->qwen4exp)qwen4_ple_finish(*runtime);
     if(runtime->cuda_profile)profile_record(runtime->cuda_tail_start);

@@ -446,21 +446,26 @@ void rms_norm(
     }
 }
 
-extern "C" __global__
-void route_topk(
+// The body of route_topk, shared with route_topk_publish so the two pick the
+// same routes by construction. `probabilities` is the kernel's dynamic shared
+// memory (experts floats); `scalars` two shared floats; `warp_best` 32 shared
+// keys.
+__device__ __forceinline__ void route_topk_select(
     const float* logits,
     int* selected,
     float* routing_weights,
     const int experts,
-    const int top_k
+    const int top_k,
+    float* probabilities,
+    float* scalars,
+    unsigned long long* warp_best
 ) {
-    extern __shared__ float probabilities[];
     float local_maximum = -3.402823466e+38F;
     for (int index = threadIdx.x; index < experts; index += blockDim.x) {
         local_maximum = fmaxf(local_maximum, logits[index]);
     }
     local_maximum = block_reduce_max(local_maximum);
-    __shared__ float maximum;
+    float& maximum = scalars[0];
     if (threadIdx.x == 0) maximum = local_maximum;
     __syncthreads();
     float local_sum = 0.0f;
@@ -470,7 +475,7 @@ void route_topk(
         local_sum += probability;
     }
     local_sum = block_reduce_sum(local_sum);
-    __shared__ float denominator;
+    float& denominator = scalars[1];
     if (threadIdx.x == 0) denominator = local_sum;
     __syncthreads();
     for (int index = threadIdx.x; index < experts; index += blockDim.x) {
@@ -486,7 +491,6 @@ void route_topk(
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int warps = (blockDim.x + 31) >> 5;
-    __shared__ unsigned long long warp_best[32];
     for (int rank = 0; rank < top_k; ++rank) {
         unsigned long long best = 0ULL;
         for (int index = threadIdx.x; index < experts; index += blockDim.x) {
@@ -528,6 +532,54 @@ void route_topk(
             routing_weights[rank] /= selected_total;
         }
     }
+}
+
+extern "C" __global__
+void route_topk(
+    const float* logits,
+    int* selected,
+    float* routing_weights,
+    const int experts,
+    const int top_k
+) {
+    extern __shared__ float probabilities[];
+    __shared__ float scalars[2];
+    __shared__ unsigned long long warp_best[32];
+    route_topk_select(logits, selected, routing_weights, experts, top_k,
+                      probabilities, scalars, warp_best);
+}
+
+// route_topk followed by route_publish in one launch: the decode router's
+// top-k and the hand-off of its result (ids, and when the CPU runs experts
+// the weights and the expert input) to mapped host memory. The input copy
+// does not depend on the selection, so it goes first and its stores drain
+// over the bus while the block selects. Same selection as route_topk.
+extern "C" __global__
+void route_topk_publish(
+    const float* logits,
+    int* selected,
+    float* routing_weights,
+    const float* input,
+    int* host_ids,
+    float* host_weights,
+    float* host_input,
+    const int experts,
+    const int top_k,
+    const int hidden
+) {
+    extern __shared__ float probabilities[];
+    __shared__ float scalars[2];
+    __shared__ unsigned long long warp_best[32];
+    if (host_input)
+        for (int index = threadIdx.x; index < hidden; index += blockDim.x)
+            host_input[index] = input[index];
+    route_topk_select(logits, selected, routing_weights, experts, top_k,
+                      probabilities, scalars, warp_best);
+    if (threadIdx.x == 0)
+        for (int rank = 0; rank < top_k; ++rank) {
+            host_ids[rank] = selected[rank];
+            if (host_weights) host_weights[rank] = routing_weights[rank];
+        }
 }
 
 __device__ __forceinline__ unsigned long long sampling_sort_key(
@@ -1239,6 +1291,38 @@ void scaled_add(
 // route hand-off (~50 us a layer on a WDDM laptop) with stores over the bus.
 // The host reads the buffers after an event recorded behind this kernel, so
 // kernel completion orders the writes; no flag word is needed. One block.
+// The decode CPU-expert hand-back without a copy: the host writes the
+// layer's CPU expert output into mapped memory and then stores `target` into
+// the mapped `flag`. This kernel, enqueued before the host computes anything,
+// waits for that store and adds the output into `out` -- what an upload
+// followed by scaled_add(scale 1) did, with the same sum. One block; thread 0
+// polls so the bus carries one read at a time. The comparison is wrap-safe.
+extern "C" __global__
+void qwen_flag_wait_add(
+    const unsigned int* flag,
+    const unsigned int target,
+    const float* values,
+    float* out,
+    const int count
+) {
+    if (threadIdx.x == 0) {
+        // A volatile load each pass: the loop has a side effect, so it cannot
+        // be assumed to terminate and dropped, and every pass reads memory.
+        while ((int)(*(volatile const unsigned int*)flag - target) < 0) {
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    // ld.global.cv: fetched again from host memory, never an L1/L2 copy of
+    // an earlier layer's output at the same address.
+    for (int index = threadIdx.x; index < count; index += blockDim.x)
+#if defined(__CUDA_ARCH__)
+        out[index] += __ldcv(values + index);
+#else
+        out[index] += *(volatile const float*)(values + index);
+#endif
+}
+
 extern "C" __global__
 void route_publish(
     const int* ids,
@@ -16143,6 +16227,52 @@ void qwen4_hc_inject_rms_q8(
     float* in = streams + (long long)group * group_size;
     float* out = output + (long long)group * group_size;
     const float* w = weights + (long long)group * group_size;
+    const int lane = threadIdx.x & 31;
+    // The common shape (2048 per stream, 256 threads): eight elements a
+    // thread, every load issued before the first is used. The strided loop
+    // below waits out one load's latency per step, twice; this is the same
+    // arithmetic in the same order, so the result is identical.
+    if (group_size == 8 * (int)blockDim.x) {
+        float value[8], scale_w[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) value[k] = in[threadIdx.x + k * blockDim.x];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) scale_w[k] = w[threadIdx.x + k * blockDim.x];
+        if (block_output != nullptr) {
+            float added[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) added[k] = block_output[threadIdx.x + k * blockDim.x];
+            const float gate = 2.0f / (1.0f + expf(-inject_raw[group] / (float)hc));
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                value[k] += gate * added[k];
+                in[threadIdx.x + k * blockDim.x] = value[k];
+            }
+        }
+        float partial = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) partial += value[k] * value[k];
+        partial = block_reduce_sum(partial);
+        __shared__ float fast_scale;
+        if (threadIdx.x == 0)
+            fast_scale = rsqrtf(partial / (float)group_size + epsilon);
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = threadIdx.x + k * blockDim.x;
+            const float normed = value[k] * fast_scale * scale_w[k];
+            out[i] = normed;
+            float maximum = fabsf(normed);
+            for (int offset = 16; offset > 0; offset >>= 1)
+                maximum = fmaxf(maximum, __shfl_down_sync(0xffffffff, maximum, offset));
+            maximum = __shfl_sync(0xffffffff, maximum, 0);
+            const float block_scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+            const long long element = (long long)group * group_size + i;
+            if (lane == 0) scales[element / 32] = __float2half(block_scale);
+            quantized[element] = (signed char)max(-127, min(127, __float2int_rn(normed / block_scale)));
+        }
+        return;
+    }
     float partial = 0.0f;
     if (block_output != nullptr) {
         const float gate = 2.0f / (1.0f + expf(-inject_raw[group] / (float)hc));
@@ -16160,7 +16290,6 @@ void qwen4_hc_inject_rms_q8(
     if (threadIdx.x == 0)
         scale = rsqrtf(partial / (float)group_size + epsilon);
     __syncthreads();
-    const int lane = threadIdx.x & 31;
     for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
         const float value = in[i] * scale * w[i];
         out[i] = value;
@@ -16333,28 +16462,84 @@ void qwen4_hc_down_inject_q8(
     }
 }
 
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // A warp per hidden index, as in qwen4_hc_up_mix. Its up rows are only
 // low_rank/32 groups (8 at low_rank 256, 272 bytes), so four lanes share a
 // group, eight values each, and the warp issues the loads of up to four
 // stream rows before reducing any of them. The activation is the float
 // silu(low / divisor) and the weights are d*q, as the reference dequantizes.
-extern "C" __global__
+// 256 threads, at most 40 registers: six blocks a SM, so the 256 blocks of
+// hidden 2048 fit one wave on a 46-SM card (at 48 registers it took two).
+extern "C" __global__ __launch_bounds__(256, 6)
 void qwen4_hc_up_mix_q8(
     const float* low, const unsigned char* up, const float* normed,
     float* block_input, const int hc, const int hidden_size,
     const int low_rank, const float divisor
 ) {
     extern __shared__ float activated[];
+    const int lane = threadIdx.x & 31;
+    const int i = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int groups = low_rank >> 5;
+    const long long row_bytes = (long long)groups * 34;
+    // The common shape (low_rank 256: one unit a lane, at most four streams):
+    // the weights do not depend on the activation, so their loads go out
+    // before the silu and its barrier instead of after them, and the two
+    // memory latencies overlap. Same products in the same order as below.
+    if (groups == 8 && hc <= 4) {
+        const int group = lane >> 2;
+        const int quarter = lane & 3;
+        float d[4];
+        unsigned short bits[4][4];
+        if (i < hidden_size) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (k >= hc) break;
+                const long long row = (long long)k * hidden_size + i;
+                const unsigned char* base = up + row * row_bytes + (long long)group * 34;
+                d[k] = __half2float(*(const __half*)base);
+                const unsigned short* quants =
+                    (const unsigned short*)(base + 2 + quarter * 8);
+                #pragma unroll
+                for (int pair = 0; pair < 4; ++pair) bits[k][pair] = quants[pair];
+            }
+        }
+        for (int j = threadIdx.x; j < low_rank; j += blockDim.x) {
+            const float x = low[j] / divisor;
+            activated[j] = x / (1.0f + expf(-x));
+        }
+        __syncthreads();
+        if (i >= hidden_size) return;
+        const float* values = activated + group * 32 + quarter * 8;
+        float total = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (k >= hc) break;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                const unsigned short b = bits[k][pair];
+                sum += (float)(signed char)(b & 0xff) * values[2 * pair]
+                     + (float)(signed char)(b >> 8) * values[2 * pair + 1];
+            }
+            float value = 0.0f + sum * d[k];
+            for (int offset = 16; offset > 0; offset >>= 1)
+                value += __shfl_down_sync(0xffffffff, value, offset);
+            if (lane == 0) {
+                const long long row = (long long)k * hidden_size + i;
+                const float gate = 1.0f / (1.0f + expf(-value));
+                total += gate * normed[row];
+            }
+        }
+        if (lane == 0) block_input[i] = total / (float)hc;
+        return;
+    }
     for (int j = threadIdx.x; j < low_rank; j += blockDim.x) {
         const float x = low[j] / divisor;
         activated[j] = x / (1.0f + expf(-x));
     }
     __syncthreads();
-    const int lane = threadIdx.x & 31;
-    const int i = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (i >= hidden_size) return;
-    const int groups = low_rank >> 5;
-    const long long row_bytes = (long long)groups * 34;
     float total = 0.0f;
     for (int first = 0; first < hc; first += 4) {
         const int count = min(4, hc - first);

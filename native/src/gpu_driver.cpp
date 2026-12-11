@@ -118,6 +118,7 @@ struct CudaApi {
     CUresult (*cuEventRecord)(CUevent, CUstream) = nullptr;
     CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned int) = nullptr;
     CUresult (*cuEventSynchronize)(CUevent) = nullptr;
+    CUresult (*cuEventQuery)(CUevent) = nullptr;
     CUresult (*cuEventDestroy)(CUevent) = nullptr;
     CUresult (*cuEventElapsedTime)(float*, CUevent, CUevent) = nullptr;
     CUresult (*cuStreamBeginCapture)(CUstream, int) = nullptr;
@@ -462,6 +463,7 @@ bool load_cuda_apis() {
     ok &= load_symbol(cuda, "cuEventRecord", g_api.cuEventRecord);
     ok &= load_symbol(cuda, "cuStreamWaitEvent", g_api.cuStreamWaitEvent);
     ok &= load_symbol(cuda, "cuEventSynchronize", g_api.cuEventSynchronize);
+    load_symbol(cuda, "cuEventQuery", g_api.cuEventQuery);
     ok &= load_symbol(cuda, "cuEventDestroy_v2", g_api.cuEventDestroy);
     ok &= load_symbol(cuda, "cuEventElapsedTime", g_api.cuEventElapsedTime);
     ok &= load_symbol(
@@ -622,6 +624,7 @@ bool load_hip_apis() {
     ok &= load_symbol(hip, "hipEventRecord", g_api.cuEventRecord);
     ok &= load_symbol(hip, "hipStreamWaitEvent", g_api.cuStreamWaitEvent);
     ok &= load_symbol(hip, "hipEventSynchronize", g_api.cuEventSynchronize);
+    load_symbol(hip, "hipEventQuery", g_api.cuEventQuery);
     ok &= load_symbol(hip, "hipEventDestroy", g_api.cuEventDestroy);
     ok &= load_symbol(hip, "hipEventElapsedTime", g_api.cuEventElapsedTime);
     ok &= load_symbol(hip, "hipStreamBeginCapture", g_api.cuStreamBeginCapture);
@@ -1986,7 +1989,7 @@ extern "C" int flyweight_gpu_compile(
              "bailing_q4k_matvec",
              // qwen4exp gated residual + PLE glue
              "qwen4_hc_init", "qwen4_group_rms", "qwen4_silu_scale",
-             "qwen4_hc_mix", "qwen4_hc_inject", "qwen4_hc_inject_rms_q8", "qwen4_ple_gate",
+             "qwen4_hc_mix", "qwen4_hc_inject", "qwen4_hc_inject_rms_q8", "route_topk_publish", "qwen_flag_wait_add", "qwen4_ple_gate",
              "qwen4_ple_gv", "qwen4_ple_conv_step", "qwen4_ple_add",
              "qwen4_hc_init_rows", "qwen4_group_rms_rows",
              "qwen4_hc_mix_rows", "qwen4_hc_inject_rows",
@@ -2587,6 +2590,16 @@ extern "C" int flyweight_gpu_event_sync(std::uint64_t event) {
     if (event == 0 || !driver_ready()) return -1;
     return g_api.cuEventSynchronize(reinterpret_cast<CUevent>(event)) == 0
         ? 0 : -2;
+}
+
+// Non-blocking: 1 when every piece of work the event covers has finished,
+// 0 while it is still pending, negative on error.
+extern "C" int flyweight_gpu_event_query(std::uint64_t event) {
+    if (flyweight_backend_is_cpu()) return 1;
+    if (event == 0 || !driver_ready() || g_api.cuEventQuery == nullptr) return -1;
+    const CUresult status = g_api.cuEventQuery(reinterpret_cast<CUevent>(event));
+    if (status == 0) return 1;
+    return status == 600 ? 0 : -2;  // CUDA_ERROR_NOT_READY / hipErrorNotReady
 }
 
 extern "C" int flyweight_gpu_stream_wait_event(

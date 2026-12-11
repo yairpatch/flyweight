@@ -288,6 +288,7 @@ FLYWEIGHT_API int flyweight_gpu_event_record(
     std::uint64_t event, std::uint64_t stream
 );
 FLYWEIGHT_API int flyweight_gpu_event_sync(std::uint64_t event);
+FLYWEIGHT_API int flyweight_gpu_event_query(std::uint64_t event);
 FLYWEIGHT_API int flyweight_gpu_stream_wait_event(
     std::uint64_t stream, std::uint64_t event
 );

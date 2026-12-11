@@ -445,23 +445,45 @@ void qwen_forward_rows(
         :runtime.workspace_bytes;
     // The expert stream of this chunk: the base arena, or under the wide
     // lend the two-layer arena, its one-slot mirror and the wide scratch,
-    // all in the lent cache tail behind the workspace.
-    const std::uint64_t stream_arena=lend_wide
-        ?runtime.prefill_lend_base+runtime.wide_chunk_arena_offset
-        :runtime.prefill_stream_arena;
-    const std::uint64_t stream_arena_bytes=lend_wide
-        ?runtime.wide_chunk_arena_bytes:runtime.prefill_stream_bytes;
-    void*const stream_mirror=lend_wide
-        ?runtime.wide_chunk_mirror:runtime.prefill_stream_mirror;
-    const int stream_mirror_slots=lend_wide
-        ?1:FlyweightV2QwenRuntime::kStreamMirrorSlots;
-    const std::uint64_t stream_scratch_base=lend_wide
-        ?runtime.prefill_lend_base+runtime.wide_chunk_scratch_offset
-        :runtime.prefill_stream_scratch;
-    const std::uint64_t stream_scratch_span=lend_wide
-        ?runtime.wide_chunk_scratch_span:runtime.prefill_stream_scratch_span;
-    const std::uint64_t stream_scratch_rows=lend_wide
-        ?runtime.wide_chunk_rows:runtime.prefill_stream_scratch_rows;
+    // all in the lent cache tail behind the workspace. A lent stream
+    // (prefill_stream_lent) sits behind a lent workspace or, for a short
+    // chunk, alone in the tail with scratch for base_rows_capacity rows;
+    // outside a lend it does not exist and nothing streams.
+    std::uint64_t stream_arena=runtime.prefill_stream_arena;
+    std::uint64_t stream_arena_bytes=runtime.prefill_stream_bytes;
+    void*stream_mirror=runtime.prefill_stream_mirror;
+    int stream_mirror_slots=FlyweightV2QwenRuntime::kStreamMirrorSlots;
+    std::uint64_t stream_scratch_base=runtime.prefill_stream_scratch;
+    std::uint64_t stream_scratch_span=runtime.prefill_stream_scratch_span;
+    std::uint64_t stream_scratch_rows=runtime.prefill_stream_scratch_rows;
+    if(lend_wide){
+        stream_arena=runtime.prefill_lend_base+runtime.wide_chunk_arena_offset;
+        stream_arena_bytes=runtime.wide_chunk_arena_bytes;
+        stream_mirror=runtime.wide_chunk_mirror;
+        stream_mirror_slots=1;
+        stream_scratch_base=runtime.prefill_lend_base+runtime.wide_chunk_scratch_offset;
+        stream_scratch_span=runtime.wide_chunk_scratch_span;
+        stream_scratch_rows=runtime.wide_chunk_rows;
+    }else if(runtime.prefill_stream_lent&&runtime.prefill_lend_active){
+        stream_arena=runtime.prefill_lend_base+runtime.stream_lend_arena_offset;
+        stream_scratch_base=runtime.prefill_lend_base+runtime.stream_lend_scratch_offset;
+    }else if(runtime.prefill_stream_lent&&runtime.stream_lend_small_base){
+        stream_arena=runtime.stream_lend_small_base;
+        stream_scratch_base=stream_arena+
+            device_align(runtime.prefill_stream_bytes);
+        stream_scratch_span=runtime.stream_lend_small_span;
+        stream_scratch_rows=std::max<std::uint32_t>(runtime.base_rows_capacity,9);
+    }else if(runtime.prefill_stream_lent){
+        stream_arena=0;
+        stream_arena_bytes=0;
+        stream_mirror=nullptr;
+        stream_scratch_base=0;
+        stream_scratch_span=0;
+        stream_scratch_rows=0;
+    }
+    if(runtime.prefill_stream_lent&&!lend_wide&&stream_scratch_rows&&
+       rows>static_cast<int>(stream_scratch_rows))
+        throw std::runtime_error("native Qwen rows forward exceeds the lent stream scratch");
     if(workspace_layout.bytes>rows_workspace_bytes)
         throw std::runtime_error("native Qwen rows forward workspace is too small");
     if(host_layout.bytes>runtime.host_staging_bytes)
@@ -4465,10 +4487,13 @@ void qwen_prefill_rows(
     if(runtime.gemma4){gemma4_prefill_rows(runtime,tokens,rows);return;}
     const auto started=std::chrono::steady_clock::now();
     const bool had_mtp_target_hidden=runtime.mtp_has_target_hidden;
-    const QwenPrefillLend lend(runtime,runtime.prefill_lend&&runtime.prefill_lend_slots&&
-        rows>static_cast<int>(runtime.base_rows_capacity),
-        runtime.wide_chunk_slots&&
-        rows>static_cast<int>(runtime.prefill_stream_scratch_rows));
+    const bool lend_rows=runtime.prefill_lend&&runtime.prefill_lend_slots&&
+        rows>static_cast<int>(runtime.base_rows_capacity);
+    const QwenPrefillLend lend(runtime,
+        lend_rows||(runtime.prefill_stream_lent&&runtime.stream_lend_small_slots),
+        !lend_rows?QwenLendKind::stream
+        :runtime.wide_chunk_slots&&rows>static_cast<int>(runtime.prefill_stream_scratch_rows)
+            ?QwenLendKind::wide:QwenLendKind::rows);
     qwen_forward_rows(runtime,tokens,rows,nullptr,nullptr);
     if(runtime.options.mtp_drafts){
         const auto preserved=runtime.prefill_lend_active
