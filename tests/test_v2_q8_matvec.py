@@ -236,6 +236,84 @@ class Q80FlatMmqTests(Q8KernelHarness, unittest.TestCase):
                 self._run(columns, seed)
 
 
+class Q80DenseGemmTests(Q8KernelHarness, unittest.TestCase):
+    """q80_q8_gemm and q80_q8_skinny: the dense Q8_0 prefill kernels the
+    verifier picks over q80_q8_mmq on the GPU. Against an exact product, as
+    above: the activations quantize losslessly, so only fp32 rounding order
+    separates them. The shapes leave partial tiles in both directions, so
+    rows past the matrix and tokens past the batch are computed from clamped
+    copies that must never be stored."""
+
+    GEMM_THREADS = 256
+    # 2 stages x (128 weight windows + 128 activation rows) x 144 bytes
+    # + 2 x 128 tokens x 8 bytes of scales; Q80_GEMM_STAGE_BYTES.
+    GEMM_SHARED = 2 * (128 * 144 + 128 * 144 + 128 * 8)
+
+    def _run(self, name: str, columns: int, outputs: int, tokens: int, seed: int) -> None:
+        rng = np.random.default_rng(seed)
+        blocks = columns // 32
+        quants = rng.integers(-128, 128, size=(outputs, blocks, 32)).astype(np.int8)
+        scales = rng.uniform(0.01, 0.2, size=(outputs, blocks)).astype(np.float16)
+        packed = np.zeros((outputs, blocks, 34), dtype=np.uint8)
+        packed[:, :, :2] = scales.view(np.uint8).reshape(outputs, blocks, 2)
+        packed[:, :, 2:] = quants.view(np.uint8)
+        activation = rng.integers(-126, 127, size=(tokens, columns)).astype(np.float32)
+        activation[:, ::32] = 127.0
+        weights_f = (quants.astype(np.float64) * scales.astype(np.float64)[:, :, None]).reshape(
+            outputs, columns)
+        expected = activation.astype(np.float64) @ weights_f.T
+
+        weights = self._alloc(packed.nbytes)
+        self.assertEqual(self._lib.flyweight_gpu_upload_sync(
+            weights, packed.ctypes.data_as(ctypes.c_void_p), packed.nbytes), 0)
+        source = self._alloc(activation.nbytes)
+        self.assertEqual(self._lib.flyweight_gpu_upload_sync(
+            source, activation.ctypes.data_as(ctypes.c_void_p), activation.nbytes), 0)
+        scale_stride = blocks * 2
+        q8 = self._alloc(tokens * columns)
+        q8_scales = self._alloc(tokens * scale_stride * 2)
+        # Poison the output so a missing store cannot pass as a zero.
+        out = self._alloc(tokens * outputs * 4)
+        self._lib.flyweight_gpu_memset(out, 0xff, tokens * outputs * 4, 0)  # NaN
+        width = ctypes.c_int32(columns)
+        stride = ctypes.c_int32(scale_stride)
+        self._launch("quantize_q8_blocks_rows", (columns + 255) // 256, 256,
+                     [ctypes.c_uint64(source), ctypes.c_uint64(q8), ctypes.c_uint64(q8_scales),
+                      width, stride], grid_y=tokens)
+        args = [ctypes.c_uint64(weights), ctypes.c_uint64(q8), ctypes.c_uint64(q8_scales),
+                ctypes.c_uint64(out), width, ctypes.c_int32(outputs),
+                ctypes.c_int32(tokens), stride]
+        array = (ctypes.c_void_p * len(args))(*[ctypes.addressof(value) for value in args])
+        if name == "q80_q8_gemm":
+            grid = ((outputs + 127) // 128, (tokens + 127) // 128, self.GEMM_SHARED)
+        else:
+            grid = ((outputs + 3) // 4, (tokens + 7) // 8, 0)
+        self.assertEqual(self._lib.flyweight_gpu_launch_named(
+            name.encode(), grid[0], grid[1], 256, grid[2], 0, array), 0, name)
+        got = self._download(out, tokens * outputs).reshape(tokens, outputs)
+        scale = np.abs(expected).max()
+        self.assertTrue(np.isfinite(got).all(), f"{name}: an output was never written")
+        self.assertLess(np.abs(got - expected).max() / scale, 1e-5,
+                        f"{name} at {columns}x{outputs}, {tokens} tokens")
+        for pointer in (weights, source, q8, q8_scales, out):
+            self._lib.flyweight_gpu_free(pointer)
+
+    def test_gemm_matches_the_exact_product(self) -> None:
+        if not self._lib.flyweight_gpu_kernel_available(b"q80_q8_gemm"):
+            self.skipTest("q80_q8_gemm needs sm_80")
+        # Two steps (K=256), a partial row tile and a partial token tile;
+        # then a long K with a full and a partial token tile.
+        for columns, outputs, tokens, seed in ((256, 200, 150, 1), (2048, 128, 257, 2),
+                                                (768, 300, 33, 3)):
+            with self.subTest(columns=columns, outputs=outputs, tokens=tokens):
+                self._run("q80_q8_gemm", columns, outputs, tokens, seed)
+
+    def test_skinny_matches_the_exact_product(self) -> None:
+        for columns, outputs, tokens, seed in ((8192, 4, 77, 4), (2048, 6, 9, 5), (288, 1, 16, 6)):
+            with self.subTest(columns=columns, outputs=outputs, tokens=tokens):
+                self._run("q80_q8_skinny", columns, outputs, tokens, seed)
+
+
 class KQuantOneMmqTests(Q8KernelHarness, unittest.TestCase):
     """q4k/q5k_q8_mmq_one: the single-scale k32 tile with the per-group
     minimum folded in, against the _MIN tile it replaces. Same arithmetic up

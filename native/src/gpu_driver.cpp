@@ -1691,7 +1691,7 @@ extern "C" int flyweight_gpu_compile(
              // The symmetric K-quants take the same batched prompt path.
              "q3k_q8_matvec_transposed_rows", "q3k_q8_matmul_tiled", "q3k_q8_mmq",
              "q6k_q8_matvec_transposed_rows", "q6k_q8_matmul_tiled", "q6k_q8_mmq",
-             "q80_q8_matvec_transposed_rows", "q80_q8_matmul_tiled", "q80_q8_mmq",
+             "q80_q8_matvec_transposed_rows", "q80_q8_matmul_tiled", "q80_q8_mmq", "q80_q8_gemm", "q80_q8_skinny",
              // And the asymmetric ones, which carry a per-sub-block minimum.
              "q2k_q8_matvec_transposed_rows", "q2k_q8_mmq",
              "q4k_q8_matvec_transposed_rows", "q4k_q8_mmq", "q4k_q8_mmq_one",
