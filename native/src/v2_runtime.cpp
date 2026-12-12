@@ -4109,6 +4109,16 @@ void build_qwen4exp_plan(FlyweightV2QwenRuntime& runtime) {
             layer.expert_tensors[role] = tensor_index(model, experts[role]);
             runtime.expert_tensor_bytes += model.tensors[layer.expert_tensors[role]].size;
         }
+        // NVFP4 experts carry their weight_scale_2 out of line, one f32 per
+        // expert (ffn_*_exps.scale). Every expert path reads it through these
+        // three; left unset they read 1, and the experts come out larger by
+        // the factor the quantizer divided out.
+        if (has_tensor(model, prefix + "ffn_gate_exps.scale"))
+            layer.expert_gate_scale = tensor_index(model, prefix + "ffn_gate_exps.scale");
+        if (has_tensor(model, prefix + "ffn_up_exps.scale"))
+            layer.expert_up_scale = tensor_index(model, prefix + "ffn_up_exps.scale");
+        if (has_tensor(model, prefix + "ffn_down_exps.scale"))
+            layer.expert_down_scale = tensor_index(model, prefix + "ffn_down_exps.scale");
         runtime.layers.push_back(std::move(layer));
     }
     // The nextn draft block, one past the executed stack. Present in the
@@ -4179,6 +4189,12 @@ void build_qwen4exp_plan(FlyweightV2QwenRuntime& runtime) {
             draft.expert_tensors[role] = tensor_index(model, draft_experts[role]);
             runtime.mtp_tensor_bytes += model.tensors[draft.expert_tensors[role]].size;
         }
+        if (has_tensor(model, prefix + "ffn_gate_exps.scale"))
+            draft.expert_gate_scale = tensor_index(model, prefix + "ffn_gate_exps.scale");
+        if (has_tensor(model, prefix + "ffn_up_exps.scale"))
+            draft.expert_up_scale = tensor_index(model, prefix + "ffn_up_exps.scale");
+        if (has_tensor(model, prefix + "ffn_down_exps.scale"))
+            draft.expert_down_scale = tensor_index(model, prefix + "ffn_down_exps.scale");
         const std::array<std::string, 3> special = {
             prefix + "nextn.eh_proj.weight", prefix + "nextn.enorm.weight",
             prefix + "nextn.hnorm.weight",
@@ -30656,6 +30672,11 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         if(expert_policy.is_cpu()){
             if(cpu_output_offset+hidden_size*sizeof(float)>runtime->expert_staging_bytes)throw std::runtime_error("native CPU MoE workspace overflow");
             const auto compute_started=timing_enabled()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+            // qwen_cpu_moe applies gate/up itself and expects the down scale
+            // folded into the routing weight, as cpu_route_weight does for
+            // the hybrid misses.
+            for(int rank=0;rank<route_count;++rank)
+                cpu_weights[rank]*=qwen_expert_role_scale(*runtime,layer.expert_down_scale,selected_host[rank]);
             qwen_cpu_moe(*runtime,layer,selected_host,cpu_weights,route_count,cpu_input,cpu_activated,cpu_output);
             if(timing_enabled())runtime->expert_compute_nanoseconds+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-compute_started).count();
             if(flyweight_gpu_upload(fourth,cpu_output,hidden_size*sizeof(float),runtime->stream)!=0)throw std::runtime_error("native CPU MoE output upload failed");
@@ -35221,6 +35242,10 @@ static void qwen_decode_multi(FlyweightV2QwenRuntime* runtime, std::size_t n,
             );
             if (expert_policy.is_cpu()) {
                 const auto compute_started = timing_enabled()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+                // The down scale goes into the routing weight; see the
+                // single-sequence CPU policy above.
+                for (int rank = 0; rank < route_count; ++rank)
+                    s.cpu_weights[rank] *= qwen_expert_role_scale(*runtime, layer.expert_down_scale, s.selected_host[rank]);
                 qwen_cpu_moe(*runtime, layer, s.selected_host, s.cpu_weights, route_count, s.cpu_input, s.cpu_activated, s.cpu_output);
                 if(timing_enabled())runtime->expert_compute_nanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - compute_started).count();
                 if (flyweight_gpu_upload(s.fourth, s.cpu_output, hidden_size * sizeof(float), runtime->stream) != 0) throw std::runtime_error("native CPU MoE output upload failed");

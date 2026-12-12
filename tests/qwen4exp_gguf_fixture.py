@@ -242,8 +242,48 @@ def pack_q8_0(matrix: np.ndarray) -> tuple[bytes, np.ndarray]:
     return bytes(out), decoded.reshape(matrix.shape)
 
 
+GGML_NVFP4 = 40
+E2M1_VALUES = np.array(
+    [0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], dtype=np.float32)
+
+
+def e4m3_value(bits: np.ndarray) -> np.ndarray:
+    """OCP E4M3 (FN) as NVFP4 block scales use it, for the positive normals
+    the packer below writes."""
+    bits = bits.astype(np.int32)
+    return np.ldexp(1.0 + (bits & 7) / 8.0, ((bits >> 3) & 15) - 7).astype(np.float32)
+
+
+def pack_nvfp4(matrix: np.ndarray) -> tuple[bytes, np.ndarray]:
+    """Pack rows (the last axis) as GGUF NVFP4 (type 40) and return what they
+    decode to.
+
+    36 bytes per 64 values: four E4M3 scales, one per 16, then four 8-byte
+    sub-blocks with element j in the low nibble of byte j (j < 8) and the high
+    nibble of byte j-8. The scale is the normal E4M3 nearest max|x|/6, kept
+    to exponents 1..11 so a later power-of-two shift stays exact and in range
+    (see build_qwen4exp_gguf's nvfp4_expert_scales); codes are the nearest
+    E2M1 value of x/scale.
+    """
+    rows = np.ascontiguousarray(matrix, dtype=np.float32).reshape(-1, matrix.shape[-1])
+    assert rows.shape[1] % 64 == 0, rows.shape
+    subs = rows.reshape(rows.shape[0], -1, 4, 16)
+    candidates = np.arange(1 << 3, 12 << 3, dtype=np.int32)  # exponents 1..11
+    target = np.abs(subs).max(axis=-1) / 6.0
+    nearest = np.abs(e4m3_value(candidates)[None, None, None, :] - target[..., None]).argmin(-1)
+    scale_bits = candidates[nearest].astype(np.uint8)
+    scale = e4m3_value(scale_bits)[..., None]
+    codes = np.abs(E2M1_VALUES[None, None, None, None, :]
+                   - (subs / scale)[..., None]).argmin(-1).astype(np.uint8)
+    packed = (codes[..., :8] | (codes[..., 8:] << 4)).astype(np.uint8)
+    raw = np.concatenate(
+        [scale_bits, packed.reshape(*packed.shape[:2], 32)], axis=-1).tobytes()
+    decoded = (E2M1_VALUES[codes] * scale).reshape(matrix.shape)
+    return raw, decoded
+
+
 _PACKERS = {GGML_Q2_0: pack_q2_0, GGML_IQ4_NL: pack_iq4_nl, GGML_BF16: pack_bf16,
-            GGML_IQ2_S: pack_iq2_s, GGML_Q8_0: pack_q8_0}
+            GGML_IQ2_S: pack_iq2_s, GGML_Q8_0: pack_q8_0, GGML_NVFP4: pack_nvfp4}
 
 
 def _u32_array(values) -> bytes:
@@ -411,6 +451,7 @@ def build_qwen4exp_gguf(
     quantize: dict[str, int] | None = None,
     quantize_in_f32: bool = False,
     merged: bool = False,
+    nvfp4_expert_scales: bool = False,
 ) -> Qwen4ExpSpec:
     """Write the fixture.
 
@@ -437,6 +478,13 @@ def build_qwen4exp_gguf(
     (SHARED_INPUT_MERGES) in place of the separate tensors; the weights are the
     same draws, so a merged and a plain file of one seed are the same model.
     ``spec.tensors`` then holds the fused names.
+
+    ``nvfp4_expert_scales`` moves a power of two out of every NVFP4 expert
+    stack into an out-of-line ``ffn_*_exps.scale`` (one f32 per expert), as
+    the released NVFP4 conversions store weight_scale_2: expert e's block
+    exponents rise by k = 1 + e % 3 and its scale is 2^-k. The decoded
+    weights are bit-identical to the file without the option, so the two
+    must generate the same tokens.
     """
     spec = spec or Qwen4ExpSpec()
     rng = np.random.default_rng(seed)
@@ -627,7 +675,18 @@ def build_qwen4exp_gguf(
     infos = bytearray()
     payloads = bytearray()
     decoded_tensors: list[tuple[str, tuple[int, ...], np.ndarray]] = []
-    for name, shape, data in tensors:
+    # Out-of-line expert scales the NVFP4 packing produces. They go through
+    # this same loop once the model's own tensors are written, so they land at
+    # the end of the file.
+    extra_scales: list[tuple[str, tuple[int, ...], np.ndarray]] = []
+    tensors = list(tensors)
+    index = 0
+    while index < len(tensors) or extra_scales:
+        if index >= len(tensors):
+            tensors.extend(extra_scales)
+            extra_scales.clear()
+        name, shape, data = tensors[index]
+        index += 1
         offset = len(payloads)
         ggml_type = GGML_F32
         for suffix, wanted in (quantize or {}).items():
@@ -635,6 +694,16 @@ def build_qwen4exp_gguf(
                 ggml_type = wanted
         if ggml_type != GGML_F32:
             raw, data = _PACKERS[ggml_type](np.ascontiguousarray(data, dtype=np.float32))
+            if (nvfp4_expert_scales and ggml_type == GGML_NVFP4
+                    and name.endswith("_exps.weight") and not quantize_in_f32):
+                experts = shape[-1]
+                shifts = 1 + np.arange(experts) % 3
+                blocks = np.frombuffer(raw, dtype=np.uint8).reshape(experts, -1, 36).copy()
+                blocks[..., :4] += (shifts[:, None, None] << 3).astype(np.uint8)
+                raw = blocks.tobytes()
+                extra_scales.append((
+                    name[: -len(".weight")] + ".scale", (experts,),
+                    np.ldexp(1.0, -shifts).astype(np.float32)))
             if quantize_in_f32:
                 ggml_type = GGML_F32
                 raw = np.ascontiguousarray(data, dtype=np.float32).tobytes()
