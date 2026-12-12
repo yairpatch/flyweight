@@ -10393,6 +10393,273 @@ FLYWEIGHT_Q8_WMMA(q80_q8_mmq_wmma, q80_q8_decode, 272, true)
 // that starts 2-mod-4 still decodes the block it was handed.
 FLYWEIGHT_Q8_MMQ_ROUTED(q80_q8_mmq_routed, q80_q8_decode, 34, 5, 0)
 FLYWEIGHT_Q8_MMQ_ROUTED_SHAPED(q80_q8_mmq_routed_w, q80_q8_decode, 34, 5, 0, FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS)
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// q80_q8_gemm: the dense Q8_0 x Q8 prefill GEMM, a drop-in for q80_q8_mmq
+// (same arguments), about 2x its throughput on qwen4exp's projections.
+//
+// What bounds a Q8_0 x Q8 GEMM on the int8 MMA is not the MMA. Each 32-group
+// carries a scale on both sides, so every m16n8k32 needs per-output float
+// work, and the operand loads that feed it compete with that work for issue
+// slots and shared-memory bandwidth. The choices, all measured on an RTX 5070
+// Ti Laptop against q80_q8_mmq's 42-45 TOPS at 2048 tokens:
+// - Two FFMAs per output per group: the MMA starts from the bits of
+//   1.5 * 2^23 (Q80_GEMM_BIAS), so its int32 sum reads as that float
+//   plus the dot, and fma(bits, d_w, -1.5 * 2^23 * d_w) is dot * d_w rounded
+//   once (the product of the constant with an fp16 scale is exact in fp32).
+//   The second FFMA applies the activation scale. No I2F, no scale product.
+// - A 64-row x 32-token warp tile, 8 warps over a 128x128 block: half the
+//   fragment loads per MMA of the old 32x32 tile.
+// - cp.async straight from the GGUF bytes, two stages, issued in four slices
+//   between the MMA groups so the copies never stall every warp at once.
+//   Weights move as nine 16-byte copies per row and step: a K step's 136
+//   bytes sit 8-aligned, so the copy takes the 16-aligned 144-byte window
+//   around them (starting 8 bytes early on odd steps) and the reads offset.
+// - Weight fragments come straight from the staged Q8_0 blocks. A block
+//   starts 4-aligned on even groups, which puts its quants at 2 mod 4, so
+//   those take two aligned words and a byte permute; odd groups read direct.
+// Against q80_q8_mmq only rounding differs (dot * d_w is rounded before the
+// activation scale, where the MMQ rounds d_w * d_a's exact product into it).
+//
+// Requires input_size % 256 == 0 (rows on the dense stride, 16-aligned),
+// the matrix and activations 16-byte aligned and the scales 8-byte aligned.
+// 256 threads, grid (ceil(outputs / 128), ceil(rows / 128)),
+// 2 * Q80_GEMM_STAGE_BYTES (75776) bytes of dynamic shared memory. sm_80 and
+// up; elsewhere the kernel does not exist and the host keeps q80_q8_mmq.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define Q80_GEMM_ROWS 128
+#define Q80_GEMM_TOKENS 128
+// 1.5 * 2^23 as bits: exact for |dot| < 2^22, and a k32 group's is under 2^19.
+#define Q80_GEMM_BIAS 0x4B400000
+// Bytes per staged row: the 144-byte weight window, or 128 activation bytes
+// padded so the eight rows an ldmatrix reads start in eight bank groups.
+#define Q80_GEMM_RS 144
+#define Q80_GEMM_STAGE_BYTES (Q80_GEMM_ROWS * Q80_GEMM_RS + Q80_GEMM_TOKENS * Q80_GEMM_RS + Q80_GEMM_TOKENS * 8)
+
+__device__ __forceinline__ void q80_gemm_cp16(void* destination, const void* source) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+        :: "r"((unsigned int)__cvta_generic_to_shared(destination)), "l"(source));
+}
+__device__ __forceinline__ void q80_gemm_cp8(void* destination, const void* source) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;"
+        :: "r"((unsigned int)__cvta_generic_to_shared(destination)), "l"(source));
+}
+__device__ __forceinline__ void q80_gemm_ldmatrix_x4(int* d, const void* source) {
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"((unsigned int)__cvta_generic_to_shared(source)));
+}
+
+extern "C" __global__ __launch_bounds__(256, 1)
+void q80_q8_gemm(
+    const unsigned char* packed, const signed char* vectors,
+    const __half* vector_scales, float* outputs,
+    const int input_size, const int output_size,
+    const int rows_total, const int scale_stride) {
+    const int row_base = blockIdx.x * Q80_GEMM_ROWS;
+    const int token_base = blockIdx.y * Q80_GEMM_TOKENS;
+    if (row_base >= output_size || token_base >= rows_total) return;
+    const int rows = min(Q80_GEMM_TOKENS, rows_total - token_base);
+    vectors += (long long)token_base * input_size;
+    vector_scales += (long long)token_base * scale_stride;
+    outputs += (long long)token_base * output_size;
+    const long long row_bytes = (long long)(input_size >> 5) * 34;
+    const int steps = input_size >> 7;
+    extern __shared__ __align__(16) unsigned char q80_gemm_shared[];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int warp_row = (warp >> 2) * 64;
+    const int warp_token = (warp & 3) * 32;
+    const int quad = lane >> 2;
+    const int tig = lane & 3;
+    // Stage b: weight windows, activation rows, then 8 bytes of activation
+    // scales (this step's four halves) per token.
+    #define Q80_GEMM_W(b) (q80_gemm_shared + (b) * Q80_GEMM_STAGE_BYTES)
+    #define Q80_GEMM_A(b) (Q80_GEMM_W(b) + Q80_GEMM_ROWS * Q80_GEMM_RS)
+    #define Q80_GEMM_S(b) (Q80_GEMM_A(b) + Q80_GEMM_TOKENS * Q80_GEMM_RS)
+    // One quarter of a step's copies. Rows past the matrix and tokens past
+    // the batch copy the last real one: their outputs are never stored.
+    auto issue = [&](const int step, const int b, const int part) {
+        unsigned char* w = Q80_GEMM_W(b);
+        const long long window = (long long)step * 136 - (step & 1) * 8;
+        for (int i = tid + part * 256; i < Q80_GEMM_ROWS * 9; i += 1024) {
+            const int r = i / 9;
+            const int piece = i - r * 9;
+            const int row = min(row_base + r, output_size - 1);
+            q80_gemm_cp16(w + r * Q80_GEMM_RS + piece * 16,
+                          packed + row * row_bytes + window + piece * 16);
+        }
+        unsigned char* a = Q80_GEMM_A(b);
+        for (int i = tid + part * 256; i < Q80_GEMM_TOKENS * 8; i += 1024) {
+            const int t = min(i >> 3, rows - 1);
+            q80_gemm_cp16(a + (i >> 3) * Q80_GEMM_RS + (i & 7) * 16,
+                          vectors + (long long)t * input_size + step * 128 + (i & 7) * 16);
+        }
+        if (part == 0 && tid < Q80_GEMM_TOKENS) {
+            const int t = min(tid, rows - 1);
+            q80_gemm_cp8(Q80_GEMM_S(b) + tid * 8,
+                         vector_scales + (long long)t * scale_stride + step * 4);
+        }
+    };
+    float acc[4][4][4];
+    #pragma unroll
+    for (int rf = 0; rf < 4; ++rf)
+        #pragma unroll
+        for (int tf = 0; tf < 4; ++tf)
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) acc[rf][tf][i] = 0.0f;
+    // ldmatrix rows for the activations: tokens 0-7 at bytes 0-15 and 16-31,
+    // then tokens 8-15, which is two n8 fragments' b0/b1 per load.
+    const int b_token = (lane & 7) + ((lane >> 4) << 3);
+    const int b_unit = (lane >> 3) & 1;
+    for (int part = 0; part < 4; ++part) issue(0, 0, part);
+    asm volatile("cp.async.commit_group;");
+    for (int step = 0; step < steps; ++step) {
+        asm volatile("cp.async.wait_group 0;");
+        __syncthreads();
+        const int b = step & 1;
+        const unsigned char* w = Q80_GEMM_W(b) + (step & 1) * 8;
+        const unsigned char* a = Q80_GEMM_A(b);
+        // This thread's eight tokens' scales, all four groups of the step.
+        uint2 a_raw[4][2];
+        #pragma unroll
+        for (int tf = 0; tf < 4; ++tf)
+            #pragma unroll
+            for (int k = 0; k < 2; ++k)
+                a_raw[tf][k] = *(const uint2*)(Q80_GEMM_S(b) + (warp_token + tf * 8 + tig * 2 + k) * 8);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            if (step + 1 < steps) issue(step + 1, b ^ 1, g);
+            int b_frag[2][4];
+            #pragma unroll
+            for (int tp = 0; tp < 2; ++tp)
+                q80_gemm_ldmatrix_x4(b_frag[tp],
+                    a + (warp_token + tp * 16 + b_token) * Q80_GEMM_RS + (g * 2 + b_unit) * 16);
+            float2 a_s[4];
+            #pragma unroll
+            for (int tf = 0; tf < 4; ++tf) {
+                const unsigned int s0 = (g < 2) ? a_raw[tf][0].x : a_raw[tf][0].y;
+                const unsigned int s1 = (g < 2) ? a_raw[tf][1].x : a_raw[tf][1].y;
+                a_s[tf].x = __half2float(__ushort_as_half((unsigned short)((g & 1) ? (s0 >> 16) : (s0 & 0xffffu))));
+                a_s[tf].y = __half2float(__ushort_as_half((unsigned short)((g & 1) ? (s1 >> 16) : (s1 & 0xffffu))));
+            }
+            #pragma unroll
+            for (int rf = 0; rf < 4; ++rf) {
+                const unsigned char* r0 = w + (warp_row + rf * 16 + quad) * Q80_GEMM_RS + g * 34;
+                const unsigned char* r1 = r0 + 8 * Q80_GEMM_RS;
+                int af[4];
+                if (g & 1) {
+                    af[0] = *(const int*)(r0 + 2 + 4 * tig);
+                    af[1] = *(const int*)(r1 + 2 + 4 * tig);
+                    af[2] = *(const int*)(r0 + 18 + 4 * tig);
+                    af[3] = *(const int*)(r1 + 18 + 4 * tig);
+                } else {
+                    const int* p0 = (const int*)(r0 + 4 * tig);
+                    const int* p1 = (const int*)(r1 + 4 * tig);
+                    af[0] = (int)__byte_perm(p0[0], p0[1], 0x5432);
+                    af[1] = (int)__byte_perm(p1[0], p1[1], 0x5432);
+                    af[2] = (int)__byte_perm(p0[4], p0[5], 0x5432);
+                    af[3] = (int)__byte_perm(p1[4], p1[5], 0x5432);
+                }
+                const float d0 = __half2float(*(const __half*)r0);
+                const float d1 = __half2float(*(const __half*)r1);
+                const float m0 = -12582912.0f * d0;
+                const float m1 = -12582912.0f * d1;
+                #pragma unroll
+                for (int tf = 0; tf < 4; ++tf) {
+                    int dot[4] = {Q80_GEMM_BIAS, Q80_GEMM_BIAS, Q80_GEMM_BIAS, Q80_GEMM_BIAS};
+                    mma_m16n8k32_s8(dot, &af[0], &af[2],
+                                    b_frag[tf >> 1][(tf & 1) * 2],
+                                    b_frag[tf >> 1][(tf & 1) * 2 + 1]);
+                    acc[rf][tf][0] = fmaf(fmaf(__int_as_float(dot[0]), d0, m0), a_s[tf].x, acc[rf][tf][0]);
+                    acc[rf][tf][1] = fmaf(fmaf(__int_as_float(dot[1]), d0, m0), a_s[tf].y, acc[rf][tf][1]);
+                    acc[rf][tf][2] = fmaf(fmaf(__int_as_float(dot[2]), d1, m1), a_s[tf].x, acc[rf][tf][2]);
+                    acc[rf][tf][3] = fmaf(fmaf(__int_as_float(dot[3]), d1, m1), a_s[tf].y, acc[rf][tf][3]);
+                }
+            }
+        }
+        asm volatile("cp.async.commit_group;");
+    }
+    #undef Q80_GEMM_W
+    #undef Q80_GEMM_A
+    #undef Q80_GEMM_S
+    #pragma unroll
+    for (int rf = 0; rf < 4; ++rf) {
+        const int r0 = row_base + warp_row + rf * 16 + quad;
+        #pragma unroll
+        for (int tf = 0; tf < 4; ++tf) {
+            const int t0 = warp_token + tf * 8 + tig * 2;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = r0 + (i >> 1) * 8;
+                const int t = t0 + (i & 1);
+                if (r < output_size && t < rows)
+                    outputs[(long long)t * output_size + r] = acc[rf][tf][i];
+            }
+        }
+    }
+}
+#endif
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// q80_q8_skinny: Q8_0 x Q8 for a handful of output rows over many tokens --
+// qwen4exp's 4-row hyper-connection inject (8192 x 4). A 128-row MMQ tile
+// does 3% useful work there on 16 blocks; this is one pass over the
+// activations instead. One warp per token and four output rows; lanes take
+// every 32nd block, dp4a it against each row and a butterfly sums the lanes
+// in a fixed order. Same arguments as q80_q8_mmq; 256 threads, grid
+// (ceil(outputs / 4), ceil(rows / 8)). Any input_size % 32 == 0.
+extern "C" __global__ __launch_bounds__(256)
+void q80_q8_skinny(
+    const unsigned char* packed, const signed char* vectors,
+    const __half* vector_scales, float* outputs,
+    const int input_size, const int output_size,
+    const int rows_total, const int scale_stride) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int t = blockIdx.y * 8 + warp;
+    if (t >= rows_total) return;
+    const int r0 = blockIdx.x * 4;
+    const int blocks = input_size >> 5;
+    const long long row_bytes = (long long)blocks * 34;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const signed char* token = vectors + (long long)t * input_size;
+    const __half* token_scales = vector_scales + (long long)t * scale_stride;
+    for (int b = lane; b < blocks; b += 32) {
+        const int4 low = *(const int4*)(token + b * 32);
+        const int4 high = *((const int4*)(token + b * 32) + 1);
+        const float d_a = __half2float(token_scales[b]);
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int row = min(r0 + r, output_size - 1);
+            int words[8];
+            float d_w = 0.0f, unused = 0.0f;
+            q80_q8_decode(packed + row * row_bytes, b, words, &d_w, &unused);
+            int dot = __dp4a(words[0], low.x, 0);
+            dot = __dp4a(words[1], low.y, dot);
+            dot = __dp4a(words[2], low.z, dot);
+            dot = __dp4a(words[3], low.w, dot);
+            dot = __dp4a(words[4], high.x, dot);
+            dot = __dp4a(words[5], high.y, dot);
+            dot = __dp4a(words[6], high.z, dot);
+            dot = __dp4a(words[7], high.w, dot);
+            acc[r] = fmaf((float)dot * d_w, d_a, acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r)
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], offset);
+    if (lane < 4 && r0 + lane < output_size) {
+        const float value = lane == 0 ? acc[0] : lane == 1 ? acc[1] : lane == 2 ? acc[2] : acc[3];
+        outputs[(long long)t * output_size + r0 + lane] = value;
+    }
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 
 
 // Decode one complete 256-value Q6_K super-block per warp.  The scalar helper

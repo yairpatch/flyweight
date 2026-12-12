@@ -815,6 +815,9 @@ void qwen_forward_rows(
                 const int mmq_rows=mmq_min?kQ8MmqMinRows:mmq_shape.rows();
                 const int mmq_threads=mmq_min?kQ8MmqMinThreads:mmq_shape.threads();
                 const int mmq_tokens=mmq_min?kQ8MmqMinTokens:mmq_shape.tokens();
+                // Set when q80_q8_gemm takes the projection (its own 128x128 tile).
+                int mmq_threads_override=0;
+                std::uint32_t mmq_shared_override=0;
                 // One launch per projection, token tiles on grid.y (the
                 // kernel indexes them by blockIdx.y; the diffusion tower
                 // already launches it this way). Launching one 128-token
@@ -852,6 +855,32 @@ void qwen_forward_rows(
                 if(!narrow_name){full_rows=rows;remainder=0;}
                 const bool split_tail=narrow_name!=nullptr;
                 int batch=split_tail?full_rows:rows;
+                // Q8_0 rows on the dense stride take q80_q8_gemm (about twice
+                // q80_q8_mmq's throughput) and outputs of a few rows take
+                // q80_q8_skinny (the 4-row hyper-connection inject: 123 ->
+                // 27 us at 2048 tokens); see the kernels for why.
+                // FLYWEIGHT_Q80_GEMM=0 keeps q80_q8_mmq for both.
+                static const bool q80_gemm_enabled=[]{
+                    const char*setting=std::getenv("FLYWEIGHT_Q80_GEMM");
+                    return !(setting&&setting[0]=='0');
+                }();
+                const bool q80_dense=q80_gemm_enabled&&type==8&&!flat_q80&&
+                    rows>kQ8RowBatch&&(input_size&255)==0&&!flyweight_backend_is_cpu()&&
+                    matrix%16==0&&small_q8%16==0&&small_q8_scales%8==0;
+                if(q80_dense&&output_size<=8&&flyweight_gpu_kernel_available("q80_q8_skinny")){
+                    int all_rows=rows;
+                    void*skinny_args[]={&matrix,&small_q8,&small_q8_scales,&output,
+                        &input_size,&output_size,&all_rows,&scale_stride};
+                    launch("q80_q8_skinny",(static_cast<std::uint32_t>(output_size)+3)/4,
+                           (static_cast<std::uint32_t>(rows)+7)/8,256,skinny_args);
+                    dense_trace("q80_q8_skinny");
+                    return;
+                }
+                if(q80_dense&&flyweight_gpu_kernel_available("q80_q8_gemm")){
+                    mmq_kernel="q80_q8_gemm";
+                    mmq_threads_override=256;
+                    mmq_shared_override=2u*(128u*144u+128u*144u+128u*8u);
+                }
                 const std::uint32_t token_tiles=
                     static_cast<std::uint32_t>((batch+mmq_tokens-1)/mmq_tokens);
                 void*mmq_args[]={&matrix,&small_q8,&small_q8_scales,&output,
@@ -865,7 +894,11 @@ void qwen_forward_rows(
                 const std::uint32_t mmq_shared=
                     ((format&&format->mmq_dynamic_shared&&!mmq_min)||mmq_offsets)
                         ?qwen_mmq_dynamic_shared(mmq_shape,mmq_offsets):0u;
-                if(full_rows>0)
+                if(full_rows>0&&mmq_threads_override)
+                    launch(mmq_kernel,(static_cast<std::uint32_t>(output_size)+127)/128,
+                           (static_cast<std::uint32_t>(batch)+127)/128,
+                           mmq_threads_override,mmq_args,mmq_shared_override);
+                else if(full_rows>0)
                     launch(mmq_kernel,(output_size+mmq_rows-1)/mmq_rows,token_tiles,mmq_threads,mmq_args,mmq_shared);
                 if(split_tail){
                     int tail=remainder;
@@ -1129,6 +1162,12 @@ void qwen_forward_rows(
         launch("qwen4_group_rms_rows",hc_count,rows,256,norm_args);
         dense_rows(down_index,normed,low,
                    static_cast<int>(hc_wide_size),hc_low_rank);
+        // The inject reads `normed` as well, so it goes while dense_rows
+        // still holds that input's Q8 copy: after the up projection it was
+        // quantized a second time, the 4x-hidden-wide one, twice a layer.
+        if(inject_index!=std::numeric_limits<std::uint64_t>::max())
+            dense_rows(inject_index,normed,gates_raw,
+                       static_cast<int>(hc_wide_size),hc_count);
         float divisor=static_cast<float>(hc_count);
         int silu_count=rows*hc_low_rank;
         void*silu_args[]={const_cast<std::uint64_t*>(&low),&silu_count,&divisor};
@@ -1136,9 +1175,6 @@ void qwen_forward_rows(
                (static_cast<std::uint32_t>(silu_count)+255)/256,1,256,silu_args);
         dense_rows(up_index,low,wide,hc_low_rank,
                    static_cast<int>(hc_wide_size));
-        if(inject_index!=std::numeric_limits<std::uint64_t>::max())
-            dense_rows(inject_index,normed,gates_raw,
-                       static_cast<int>(hc_wide_size),hc_count);
         void*mix_args[]={const_cast<std::uint64_t*>(&normed),
             const_cast<std::uint64_t*>(&wide),
             const_cast<std::uint64_t*>(&normalized),
