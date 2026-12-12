@@ -4,6 +4,7 @@ import codecs
 import dataclasses
 import datetime
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -442,6 +443,13 @@ class NativeV2Tokenizer:
             except (V2Error, KeyError):
                 self.vision = None
                 self.images = None
+        if self.vision and importlib.util.find_spec("PIL") is None:
+            # Without Pillow every picture degrades to a note in the prompt,
+            # and the model answers as if it had looked anyway. Say so at
+            # startup, not only per request where nobody reads it.
+            _warn_once("a vision tower is attached but Pillow is not installed, so "
+                       "images cannot be decoded and will be omitted; "
+                       "pip install 'flyweight-llm[vision]'")
         self.chat_template = getattr(model, "chat_template", None)
         self.chat_template_source = "gguf" if self.chat_template else "fallback"
         self._compiled_chat_template: Template | None = None
