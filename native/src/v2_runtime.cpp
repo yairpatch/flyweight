@@ -1600,7 +1600,7 @@ struct FlyweightV2QwenRuntime {
     // parity tests, and any embedder holding more than one model) must be able
     // to disagree, and a latched static made the dense-fallback exactness test
     // compare a configuration against itself.
-    bool qsa_enabled = false;  // opt-in: FLYWEIGHT_QSA=1
+    bool qsa_enabled = true;  // FLYWEIGHT_QSA=0 runs the QSA layers dense
     // Interleaving two distant expert matrices hurts mmap/TLB locality on
     // memory-bound CPU MoE. Keep the experimental kernel opt-in until it can
     // demonstrate a win across representative hardware and expert routing.
@@ -4070,21 +4070,20 @@ void build_qwen4exp_plan(FlyweightV2QwenRuntime& runtime) {
             // every requirement of the indexer has to be settled HERE or those
             // four sites drift apart. A file that names a ratio but omits any
             // of the three indexer scalars keeps the layer dense.
-            // QSA is OPT-IN (FLYWEIGHT_QSA=1). It is the attention the model was
-            // trained with above 2048 tokens, so running dense past that is an
-            // approximation -- but it measures 7-10% slower on decode (the
-            // selection costs a host round-trip per selecting layer, and decode
-            // here is expert-read bound, not attention bound), and its block-key
-            // store costs 384 MiB per sequence slot at the native 262144 context,
-            // straight out of the expert cache budget. Correctness above the
-            // budget is available to anyone who asks for it; it is not worth
-            // charging every short-context user for by default.
+            // QSA is on unless FLYWEIGHT_QSA=0. It is the attention the model
+            // was trained with above 2048 tokens, so dense past that is an
+            // approximation, and it is now also the faster one: selection runs
+            // on the device and attention on the tensor cores over the selected
+            // slots, so an 81K read is 34 s against dense's 46 s and decode
+            // 54 tok/s against 49 (RTX 5070 Ti Laptop). Its block-key store
+            // costs 384 MiB per sequence slot at the native 262144 context
+            // (~180 MiB at 123K), out of the expert cache budget.
             //
             // Settled HERE and not only at the kernel gate, because the arena is
             // reserved from `qsa_ratio` alone -- gating just the execution left
             // the memory allocated for a feature that was switched off.
             const char* qsa_setting = std::getenv("FLYWEIGHT_QSA");
-            if (qsa_setting && qsa_setting[0] == '1'
+            if (!(qsa_setting && qsa_setting[0] == '0')
                 && layer_index < model.config.compress_ratios.size()
                 && model.config.indexer_head_count
                 && model.config.indexer_key_length && model.config.indexer_top_k)
@@ -5434,6 +5433,40 @@ std::string qwen_routed_mmq_kernel(std::uint32_t type, int in_size) {
     const int unit = (type == 8 || type == 20) ? 32 : (type == 40 || type == 42) ? 64 : 256;
     return in_size % unit == 0 ? std::string(family) + "_q8_mmq_routed"
                                : std::string();
+}
+
+// W4A4 for the routed NVFP4 experts: activations quantized to NVFP4 (a
+// per-row FP32 scale and a UE4M3 scale per 16 values) and multiplied against
+// the weights as they stand on the block-scaled FP4 tensor cores
+// (nvfp4_fp4_routed*), where the int8 MMQ widens every weight block to int8 and
+// rescales it per 16 values. Prompt chunks only: decode and the small MTP
+// verify batches keep their 8-bit activations, so drafting does not change
+// what a turn decodes. FLYWEIGHT_FP4_ACTIVATIONS=0 keeps the int8 MMQ, =1
+// takes the FP4 path at any batch size. The kernels exist only in a corpus
+// compiled for sm_120a / sm_121a.
+inline bool qwen_nvfp4_fp4_routed(std::uint32_t gate_type,std::uint32_t up_type,
+                                  std::uint32_t down_type,int hidden,int intermediate,
+                                  int rows){
+    static const int setting=[]{
+        const char*value=std::getenv("FLYWEIGHT_FP4_ACTIVATIONS");
+        return value?(value[0]=='0'?0:value[0]=='1'?1:2):2;
+    }();
+    if(setting==0||flyweight_backend_is_cpu())return false;
+    if(gate_type!=40||up_type!=40||down_type!=40)return false;
+    // K steps 128 values a stage, and the SwiGLU kernel 64 outputs a block,
+    // the plain one 128.
+    if(hidden%128!=0||intermediate%128!=0)return false;
+    if(setting==2&&rows<64)return false;
+    for(const char*name:{"nvfp4_quantize_rows","nvfp4_fp4_routed","nvfp4_fp4_routed_w",
+                         "nvfp4_fp4_routed_swiglu","nvfp4_fp4_routed_swiglu_w"})
+        if(!flyweight_gpu_kernel_available(name))return false;
+    return true;
+}
+// Dynamic shared memory of an nvfp4_fp4_routed* block of `tokens` slots:
+// FLYWEIGHT_NVFP4_FP4_STAGES stages of the slots' codes (80-byte rows), their
+// scales (8 bytes) and 128 weight rows (80 bytes).
+inline std::uint32_t qwen_nvfp4_fp4_shared_bytes(int tokens){
+    return 3u*(static_cast<std::uint32_t>(tokens)*88u+128u*80u);
 }
 
 // Whether the routed MMQ carries most MoE layers. A layer counts only when
@@ -21322,10 +21355,11 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         runtime->fused_attention=fused[0]!='0'; // legacy name
     if(const char*fused=std::getenv("FLYWEIGHT_FUSED_MOE_GATE_UP"))
         runtime->fused_moe_gate_up=fused[0]!='0';
-    // Opt-in; see the plan-builder gate for why. Both sites must agree, or the
-    // arena is reserved for selection that never runs (or vice versa).
+    // On unless FLYWEIGHT_QSA=0; see the plan-builder gate. Both sites must
+    // agree, or the arena is reserved for selection that never runs (or vice
+    // versa).
     const char*qsa_setting=std::getenv("FLYWEIGHT_QSA");
-    runtime->qsa_enabled=qsa_setting&&qsa_setting[0]=='1';
+    runtime->qsa_enabled=!(qsa_setting&&qsa_setting[0]=='0');
     if(const char*strict=std::getenv("FLYWEIGHT_EXPERT_CACHE_STRICT_ADMISSION"))
         runtime->strict_cache_admission=strict[0]!='0';
     // FLYWEIGHT_MTP_PROFILE reuses the prefill profiling events to split MTP
@@ -26611,6 +26645,11 @@ inline int qwen_qsa_select(
     for(int i=0;i<budget_blocks;++i)
         for(int j=0;j<ratio;++j)slots.push_back(order[i]*ratio+j);
     for(int t=complete*ratio;t<visible;++t)slots.push_back(t);
+    // The list's length goes in the word after its longest form, where
+    // qwen_qsa_select_device writes it too (qwen_qsa_decode_attention reads it).
+    const std::int32_t selected=static_cast<std::int32_t>(slots.size());
+    slots.resize(static_cast<std::size_t>(budget_blocks*ratio+ratio-1),0);
+    slots.push_back(selected);
     if(flyweight_gpu_upload(slots_device,slots.data(),
             slots.size()*sizeof(std::int32_t),runtime.stream)!=0)
         throw std::runtime_error("native Qwen QSA slot upload failed");
@@ -26618,7 +26657,7 @@ inline int qwen_qsa_select(
     static const bool trace=std::getenv("FLYWEIGHT_QSA_TRACE")!=nullptr;
     if(trace){
         static std::uint64_t calls=0,kept=0,candidates=0;
-        ++calls;kept+=slots.size();candidates+=visible;
+        ++calls;kept+=static_cast<std::uint64_t>(selected);candidates+=visible;
         if(calls==1||calls%4096==0)
             std::fprintf(stderr,
                 "[qsa] selections=%llu kept=%llu/%llu tokens (%.1f%%)\n",
@@ -26626,7 +26665,88 @@ inline int qwen_qsa_select(
                 (unsigned long long)candidates,
                 candidates?100.0*kept/candidates:0.0);
     }
-    return static_cast<int>(slots.size());
+    return static_cast<int>(selected);
+}
+// qwen_qsa_select on the device: qsa_select_rows for one row, which picks the
+// same blocks by the same rule and writes the same slot list, with no
+// download and no stream sync. The list length is fixed by the position --
+// the budget's blocks plus the incomplete tail -- so it is known here without
+// reading anything back. The length word lands after the list (the decode
+// workspace sizes qsa_slots for it).
+// extern "C++": this part of the file sits in an extern "C" block.
+extern "C++" {
+template<typename Launch>
+inline int qwen_qsa_select_device(
+    const FlyweightV2QwenRuntime& runtime,const QwenLayerPlan& layer,
+    std::uint64_t block_scores_device,std::uint64_t slots_device,
+    std::uint64_t position,Launch&& launch
+){
+    int ratio=static_cast<int>(layer.qsa_ratio);
+    int base=static_cast<int>(position);
+    const int visible=base+1,complete=visible/ratio;
+    int budget_blocks=static_cast<int>(runtime.model->config.indexer_top_k)/ratio;
+    int score_stride=complete;
+    int slot_stride=budget_blocks*ratio+ratio-1;
+    std::uint64_t counts=slots_device+static_cast<std::uint64_t>(slot_stride)*sizeof(std::int32_t);
+    void*args[]={&block_scores_device,&score_stride,&slots_device,&slot_stride,&counts,
+        &base,&ratio,&budget_blocks};
+    // One row: the whole GPU block's width over its ~position/ratio scores
+    // (the kernel takes any multiple of 32 up to 1024 threads).
+    launch("qsa_select_rows",1,1,flyweight_backend_is_cpu()?256:1024,args);
+    return budget_blocks*ratio+(visible-complete*ratio);
+}
+// The decode token's block scores. On the GPU, qsa_block_scores_one, which
+// scores each block bit for bit as qsa_block_scores does but reads the block
+// keys as coalesced tiles (qsa_block_scores gives each thread a whole key row,
+// a stride the loads cannot merge): 64 -> 16 us a layer at 81K. The CPU
+// backend keeps qsa_block_scores.
+template<typename Launch>
+inline void qwen_qsa_block_scores_decode(
+    Launch&& launch,std::uint64_t queries,std::uint64_t block_keys,std::uint64_t scores,
+    int complete,int qsa_heads,int key_len
+){
+    void*args[]={&queries,&block_keys,&scores,&complete,&qsa_heads,&key_len};
+    if(!flyweight_backend_is_cpu()&&qsa_heads<=8&&key_len<=128&&key_len%4==0){
+        launch("qsa_block_scores_one",static_cast<std::uint32_t>((complete+31)/32),1,128,args);
+        return;
+    }
+    launch("qsa_block_scores",static_cast<std::uint32_t>((complete+255)/256),1,256,args);
+}
+// QSA decode attention on the tensor cores: qsa_attention_rows_gqa_q8_256 over
+// the selected slot list, split into tiles the way the dense q8 decode splits
+// its window (kv_q8x_tile_tokens: two blocks to an SM, records inside the
+// scratch) and merged by the same kernel into `attended`, ungated. The list
+// length is read on the device from the word after the list, which both
+// selections write. False for a shape it does not cover: the indexed score and
+// value kernels then run.
+template<typename Launch>
+inline bool qwen_qsa_decode_attention(
+    const FlyweightV2QwenRuntime& runtime,const QwenLayerPlan& layer,Launch&& launch,
+    std::uint64_t queries,std::uint64_t cache_keys,std::uint64_t cache_values,
+    std::uint64_t slots_device,std::uint64_t partial,std::uint64_t attended,
+    int heads,int kv_heads,int head_dim,int selected,int capacity,float scale
+){
+    int tile=kv_q8x_tile_tokens(runtime,selected,head_dim,heads,kv_heads);
+    if(!tile||!flyweight_gpu_kernel_available("qsa_attention_rows_gqa_q8_256"))return false;
+    int tile_count=(selected+tile-1)/tile;
+    const int ratio=static_cast<int>(layer.qsa_ratio);
+    int slot_stride=static_cast<int>(runtime.model->config.indexer_top_k)/ratio*ratio+ratio-1;
+    std::uint64_t counts=slots_device+static_cast<std::uint64_t>(slot_stride)*sizeof(std::int32_t);
+    std::uint64_t no_gates=0;
+    void*args[]={&queries,&no_gates,&cache_keys,&cache_values,&slots_device,&slot_stride,
+        &counts,&attended,&heads,&kv_heads,&capacity,&scale,&partial,&tile};
+    launch("qsa_attention_rows_gqa_q8_256",static_cast<std::uint32_t>(kv_heads),
+           static_cast<std::uint32_t>(tile_count),128,args);
+    void*merge_args[]={&partial,&attended,&heads,&head_dim,&tile_count};
+    launch(kv_fused_merge_kernel_name(runtime,256),static_cast<std::uint32_t>(heads),1,256,merge_args);
+    return true;
+}
+}  // extern "C++"
+// FLYWEIGHT_QSA_HOST_SELECT=1 keeps the host selection on the decode paths
+// (the reference the device kernel is held to).
+inline bool qwen_qsa_host_select(){
+    const char*v=std::getenv("FLYWEIGHT_QSA_HOST_SELECT");
+    return v&&v[0]=='1';
 }
 // No fused turbo prefill kernel yet, so a turbo cache falls back to the
 // separate scores+values path, which handles every precision.
@@ -30348,17 +30468,19 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
                         const_cast<int*>(&qsa_rotary),const_cast<int*>(&position),
                         const_cast<float*>(&theta),const_cast<float*>(&epsilon)};
                     launch_named("qwen_attention_key",qsa_heads,1,256,prep_args);
-                    void*score_args[]={&prepped,&blocks,const_cast<std::uint64_t*>(&qsa_scores),
-                        const_cast<int*>(&complete),const_cast<int*>(&qsa_heads),
-                        const_cast<int*>(&key_len)};
-                    launch_named("qsa_block_scores",
-                        (static_cast<std::uint32_t>(complete)+255)/256,1,256,score_args);
-                    qsa_selected=qwen_qsa_select(*runtime,layer,qsa_scores,qsa_slots,runtime->position);
+                    qwen_qsa_block_scores_decode(launch_named,prepped,blocks,qsa_scores,
+                        complete,qsa_heads,key_len);
+                    qsa_selected=qwen_qsa_host_select()
+                        ?qwen_qsa_select(*runtime,layer,qsa_scores,qsa_slots,runtime->position)
+                        :qwen_qsa_select_device(*runtime,layer,qsa_scores,qsa_slots,runtime->position,launch_named);
                 }
             }
             if(profile)profile_record(profile->recurrent_start);
             if(qsa_selected){
                 const std::uint64_t qsa_slots=workspace_layout.qsa_slots.address(runtime->workspace);
+                if(!qwen_qsa_decode_attention(*runtime,layer,launch_named,queries,
+                    cache_keys,cache_values,qsa_slots,attention_scores,attended,
+                    heads,kv_heads,head_dim,qsa_selected,capacity,scale)){
                 void*score_args[]={&queries,&cache_keys,const_cast<std::uint64_t*>(&qsa_slots),
                     const_cast<std::uint64_t*>(&attention_scores),
                     const_cast<int*>(&heads),const_cast<int*>(&kv_heads),
@@ -30370,6 +30492,7 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
                     const_cast<int*>(&heads),const_cast<int*>(&kv_heads),
                     const_cast<int*>(&head_dim),&qsa_selected,&capacity};
                 launch_named(kv_values_indexed_kernel(*runtime),heads,1,256,value_args);
+                }
             }else{
             qwen_decode_attention_full(*runtime,launch_named,queries,first,
                 cache_keys,cache_values,attention_scores,attended,
@@ -34960,15 +35083,18 @@ static void qwen_decode_multi(FlyweightV2QwenRuntime* runtime, std::size_t n,
                             const_cast<int*>(&qsa_rotary), const_cast<int*>(&position),
                             const_cast<float*>(&theta), const_cast<float*>(&epsilon)};
                         launch_named("qwen_attention_key", qsa_heads, 1, 256, prep_args);
-                        void* score_args[] = {&prepped, &blocks, const_cast<std::uint64_t*>(&s.qsa_block_scores),
-                            const_cast<int*>(&complete), const_cast<int*>(&qsa_heads),
-                            const_cast<int*>(&key_len)};
-                        launch_named("qsa_block_scores",
-                            (static_cast<std::uint32_t>(complete) + 255) / 256, 1, 256, score_args);
-                        qsa_selected = qwen_qsa_select(*runtime, layer, s.qsa_block_scores, s.qsa_slots, s.position);
+                        qwen_qsa_block_scores_decode(launch_named, prepped, blocks, s.qsa_block_scores,
+                            complete, qsa_heads, key_len);
+                        qsa_selected = qwen_qsa_host_select()
+                            ? qwen_qsa_select(*runtime, layer, s.qsa_block_scores, s.qsa_slots, s.position)
+                            : qwen_qsa_select_device(*runtime, layer, s.qsa_block_scores, s.qsa_slots, s.position, launch_named);
                     }
                 }
-                if (qsa_selected) {
+                if (qsa_selected && qwen_qsa_decode_attention(*runtime, layer, launch_named, queries,
+                        cache_keys, cache_values, s.qsa_slots, s.attention_scores, attended,
+                        heads, kv_heads, head_dim, qsa_selected, capacity, scale)) {
+                    // the tensor-core kernel ran
+                } else if (qsa_selected) {
                     void* score_args[] = {&queries, &cache_keys, const_cast<std::uint64_t*>(&s.qsa_slots),
                         const_cast<std::uint64_t*>(&s.attention_scores),
                         const_cast<int*>(&heads), const_cast<int*>(&kv_heads),

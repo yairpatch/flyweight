@@ -1807,7 +1807,10 @@ void add_elementwise_cases() {
     cases().push_back(Case{
         "delta_conv_chunk",
         [](std::vector<std::vector<float>>& outputs) {
-            for (int tokens : {1, 17}) {
+            // 200 tokens in three segments: the corpus kernel splits the
+            // walk along gridDim.y and must match the single walk.
+            for (int tokens : {1, 17, 200}) {
+                const unsigned grid_y = tokens == 200 ? 3u : 1u;
                 int channels = 300, kernel_size = 4;
                 auto mixed = random_vector(static_cast<std::size_t>(tokens) * channels, -2.0f, 2.0f);
                 auto weights = random_vector(static_cast<std::size_t>(channels) * kernel_size,
@@ -1821,7 +1824,7 @@ void add_elementwise_cases() {
                 float* output_p = output.data();
                 void* arguments[] = {&mixed_p, &weights_p, &state_p, &output_p, &tokens,
                                      &channels, &kernel_size};
-                flyweight_cpu_launch_named("delta_conv_chunk", (channels + 127) / 128, 1, 128,
+                flyweight_cpu_launch_named("delta_conv_chunk", (channels + 127) / 128, grid_y, 128,
                                            0, 0, arguments);
                 outputs.push_back(std::move(output));
                 outputs.push_back(std::move(state));

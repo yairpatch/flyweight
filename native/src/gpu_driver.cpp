@@ -1367,9 +1367,28 @@ extern "C" int flyweight_gpu_compile(
             && std::getenv("FLYWEIGHT_NVRTC_PTX") == nullptr
             && (driver_older_than_nvrtc
                 || std::getenv("FLYWEIGHT_NVRTC_CUBIN") != nullptr);
+        // The consumer Blackwell parts (12.0, 12.1) compile for their
+        // arch-specific target, sm_120a / compute_120a, which is what admits
+        // the block-scaled FP4 MMA (mma ... kind::mxf4nvf4) the routed NVFP4
+        // experts run on; every other kernel compiles as it did. The code runs
+        // only on that exact architecture, which a compile for this device
+        // already is. NVRTC 12.8 is the first to know the suffix.
+        // FLYWEIGHT_NVRTC_ARCH_SPECIFIC=0 compiles the plain target, and the
+        // kernels that need the suffix are then absent (their callers fall
+        // back).
+        bool arch_specific = false;
+        if (target_arch == device_arch && (device_arch == 120 || device_arch == 121)) {
+            int nvrtc_major = 0;
+            int nvrtc_minor = 0;
+            const char* setting = std::getenv("FLYWEIGHT_NVRTC_ARCH_SPECIFIC");
+            arch_specific = !(setting && setting[0] == '0')
+                && g_api.nvrtcVersion
+                && g_api.nvrtcVersion(&nvrtc_major, &nvrtc_minor) == 0
+                && (nvrtc_major > 12 || (nvrtc_major == 12 && nvrtc_minor >= 8));
+        }
         std::snprintf(
-            arch, sizeof(arch), "--gpu-architecture=%s_%d",
-            want_cubin ? "sm" : "compute", target_arch
+            arch, sizeof(arch), "--gpu-architecture=%s_%d%s",
+            want_cubin ? "sm" : "compute", target_arch, arch_specific ? "a" : ""
         );
         all_options.push_back(arch);
         // FLYWEIGHT_NVRTC_LINEINFO=1 compiles with -lineinfo so Nsight Compute can
@@ -1616,6 +1635,10 @@ extern "C" int flyweight_gpu_compile(
              "iq4xs_q8_mmq_routed", "iq4nl_q8_mmq_routed",
              "iq2s_q8_mmq_routed", "iq1m_q8_mmq_routed",
              "q20_q8_mmq_routed", "nvfp4_q8_mmq_routed",
+             // NVFP4 activations against NVFP4 experts (W4A4): only in a
+             // corpus compiled for sm_120a / sm_121a
+             "nvfp4_quantize_rows", "nvfp4_fp4_routed", "nvfp4_fp4_routed_w",
+             "nvfp4_fp4_routed_swiglu", "nvfp4_fp4_routed_swiglu_w",
              "q3k_q8_mmq_routed", "q6k_q8_mmq_routed", "q80_q8_mmq_routed",
              // The asymmetric K-quants, through the _MIN routed macro
              "q4k_q8_mmq_routed", "q5k_q8_mmq_routed",
@@ -2007,6 +2030,10 @@ extern "C" int flyweight_gpu_compile(
              "nemotron_relu2_mul", "nemotron_relu2_rows",
              // qwen4exp QSA indexer (phase 3)
              "qsa_key_store", "qsa_block_scores",
+             // ...and its batched prompt-chunk path
+             "qsa_key_store_rows", "qsa_ring_rows", "qsa_query_rows",
+             "qsa_block_scores_rows", "qsa_block_scores_one", "qsa_select_rows", "qsa_attention_rows_q8_256",
+             "qsa_attention_rows_gqa_q8_256",
              "kv_attention_scores_indexed", "kv_attention_scores_f16_indexed",
              "kv_attention_scores_bf16_indexed", "kv_attention_scores_q8_indexed",
              "kv_attention_values_indexed", "kv_attention_values_f16_indexed",
