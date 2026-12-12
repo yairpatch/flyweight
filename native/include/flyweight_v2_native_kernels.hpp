@@ -1627,26 +1627,73 @@ void delta_conv_chunk(
     // Thread-per-channel variant of delta_conv_sequence for prefill chunks:
     // the window state stays in registers across the token loop instead of
     // one single-thread block per channel.
+    //
+    // gridDim.y splits the tokens into segments. A single one leaves 32
+    // blocks for a 8192-channel layer, each thread walking every token of
+    // the chunk one load at a time. A segment starts its window from the
+    // inputs just before it -- this chunk's, or the saved state's for the
+    // first kernel_size-1 tokens -- so every output sees the same window and
+    // sums it in the same order as the single walk. Only segment 0 reads the
+    // old state, so segment 0 is also the one that writes the new one.
+    //
+    // The arrays are right-aligned in eight slots and only ever indexed by
+    // unrolled constants, so they stay in registers: indexed by kernel_size
+    // they went to local memory, and that is where the run-to-run spread
+    // came from (0.08 s or 0.63 s a 16K chunk, whole runs at one or the
+    // other). Slot j holds tap j - (8 - kernel_size); the sum runs over the
+    // live slots in ascending tap order, as before.
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= channels || kernel_size > 8) return;
+    const int lead = 8 - kernel_size;
     float window[8], taps[8];
     float* channel_state = state + channel * kernel_size;
     const float* channel_weights = weights + channel * kernel_size;
-    for (int index = 0; index < kernel_size; ++index) {
-        window[index] = channel_state[index];
-        taps[index] = channel_weights[index];
+    const int segment = (tokens + gridDim.y - 1) / gridDim.y;
+    const int begin = blockIdx.y * segment;
+    const int end = begin + segment < tokens ? begin + segment : tokens;
+    // Tap i of the window before token `begin` is input begin - kernel_size
+    // + i; inputs before the chunk are the state's (state[k + j] is input
+    // j < 0).
+#pragma unroll
+    for (int slot = 0; slot < 8; ++slot) {
+        const int index = slot - lead;
+        window[slot] = 0.0f;
+        taps[slot] = 0.0f;
+        if (index >= 0) {
+            const int input = begin - kernel_size + index;
+            window[slot] = input < 0
+                ? channel_state[kernel_size + input]
+                : mixed_qkv[(long long)input * channels + channel];
+            taps[slot] = channel_weights[index];
+        }
     }
-    for (int token = 0; token < tokens; ++token) {
-        for (int index = 0; index + 1 < kernel_size; ++index)
-            window[index] = window[index + 1];
-        window[kernel_size - 1] = mixed_qkv[(long long)token * channels + channel];
+    float saved[8];
+#pragma unroll
+    for (int slot = 0; slot < 8; ++slot) {
+        const int index = slot - lead;
+        saved[slot] = 0.0f;
+        if (blockIdx.y == 0 && index >= 0) {
+            const int input = tokens - kernel_size + index;
+            saved[slot] = input < 0
+                ? channel_state[kernel_size + input]
+                : mixed_qkv[(long long)input * channels + channel];
+        }
+    }
+    for (int token = begin; token < end; ++token) {
+#pragma unroll
+        for (int slot = 0; slot + 1 < 8; ++slot)
+            window[slot] = window[slot + 1];
+        window[7] = mixed_qkv[(long long)token * channels + channel];
         float value = 0.0f;
-        for (int index = 0; index < kernel_size; ++index)
-            value += window[index] * taps[index];
+#pragma unroll
+        for (int slot = 0; slot < 8; ++slot)
+            if (slot >= lead) value += window[slot] * taps[slot];
         output[(long long)token * channels + channel] = value / (1.0f + expf(-value));
     }
-    for (int index = 0; index < kernel_size; ++index)
-        channel_state[index] = window[index];
+    if (blockIdx.y == 0)
+#pragma unroll
+        for (int slot = 0; slot < 8; ++slot)
+            if (slot >= lead) channel_state[slot - lead] = saved[slot];
 }
 
 )FLYWEIGHT_CUDA"

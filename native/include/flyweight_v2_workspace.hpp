@@ -153,8 +153,9 @@ constexpr QwenDecodeWorkspaceLayout qwen_decode(
     layout.qsa_query = builder.add((qsa_heads + 1) * qsa_key_len * sizeof(float));
     layout.qsa_block_scores =
         builder.add((qsa_ratio ? context / qsa_ratio + 1 : 0) * sizeof(float));
+    // One more word after the list: qsa_select_rows writes its length there.
     layout.qsa_slots = builder.add(
-        (qsa_ratio ? qsa_budget + qsa_ratio - 1 : 0) * sizeof(std::int32_t));
+        (qsa_ratio ? qsa_budget + qsa_ratio : 0) * sizeof(std::int32_t));
     layout.bytes = builder.bytes();
     return layout;
 }
@@ -211,9 +212,10 @@ struct QwenRowsWorkspaceLayout {
     Region ple_embed;
     // qwen4exp QSA scratch. `qsa_query` and `qsa_keys` are rows-wide (queries
     // and raw keys for the whole chunk are projected in one batched launch);
-    // the score/slot buffers are single-row -- selection runs per row and the
-    // stream-ordered reuse is safe because a row's scores download drains the
-    // previous row's attention launches first.
+    // the score/slot buffers hold kQsaRowsBatch rows for the batched path,
+    // whose passes reuse them in stream order. The per-row loop uses the
+    // first row of each: its score download drains the previous row's
+    // attention launches before the buffers are rewritten.
     Region qsa_query;
     Region qsa_keys;
     Region qsa_block_scores;
@@ -239,6 +241,9 @@ constexpr bool use_chunked_delta(
     return rows >= kDeltaChunkedMinimumRows && head_dim == kDeltaDim &&
         value_heads != 0 && value_heads == prepared_value_heads;
 }
+
+// Rows the batched QSA prefill scores and selects per pass (see qwen_rows).
+inline constexpr std::uint64_t kQsaRowsBatch = 128;
 
 constexpr QwenRowsWorkspaceLayout qwen_rows(
     std::uint64_t rows, std::uint64_t hidden, std::uint64_t scratch,
@@ -357,10 +362,16 @@ constexpr QwenRowsWorkspaceLayout qwen_rows(
     // projection still wrote a whole chunk into it.
     layout.qsa_keys =
         builder.add(core * (qsa_ratio ? 1 : 0) * qsa_key_len * sizeof(float));
-    layout.qsa_block_scores =
-        builder.add((qsa_ratio ? context / qsa_ratio + 1 : 0) * sizeof(float));
+    // The batched QSA path scores and selects kQsaRowsBatch rows at a time:
+    // one block-score row and one slot list per row, then the batch's list
+    // lengths after the lists. The per-row loop uses the first row of each.
+    const std::uint64_t qsa_batch =
+        qsa_ratio ? (core < kQsaRowsBatch ? core : kQsaRowsBatch) : 0;
+    layout.qsa_block_scores = builder.add(
+        qsa_batch * (qsa_ratio ? context / qsa_ratio + 1 : 0) * sizeof(float));
     layout.qsa_slots = builder.add(
-        (qsa_ratio ? qsa_budget + qsa_ratio - 1 : 0) * sizeof(std::int32_t));
+        qsa_batch * ((qsa_ratio ? qsa_budget + qsa_ratio - 1 : 0) + 1)
+        * sizeof(std::int32_t));
     layout.shexp_out = builder.add((split ? rows * hidden : 0) * sizeof(float));
     layout.bytes = builder.bytes();
     return layout;

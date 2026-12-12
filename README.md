@@ -634,7 +634,8 @@ holding both what the client sent and what the model saw.
 | `FLYWEIGHT_LOOKUP_DRAFTS` | prompt-lookup speculation, above |
 | `FLYWEIGHT_MTP_MIN_P` | Flash-Next draft confidence cut, above (default 0.5) |
 | `FLYWEIGHT_DS4_EXPERT_CACHE_MIB` | a GPU expert cache for DeepSeek-V4 |
-| `FLYWEIGHT_QSA=1` | Qwen3.8-Flash-Next's learned sparse-attention indexer (experimental; dense by default) |
+| `FLYWEIGHT_QSA=0` | run Qwen3.8-Flash-Next's sparse-attention layers as dense attention instead of through its learned indexer |
+| `FLYWEIGHT_FP4_ACTIVATIONS=0` | keep 8-bit activations for NVFP4 experts in prompt processing. By default, on RTX 50-series cards, prompts of 64 tokens and up run NVFP4 experts with 4-bit activations on the FP4 tensor cores (W4A4). Decode always uses 8-bit |
 | `FLYWEIGHT_V2_MLOCK=1` | lock the mapped model in RAM |
 | `FLYWEIGHT_TOOL_GRAMMAR=0`, `FLYWEIGHT_RESPONSE_GRAMMAR=0` | disable the tool and JSON sampler constraints |
 | `CUDA_PATH`, `CUDA_HOME` | where NVRTC and the CUDA headers are looked for |
@@ -653,10 +654,8 @@ when serving.
 - Two platforms ship wheels; everything else builds from source.
 - No embeddings, audio, fine-tuning or hosted-tool APIs. Response records
   are process-local, and so are prompt caches unless `--cache-dir` is set.
-- Qwen3.8-Flash-Next runs its sparse-attention layers as dense attention by
-  default, exact within the trained 2048-token selection budget and an
-  approximation beyond it. MTP needs a release with a draft block (the
-  Q4_K_XL builds) or the standalone MTP file.
+- Qwen3.8-Flash-Next's MTP needs a release with a draft block (the Q4_K_XL
+  builds) or the standalone MTP file.
 - Vision covers still images through a GGUF `mmproj` on the Qwen 3.5 family
   and Flash-Next. The safetensors loader drops the tower. Towers with
   deepstack layers are refused.

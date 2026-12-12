@@ -1917,7 +1917,11 @@ void qwen_forward_rows(
             auto conv_state=runtime.state+layer.state_first;auto conv_weights=tensor(6);
             void*conv_args[]={const_cast<std::uint64_t*>(&qkv),&conv_weights,&conv_state,const_cast<std::uint64_t*>(&fourth),&rows,&channels,&kernel_size};
             phase(layer_number,"proj");
-            if(kernel_size<=8)launch("delta_conv_chunk",(static_cast<std::uint32_t>(channels)+255)/256,1,256,conv_args);
+            // Token segments of at least 64 (so no segment but the first
+            // reaches back into the state), at most 64 of them.
+            const std::uint32_t conv_segments=static_cast<std::uint32_t>(
+                std::clamp(rows/64,1,64));
+            if(kernel_size<=8)launch("delta_conv_chunk",(static_cast<std::uint32_t>(channels)+255)/256,conv_segments,256,conv_args);
             else launch("delta_conv_sequence",channels,1,1,conv_args);
             phase(layer_number,"conv");
             auto recurrent_state=runtime.state+layer.state_second;auto decay=tensor(8),dt=tensor(7),norm=tensor(9);
@@ -2301,15 +2305,29 @@ void qwen_forward_rows(
                 auto knorm_w=runtime.device_tensors[layer.indexer_k_norm];
                 dense_rows(layer.indexer_k,normalized,qsa_keys_base,
                            hidden_size,qsa_key_len);
-                for(int token=0;token<rows;++token){
-                    auto raw=qsa_keys_base+static_cast<std::uint64_t>(token)*qsa_key_len*sizeof(float);
-                    int position=static_cast<int>(runtime.position)+span_begin+token;
-                    if(!qwen_qsa_in_range(layer,static_cast<std::uint64_t>(position)))break;
-                    void*store_args[]={&raw,&ring,&blocks,&knorm_w,&position,
-                        const_cast<int*>(&qsa_ratio),const_cast<int*>(&qsa_key_len),
-                        const_cast<int*>(&qsa_rotary),const_cast<float*>(&theta),
-                        const_cast<float*>(&epsilon)};
-                    launch("qsa_key_store",1,1,256,store_args);
+                // Every block the span completes in one launch, then the ring
+                // (qsa_key_store_rows: same arithmetic as the per-token
+                // qsa_key_store). Positions past the block store's
+                // reservation are left out, as the per-token loop stopped.
+                int store_base=static_cast<int>(runtime.position)+span_begin;
+                int store_rows=0;
+                if(qwen_qsa_in_range(layer,static_cast<std::uint64_t>(store_base)))
+                    store_rows=static_cast<int>(std::min<std::uint64_t>(
+                        static_cast<std::uint64_t>(rows),
+                        layer.cache_capacity-static_cast<std::uint64_t>(store_base)));
+                if(store_rows>0){
+                    auto raw=qsa_keys_base;
+                    const int completing=(store_base+store_rows)/qsa_ratio-store_base/qsa_ratio;
+                    if(completing>0){
+                        void*store_args[]={&raw,&ring,&blocks,&knorm_w,&store_base,&store_rows,
+                            const_cast<int*>(&qsa_ratio),const_cast<int*>(&qsa_key_len),
+                            const_cast<int*>(&qsa_rotary),const_cast<float*>(&theta),
+                            const_cast<float*>(&epsilon)};
+                        launch("qsa_key_store_rows",static_cast<std::uint32_t>(completing),1,256,store_args);
+                    }
+                    void*ring_args[]={&raw,&ring,&store_base,&store_rows,
+                        const_cast<int*>(&qsa_ratio),const_cast<int*>(&qsa_key_len)};
+                    launch("qsa_ring_rows",1,1,256,ring_args);
                 }
             }
             // Selection is per row; the chunk leaves the batched attention
@@ -2521,7 +2539,99 @@ void qwen_forward_rows(
                         (int)cublas_prefill_requested,cublas_tile_rows,
                         cublas_block_tokens,rows);}
             }
-            if(qsa_chunk_selecting){
+            // The batched form of the per-row loop below: indexer queries for
+            // the whole span, then per kQsaRowsBatch rows one scoring launch,
+            // one device-side selection and one sparse attention launch -- no
+            // host round-trip. Selection is bit-identical to qwen_qsa_select;
+            // rows still inside the budget get their whole prefix as the slot
+            // list. q8_0 cache and 256-dim heads in groups of at most 8 (the
+            // shapes the attention kernel covers); FLYWEIGHT_QSA_BATCHED=0
+            // keeps the per-row loop.
+            // Read per chunk, not memoized: a second runtime in the process
+            // must see its own setting.
+            const char*qsa_batched_env=std::getenv("FLYWEIGHT_QSA_BATCHED");
+            const bool qsa_batched_enabled=!(qsa_batched_env&&qsa_batched_env[0]=='0');
+            const bool qsa_batched=qsa_chunk_selecting&&qsa_batched_enabled&&
+                runtime.options.cache_type_k==3&&runtime.options.cache_type_v==3&&
+                head_dim==256&&kv_heads>0&&heads%kv_heads==0&&heads/kv_heads<=8&&
+                qsa_key_len<=128&&qsa_key_len%4==0&&
+                static_cast<std::uint64_t>(runtime.position)+span_begin+rows<=layer.cache_capacity&&
+                static_cast<int>(runtime.position)+span_begin+rows<=capacity;
+            if(qsa_batched){
+                // FLYWEIGHT_QSA_TRACE=1: proof the batched path ran.
+                if(std::getenv("FLYWEIGHT_QSA_TRACE")){
+                    static bool shown=false;
+                    if(!shown){shown=true;
+                        std::fprintf(stderr,"[qsa] batched prefill: layer=%u rows=%d base=%d\n",
+                            layer_number,rows,static_cast<int>(runtime.position)+span_begin);}
+                }
+                dense_rows(layer.indexer_q,normalized,qsa_query_base,
+                           hidden_size,qsa_heads*qsa_key_len);
+                const int qsa_rotary=std::min(rotary,qsa_key_len);
+                auto qnorm_w=runtime.device_tensors[layer.indexer_q_norm];
+                std::uint64_t blocks=runtime.state+layer.qsa_blocks;
+                // `first` is free (the rows' roped keys went to the cache in
+                // the store loop) and takes the normed+roped indexer queries.
+                std::uint64_t prepped=first;
+                auto projected=qsa_query_base;
+                int base=static_cast<int>(runtime.position)+span_begin;
+                void*prep_args[]={&projected,&qnorm_w,&prepped,
+                    const_cast<int*>(&qsa_heads),const_cast<int*>(&qsa_key_len),
+                    const_cast<int*>(&qsa_rotary),&base,
+                    const_cast<float*>(&theta),const_cast<float*>(&epsilon)};
+                launch("qsa_query_rows",static_cast<std::uint32_t>(qsa_heads),
+                       static_cast<std::uint32_t>(rows),256,prep_args);
+                const int batch_rows=static_cast<int>(std::min<std::uint64_t>(
+                    flyweight::v2::workspace::kQsaRowsBatch,static_cast<std::uint64_t>(rows)));
+                int score_stride=static_cast<int>(layer.cache_capacity/qsa_ratio+1);
+                const int budget_blocks=static_cast<int>(runtime.model->config.indexer_top_k)/qsa_ratio;
+                int slot_stride=budget_blocks*qsa_ratio+qsa_ratio-1;
+                std::uint64_t counts=qsa_slots_base+
+                    static_cast<std::uint64_t>(batch_rows)*slot_stride*sizeof(std::int32_t);
+                std::uint64_t slots=qsa_slots_base,scores=qsa_scores_base;
+                // On the GPU each row attends its slot list on the tensor
+                // cores, the head group as the mma's N (groups of exactly 8);
+                // the CPU backend, which has no mma, and other groups keep
+                // the f32 kernel.
+                const bool qsa_mma=!flyweight_backend_is_cpu()&&heads==kv_heads*8&&
+                    flyweight_gpu_kernel_available("qsa_attention_rows_gqa_q8_256");
+                for(int row0=0;row0<rows;row0+=batch_rows){
+                    int n=std::min(batch_rows,rows-row0);
+                    int batch_base=base+row0;
+                    auto batch_queries=prepped+static_cast<std::uint64_t>(row0)*qsa_heads*qsa_key_len*sizeof(float);
+                    const int max_blocks=(batch_base+n)/qsa_ratio;
+                    if(max_blocks>0){
+                        void*score_args[]={&batch_queries,&blocks,&scores,&score_stride,
+                            &batch_base,&n,const_cast<int*>(&qsa_ratio),
+                            const_cast<int*>(&qsa_heads),const_cast<int*>(&qsa_key_len)};
+                        launch("qsa_block_scores_rows",static_cast<std::uint32_t>((max_blocks+31)/32),
+                               static_cast<std::uint32_t>((n+31)/32),256,score_args);
+                    }
+                    int ratio_arg=qsa_ratio,budget_arg=budget_blocks;
+                    void*select_args[]={&scores,&score_stride,&slots,&slot_stride,&counts,
+                        &batch_base,&ratio_arg,&budget_arg};
+                    launch("qsa_select_rows",static_cast<std::uint32_t>(n),1,256,select_args);
+                    auto batch_q=queries+static_cast<std::uint64_t>(row0)*query_elements*sizeof(float);
+                    auto batch_g=gates+static_cast<std::uint64_t>(row0)*query_elements*sizeof(float);
+                    auto batch_out=third+static_cast<std::uint64_t>(row0)*query_elements*sizeof(float);
+                    void*attention_args[]={&batch_q,&batch_g,&cache_keys,&cache_values,
+                        &slots,&slot_stride,&counts,&batch_out,
+                        const_cast<int*>(&heads),const_cast<int*>(&kv_heads),
+                        &capacity,&scale};
+                    if(qsa_mma){
+                        std::uint64_t no_partial=0;int whole_rows=0;
+                        void*mma_args[]={&batch_q,&batch_g,&cache_keys,&cache_values,
+                            &slots,&slot_stride,&counts,&batch_out,
+                            const_cast<int*>(&heads),const_cast<int*>(&kv_heads),
+                            &capacity,&scale,&no_partial,&whole_rows};
+                        launch("qsa_attention_rows_gqa_q8_256",static_cast<std::uint32_t>(kv_heads),
+                               static_cast<std::uint32_t>(n),128,mma_args);
+                        continue;
+                    }
+                    launch("qsa_attention_rows_q8_256",static_cast<std::uint32_t>(n),
+                           static_cast<std::uint32_t>(kv_heads),256,attention_args);
+                }
+            }else if(qsa_chunk_selecting){
                 // Per-row sparse attention: rows past the indexer budget score
                 // the block keys, keep the top budget/ratio blocks + tail, and
                 // attend over that slot list; rows still below it take the
@@ -3980,8 +4090,25 @@ void qwen_forward_rows(
                     // Once per layer, not once per expert: every routed token
                     // reads the same activation row, and the per-expert gather
                     // the streaming path needs disappears with it.
-                    stream_quantize(normalized,stream_packed_q8,
-                                    stream_packed_scales,hidden_size,rows);
+                    // W4A4 (qwen_nvfp4_fp4_routed): the token rows and each
+                    // tile's SwiGLU rows as NVFP4 planes in the q8 buffers --
+                    // codes, then their block scales from cap * width / 2 on --
+                    // with the per-row scale in the scale buffers.
+                    const bool routed_fp4=qwen_nvfp4_fp4_routed(
+                        gate_type,up_type,down_type,hidden_size,intermediate,rows);
+                    auto fp4_quantize=[&](std::uint64_t input,std::uint64_t codes,
+                                          std::uint64_t globals,int width,int count){
+                        std::uint64_t scales=codes+stream_cap*static_cast<std::uint64_t>(width)/2;
+                        void*args[]={&input,&codes,&scales,&globals,&count,&width};
+                        launch("nvfp4_quantize_rows",
+                               (static_cast<std::uint32_t>(count)+7)/8,1,256,args);
+                    };
+                    if(routed_fp4)
+                        fp4_quantize(normalized,stream_packed_q8,stream_packed_scales,
+                                     hidden_size,rows);
+                    else
+                        stream_quantize(normalized,stream_packed_q8,
+                                        stream_packed_scales,hidden_size,rows);
                     int gate_scale_stride=(hidden_size/32)*2;
                     int down_scale_stride=(intermediate/32)*2;
                     // Mutable copies: the launch shim takes void* to each
@@ -4042,6 +4169,37 @@ void qwen_forward_rows(
                                    static_cast<std::uint32_t>(count),
                                    min_shape?512u:256u,args);
                         };
+                        auto fp4_launch=[&](const char*name,std::uint64_t first,
+                                            std::uint64_t second,std::uint64_t codes,
+                                            std::uint64_t globals,std::uint64_t output,
+                                            int in_size,int out_size,int*token_map,
+                                            std::uint64_t first_scales,
+                                            std::uint64_t second_scales){
+                            std::uint64_t scales=codes+stream_cap*static_cast<std::uint64_t>(in_size)/2;
+                            void*args[]={&first,&second,
+                                const_cast<std::uint64_t*>(&tile_experts),
+                                const_cast<std::uint64_t*>(&tile_sorted),
+                                &codes,&scales,&globals,&output,&in_size,&out_size,
+                                token_map,&tile_count,&first_scales,&second_scales};
+                            const bool swiglu=second!=0;
+                            launch((std::string(name)+suffix).c_str(),
+                                   static_cast<std::uint32_t>(out_size/(swiglu?64:128)),
+                                   static_cast<std::uint32_t>(count),256,args,
+                                   qwen_nvfp4_fp4_shared_bytes(block_size));
+                        };
+                        if(routed_fp4){
+                            // Gate and up in one product, leaving the SwiGLU;
+                            // down's weight_scale_2 rides on up as below.
+                            fp4_launch("nvfp4_fp4_routed_swiglu",routed_role_ptrs[0],
+                                routed_role_ptrs[1],stream_packed_q8,stream_packed_scales,
+                                stream_silu,hidden_size,intermediate,&routed_top_k,
+                                routed_role_scales[0],routed_role_scales[1]);
+                            fp4_quantize(stream_silu,stream_act_q8,stream_act_scales,
+                                         intermediate,slots);
+                            fp4_launch("nvfp4_fp4_routed",routed_role_ptrs[2],0,
+                                stream_act_q8,stream_act_scales,stream_down,
+                                intermediate,hidden_size,&slot_major,0,0);
+                        }else{
                         routed_launch(routed_gate,routed_is_min(gate_type),
                             routed_role_ptrs[0],
                             stream_packed_q8,stream_packed_scales,stream_act,
@@ -4067,6 +4225,7 @@ void qwen_forward_rows(
                             stream_act_q8,stream_act_scales,stream_down,
                             intermediate,hidden_size,&slot_major,
                             &down_scale_stride,0);
+                        }
                         // Token-major fold: several experts in one tile means
                         // several of a token's routes land here, and the corpus
                         // has no atomicAdd. Each block owns one token's row.
