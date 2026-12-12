@@ -392,7 +392,7 @@ class RoutedWideMmqTests(Q8KernelHarness, unittest.TestCase):
                               ctypes.c_uint64(q8_scales), ctypes.c_uint64(out + 4 * slot * self.OUTPUTS),
                               ctypes.c_int32(self.COLUMNS), ctypes.c_int32(self.OUTPUTS),
                               ctypes.c_int32(self.TOP_K), ctypes.c_int32(scale_stride),
-                              ctypes.c_int32(count)],
+                              ctypes.c_int32(count), ctypes.c_uint64(0)],
                              grid_y=count)
             got = self._download(out, sr.size * self.OUTPUTS).reshape(sr.size, self.OUTPUTS)
             by_route = {int(r): got[i] for i, r in enumerate(sorted_routes) if r >= 0}
@@ -410,6 +410,99 @@ class RoutedWideMmqTests(Q8KernelHarness, unittest.TestCase):
             scale = max(scale, np.abs(expected).max())
             worst = max(worst, np.abs(mixed[route] - expected).max())
             np.testing.assert_array_equal(mixed[route], narrow[route])
+        self.assertLess(worst / scale, 1e-5)
+        for pointer in allocated:
+            self._lib.flyweight_gpu_free(pointer)
+
+    def test_nvfp4_tiles_with_expert_scales(self) -> None:
+        """NVFP4 (type 40) on both tiles, each expert with its own
+        weight_scale_2, against the exact product. Integer activations with
+        127 in every 32-wide group make the Q8 rounding exact, so what is left
+        is the decode, the expert's factor and float accumulation."""
+        rng = np.random.default_rng(40)
+        experts = len(self.COUNTS)
+        blocks = self.COLUMNS // 64
+        codes = rng.integers(0, 16, size=(experts, self.OUTPUTS, blocks, 64))
+        # Positive finite UE4M3 scales, exponent 1..14 (2^-6 .. 2^7).
+        scale_bits = (rng.integers(1, 15, size=(experts, self.OUTPUTS, blocks, 4)) << 3) \
+            | rng.integers(0, 8, size=(experts, self.OUTPUTS, blocks, 4))
+        packed = np.zeros((experts, self.OUTPUTS, blocks, 36), dtype=np.uint8)
+        packed[..., :4] = scale_bits.astype(np.uint8)
+        for sub in range(4):
+            low = codes[..., sub * 16:sub * 16 + 8]
+            high = codes[..., sub * 16 + 8:sub * 16 + 16]
+            packed[..., 4 + sub * 8:12 + sub * 8] = (low | (high << 4)).astype(np.uint8)
+        e2m1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
+        exponent, mantissa = scale_bits >> 3, scale_bits & 7
+        sub_scale = np.ldexp(1.0 + mantissa / 8.0, exponent - 7)
+        values = e2m1[codes] * np.repeat(sub_scale, 16, axis=-1)
+        expert_scale = np.array([0.25, 2.0, 0.5, 4.0], dtype=np.float32)
+        weights_f = values.reshape(experts, self.OUTPUTS, self.COLUMNS) \
+            * expert_scale.astype(np.float64)[:, None, None]
+        activation = rng.integers(-126, 127, size=(self.TOKENS, self.COLUMNS)).astype(np.float32)
+        activation[:, ::32] = 127.0
+        experts_of = rng.permutation(np.repeat(np.arange(experts), self.COUNTS)).tolist()
+
+        allocated = []
+
+        def upload(array) -> int:
+            pointer = self._alloc(array.nbytes)
+            allocated.append(pointer)
+            self.assertEqual(self._lib.flyweight_gpu_upload_sync(
+                pointer, array.ctypes.data_as(ctypes.c_void_p), array.nbytes), 0)
+            return pointer
+
+        weights = upload(packed)
+        expert_bytes = packed[0].nbytes
+        table = upload(np.array([weights + e * expert_bytes for e in range(experts)],
+                                dtype=np.uint64))
+        scales_dev = upload(expert_scale)
+        source = upload(activation)
+        scale_stride = (self.COLUMNS // 32) * 2
+        q8 = self._alloc(self.TOKENS * self.COLUMNS)
+        q8_scales = self._alloc(self.TOKENS * scale_stride * 2)
+        allocated += [q8, q8_scales]
+        self._launch("quantize_q8_blocks_rows", (self.COLUMNS + 255) // 256, 256,
+                     [ctypes.c_uint64(source), ctypes.c_uint64(q8), ctypes.c_uint64(q8_scales),
+                      ctypes.c_int32(self.COLUMNS), ctypes.c_int32(scale_stride)],
+                     grid_y=self.TOKENS)
+
+        def run(wide_min):
+            block_experts, sorted_routes, wide_blocks = self._table(
+                experts_of, self.COUNTS, wide_min)
+            be_dev = upload(np.array(block_experts, dtype=np.int32))
+            sr = np.array(sorted_routes, dtype=np.int32)
+            sr_dev = upload(sr)
+            out = self._alloc(sr.size * self.OUTPUTS * 4)
+            allocated.append(out)
+            for name, first, count, slot in (
+                    ("nvfp4_q8_mmq_routed_w", 0, wide_blocks, 0),
+                    ("nvfp4_q8_mmq_routed", wide_blocks, len(block_experts) - wide_blocks,
+                     wide_blocks * 128)):
+                if not count:
+                    continue
+                self._launch(name, self.OUTPUTS // 128, 256,
+                             [ctypes.c_uint64(table), ctypes.c_uint64(be_dev + 4 * first),
+                              ctypes.c_uint64(sr_dev + 4 * slot), ctypes.c_uint64(q8),
+                              ctypes.c_uint64(q8_scales), ctypes.c_uint64(out + 4 * slot * self.OUTPUTS),
+                              ctypes.c_int32(self.COLUMNS), ctypes.c_int32(self.OUTPUTS),
+                              ctypes.c_int32(self.TOP_K), ctypes.c_int32(scale_stride),
+                              ctypes.c_int32(count), ctypes.c_uint64(scales_dev)],
+                             grid_y=count)
+            got = self._download(out, sr.size * self.OUTPUTS).reshape(sr.size, self.OUTPUTS)
+            return {int(r): got[i] for i, r in enumerate(sorted_routes) if r >= 0}, wide_blocks
+
+        narrow, none_wide = run(0)
+        mixed, wide_blocks = run(65)
+        self.assertEqual(none_wide, 0)
+        self.assertGreater(wide_blocks, 0)
+        self.assertEqual(sorted(mixed), list(range(self.TOKENS * self.TOP_K)))
+        scale = worst = 0.0
+        for route, expert in enumerate(experts_of):
+            expected = weights_f[expert] @ activation[route // self.TOP_K].astype(np.float64)
+            scale = max(scale, np.abs(expected).max())
+            worst = max(worst, np.abs(mixed[route] - expected).max(),
+                        np.abs(narrow[route] - expected).max())
         self.assertLess(worst / scale, 1e-5)
         for pointer in allocated:
             self._lib.flyweight_gpu_free(pointer)

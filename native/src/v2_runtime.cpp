@@ -5393,8 +5393,9 @@ std::string qwen_grouped_expert_kernel(std::uint32_t type, const char* suffix) {
 
 // The routed block-table MMQ kernel for an expert role, or empty where the
 // format has none or the width does not divide its blocking: 256 for the
-// super-block formats, 32 for IQ4_NL and Q8_0's flat blocks, 64 for Q2_0
-// (those let a 640-wide down projection in).
+// super-block formats, 32 for IQ4_NL and Q8_0's flat blocks, 64 for Q2_0 and
+// NVFP4 (those let a 640-wide down projection in). NVFP4's per-expert
+// weight_scale_2 travels beside the kernel as its expert_scales argument.
 //
 // Its own list rather than grouped_expert_prefix + suffix, because the two sets
 // are not the same one: Q4_0 has a grouped kernel and no MMQ kernel, so reading
@@ -5425,11 +5426,12 @@ std::string qwen_routed_mmq_kernel(std::uint32_t type, int in_size) {
         case 22: family = "iq2s"; break;
         case 23: family = "iq4xs"; break;
         case 29: family = "iq1m"; break;
+        case 40: family = "nvfp4"; break;
         case 42: family = "q20"; break;
         default: break;
     }
     if (!family) return {};
-    const int unit = (type == 8 || type == 20) ? 32 : type == 42 ? 64 : 256;
+    const int unit = (type == 8 || type == 20) ? 32 : (type == 40 || type == 42) ? 64 : 256;
     return in_size % unit == 0 ? std::string(family) + "_q8_mmq_routed"
                                : std::string();
 }
@@ -22937,6 +22939,10 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             span+=device_align(stream_padded*sizeof(std::int32_t));
             span+=device_align(stream_routes*sizeof(std::int32_t));
             span+=device_align(stream_routes*sizeof(float));
+            // Per-expert scales for the gate and the up launches (NVFP4's
+            // weight_scale_2; down's folds onto up).
+            for(int role=0;role<2;++role)
+                span+=device_align(stream_experts*sizeof(float));
             return span;
         };
         runtime->prefill_stream_scratch_rows=std::max<std::uint32_t>(runtime->prefill_rows,9);

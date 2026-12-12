@@ -3246,6 +3246,13 @@ void qwen_forward_rows(
         const auto routed_slot_of_route=
             stream_take(routed_routes*sizeof(std::int32_t));
         const auto routed_weights=stream_take(routed_routes*sizeof(float));
+        // Per-group scales for the gate and the up launches, as the
+        // per-expert path passes them: gate's alone (it lands before SiLU),
+        // up's times down's (down is linear, so its factor folds onto up).
+        std::uint64_t routed_role_scales[2];
+        for(int role=0;role<2;++role)
+            routed_role_scales[role]=
+                stream_take(static_cast<std::uint64_t>(experts)*sizeof(float));
         if(stream_experts){
             // Every role needs a batched kernel: MMQ over Q8 activations
             // where the format has one, else the reconstruct-in-float tile
@@ -3934,6 +3941,24 @@ void qwen_forward_rows(
                                runtime.stream)!=0)
                             throw std::runtime_error(
                                 "native Qwen routed MoE pointer upload failed");
+                    // Staging only admits a scaled expert where the kernels
+                    // honour the scale (NVFP4), so for every other format
+                    // these are all 1.
+                    std::vector<float> scale_table[2];
+                    for(const auto&group:stream_groups){
+                        scale_table[0].push_back(qwen_expert_role_scale(
+                            runtime,layer.expert_gate_scale,group.expert));
+                        scale_table[1].push_back(
+                            qwen_expert_role_scale(runtime,layer.expert_up_scale,group.expert)*
+                            qwen_expert_role_scale(runtime,layer.expert_down_scale,group.expert));
+                    }
+                    for(int role=0;role<2;++role)
+                        if(flyweight_gpu_upload(routed_role_scales[role],
+                               scale_table[role].data(),
+                               scale_table[role].size()*sizeof(float),
+                               runtime.stream)!=0)
+                            throw std::runtime_error(
+                                "native Qwen routed MoE scale upload failed");
                     if(flyweight_gpu_upload(routed_block_experts,
                            aligned.block_experts.data(),
                            aligned.block_experts.size()*sizeof(std::int32_t),
@@ -3996,7 +4021,8 @@ void qwen_forward_rows(
                                                std::uint64_t scales,
                                                std::uint64_t output,
                                                int in_size,int out_size,
-                                               int*token_map,int*scale_stride){
+                                               int*token_map,int*scale_stride,
+                                               std::uint64_t expert_scales){
                             void*args[]={&table,
                                 const_cast<std::uint64_t*>(&tile_experts),
                                 const_cast<std::uint64_t*>(&tile_sorted),
@@ -4004,7 +4030,7 @@ void qwen_forward_rows(
                                 const_cast<std::uint64_t*>(&scales),
                                 const_cast<std::uint64_t*>(&output),
                                 &in_size,&out_size,token_map,scale_stride,
-                                &tile_count};
+                                &tile_count,&expert_scales};
                             // Only the 32-token asymmetric kernel has its own
                             // shape (64 rows, 16 warps); its "_w" kernel is the
                             // plain 128-row, 8-warp tile.
@@ -4019,11 +4045,13 @@ void qwen_forward_rows(
                         routed_launch(routed_gate,routed_is_min(gate_type),
                             routed_role_ptrs[0],
                             stream_packed_q8,stream_packed_scales,stream_act,
-                            hidden_size,intermediate,&routed_top_k,&gate_scale_stride);
+                            hidden_size,intermediate,&routed_top_k,&gate_scale_stride,
+                            routed_role_scales[0]);
                         routed_launch(routed_up,routed_is_min(up_type),
                             routed_role_ptrs[1],
                             stream_packed_q8,stream_packed_scales,up_half,
-                            hidden_size,intermediate,&routed_top_k,&gate_scale_stride);
+                            hidden_size,intermediate,&routed_top_k,&gate_scale_stride,
+                            routed_role_scales[1]);
                         int silu_count=slots*intermediate;
                         void*silu_args[]={const_cast<std::uint64_t*>(&stream_act),
                             const_cast<std::uint64_t*>(&stream_silu),&silu_count};
@@ -4038,7 +4066,7 @@ void qwen_forward_rows(
                             routed_role_ptrs[2],
                             stream_act_q8,stream_act_scales,stream_down,
                             intermediate,hidden_size,&slot_major,
-                            &down_scale_stride);
+                            &down_scale_stride,0);
                         // Token-major fold: several experts in one tile means
                         // several of a token's routes land here, and the corpus
                         // has no atomicAdd. Each block owns one token's row.
