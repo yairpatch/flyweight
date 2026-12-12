@@ -1600,7 +1600,7 @@ struct FlyweightV2QwenRuntime {
     // parity tests, and any embedder holding more than one model) must be able
     // to disagree, and a latched static made the dense-fallback exactness test
     // compare a configuration against itself.
-    bool qsa_enabled = true;  // FLYWEIGHT_QSA=0 runs the QSA layers dense
+    bool qsa_enabled = true;  // FLYWEIGHT_QSA=0 runs the QSA layers dense; non-q8_0 KV clears qsa_ratio
     // Interleaving two distant expert matrices hurts mmap/TLB locality on
     // memory-bound CPU MoE. Keep the experimental kernel opt-in until it can
     // demonstrate a win across representative hardware and expert routing.
@@ -4070,7 +4070,8 @@ void build_qwen4exp_plan(FlyweightV2QwenRuntime& runtime) {
             // every requirement of the indexer has to be settled HERE or those
             // four sites drift apart. A file that names a ratio but omits any
             // of the three indexer scalars keeps the layer dense.
-            // QSA is on unless FLYWEIGHT_QSA=0. It is the attention the model
+            // QSA is on unless FLYWEIGHT_QSA=0 (or the KV cache is not q8_0;
+            // see after cache-type resolution). It is the attention the model
             // was trained with above 2048 tokens, so dense past that is an
             // approximation, and it is now also the faster one: selection runs
             // on the device and attention on the tensor cores over the selected
@@ -20796,6 +20797,22 @@ int flyweight_v2_qwen_runtime_create(FlyweightV2Model*m,const FlyweightV2QwenRun
             runtime->options.cache_type_k=resolved;
         if(runtime->options.cache_type_v==flyweight::v2::attention::kCacheTypeAuto)
             runtime->options.cache_type_v=resolved;
+    }
+    // QSA is on by default only over a q8_0 KV cache, which is where its
+    // fast paths exist: the batched tensor-core prefill and the tiled decode
+    // both read q8_0 keys and values. Over turbo or f16 KV it falls back to
+    // the per-query kernels, and an agent session on the Q6_K checkpoint
+    // with turbo4 KV (88K context) waited 77 s for a 27K-token turn that
+    // dense attention answers in 15 s, and decoded slower besides.
+    // FLYWEIGHT_QSA=1 keeps it on over any KV type; =0 is off everywhere
+    // (settled in build_qwen4exp_plan). Cleared here rather than in the plan,
+    // which runs before `auto` resolves; nothing reads qsa_ratio until the
+    // arenas are reserved below.
+    if(qwen4exp){
+        const char*qsa_setting=std::getenv("FLYWEIGHT_QSA");
+        const bool qsa_forced=qsa_setting&&qsa_setting[0]=='1';
+        if(!qsa_forced&&!(runtime->options.cache_type_k==3&&runtime->options.cache_type_v==3))
+            for(auto&layer:runtime->layers)layer.qsa_ratio=0;
     }
     if(runtime->options.next_layer_prefetch&&runtime->layers.size()>1){
         const auto experts=static_cast<std::size_t>(m->config.expert_count);
