@@ -146,6 +146,40 @@ const Format kQ3k{110, fill_scales_at<110, 108, 108>, qwen_q3k_value};
 const Format kQ20{
     kQ20BlockBytes, fill_leading_scale<kQ20BlockBytes>, qwen_q2_0_value,
     kQ20BlockElements};
+
+// NVFP4 (GGUF type 40): 36 bytes per 64 values, four UE4M3 scales (one per
+// 16) then four 8-byte sub-blocks, element j in the low nibble of byte j
+// (j < 8) or the high nibble of byte j-8. Written from that description
+// rather than shared with the runtime, so the kernel is held to the format
+// and not to a second copy of its own decoder.
+float nvfp4_reference_value(const std::uint8_t* packed, std::uint64_t absolute) {
+    static const float kE2m1[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,
+                                    4.0f,  6.0f,  -0.0f, -0.5f, -1.0f, -1.5f,
+                                    -2.0f, -3.0f, -4.0f, -6.0f};
+    const std::uint8_t* block = packed + (absolute / 64) * 36;
+    const int offset = static_cast<int>(absolute % 64);
+    const int sub = offset / 16, within = offset % 16;
+    const std::uint8_t bits = block[sub];
+    const int exponent = (bits >> 3) & 15, mantissa = bits & 7;
+    const double scale = exponent == 0
+        ? std::ldexp(mantissa / 8.0, -6)
+        : std::ldexp(1.0 + mantissa / 8.0, exponent - 7);
+    const std::uint8_t byte = block[4 + sub * 8 + (within & 7)];
+    return static_cast<float>(scale * kE2m1[within < 8 ? (byte & 15) : (byte >> 4)]);
+}
+
+// Random codes; scales positive and finite (exponent 1..14), spanning 2^-6
+// to 2^7 the way calibrated blocks do, plus a subnormal now and then.
+void fill_nvfp4(std::mt19937& rng, std::vector<std::uint8_t>& packed) {
+    std::uniform_int_distribution<int> byte(0, 255), exponent(0, 14), mantissa(0, 7);
+    for (auto& value : packed) value = static_cast<std::uint8_t>(byte(rng));
+    for (std::size_t base = 0; base + 36 <= packed.size(); base += 36)
+        for (int sub = 0; sub < 4; ++sub)
+            packed[base + sub] =
+                static_cast<std::uint8_t>((exponent(rng) << 3) | mantissa(rng));
+}
+
+const Format kNvfp4{36, fill_nvfp4, nvfp4_reference_value, 64};
 // Q8_0 is a flat 32-element block (f16 scale, then 32 int8s), same shape the
 // routed kernel addresses with (block_shift, group_shift) = (5, 0).
 const Format kQ80{
@@ -561,10 +595,14 @@ int check_tiled(const char* kernel, const Format& format,
 int check_routed_mmq(const char* kernel, const Format& format,
                      std::uint32_t threads, int input_size = 512,
                      std::size_t align_pad = 0,
-                     int block_size = flyweight::v2::moe::kMmqBlockSize) {
+                     int block_size = flyweight::v2::moe::kMmqBlockSize,
+                     bool expert_scaled = false) {
     std::mt19937 rng(20260828);
     const int output_size = 9;
     const int rows = 7, top_k = 3, experts = 4;
+    // One factor per expert (NVFP4's weight_scale_2), distinct so that a
+    // block applying its neighbour's factor fails; null means 1 everywhere.
+    const std::vector<float> expert_scale = {0.25f, 2.0f, 0.5f, 4.0f};
     const int routes = rows * top_k;
     const int scale_stride = input_size / 32;
     const std::size_t matrix_bytes =
@@ -605,8 +643,9 @@ int check_routed_mmq(const char* kernel, const Format& format,
         float* out = output.data();
         int in = input_size, on = output_size, tk = top_k, ss = scale_stride;
         int nb = blocks;
+        const float* es = expert_scaled ? expert_scale.data() : nullptr;
         void* arguments[] = {&ptrs, &be, &sr, &codes, &scales, &out,
-                             &in,   &on, &tk, &ss,    &nb};
+                             &in,   &on, &tk, &ss,    &nb,     &es};
         flyweight_cpu_launch_named(kernel, static_cast<std::uint32_t>(output_size),
                                  static_cast<std::uint32_t>(blocks), threads, 0,
                                  0, arguments);
@@ -651,6 +690,10 @@ int check_routed_mmq(const char* kernel, const Format& format,
                         static_cast<double>(format.value_at(base, index)) * activation;
                     expected += term;
                     magnitude += std::fabs(term);
+                }
+                if (expert_scaled) {
+                    expected *= expert_scale[expert];
+                    magnitude *= expert_scale[expert];
                 }
                 worst = std::fmax(worst, static_cast<float>(
                     std::fabs(expected - got) / std::fmax(1.0, magnitude)));
@@ -1165,6 +1208,19 @@ int main() {
     // (6, 1) shifts, same 18-byte stride as IQ4_NL. 512 in this fixture is
     // eight blocks; qwen4exp's 640-wide downs are ten.
     failures += check_routed_mmq("q20_q8_mmq_routed", kQ20, kMmqThreads);
+    // NVFP4 takes the same (6, 1) shifts with its own two scales per group,
+    // and is the format that brings a per-expert factor: run it with and
+    // without one, on both tiles.
+    failures += check_routed_mmq("nvfp4_q8_mmq_routed", kNvfp4, kMmqThreads);
+    failures += check_routed_mmq("nvfp4_q8_mmq_routed", kNvfp4, kMmqThreads, 512, 0,
+                                 flyweight::v2::moe::kMmqBlockSize, true);
+    failures += check_routed_mmq("nvfp4_q8_mmq_routed_w", kNvfp4, kMmqThreads, 512, 0,
+                                 flyweight::v2::moe::kMmqWideBlockSize, true);
+    // The factor rides the shared store, so one other family pins it there.
+    failures += check_routed_mmq("q6k_q8_mmq_routed", kQ6k, kMmqThreads, 512, 0,
+                                 flyweight::v2::moe::kMmqBlockSize, true);
+    failures += check_routed_mmq("q4k_q8_mmq_routed", kQ4k, 512, 512, 0,
+                                 flyweight::v2::moe::kMmqBlockSize, true);
     failures += check_routed_mmq("iq2s_q8_mmq_routed", kIq2s, kMmqThreads);
     failures += check_routed_mmq("iq1m_q8_mmq_routed", kIq1m, kMmqThreads);
     failures += check_routed_mmq("q3k_q8_mmq_routed", kQ3k, kMmqThreads);

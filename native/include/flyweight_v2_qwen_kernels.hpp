@@ -4540,11 +4540,15 @@ void name(                                                                     \
     const int* sorted_routes, const signed char* vectors,                      \
     const __half* vector_scales, float* outputs,                               \
     const int input_size, const int output_size,                               \
-    const int top_k, const int scale_stride, const int blocks                   \
+    const int top_k, const int scale_stride, const int blocks,                \
+    const float* expert_scales                                                 \
 ) {                                                                            \
     const int row_base = blockIdx.x * FLYWEIGHT_MOE_MMQ_ROWS;                    \
     const int route_block = blockIdx.y;                                        \
     if (row_base >= output_size || route_block >= blocks) return;              \
+    /* One factor per expert (NVFP4's weight_scale_2); null means 1.   */\
+    const float expert_scale = expert_scales                                \
+        ? expert_scales[block_experts[route_block]] : 1.0f;                \
     const int slot_base = route_block * (FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * token_frags * 8);                \
     const unsigned char* packed =                                              \
         (const unsigned char*)expert_ptrs[block_experts[route_block]];         \
@@ -4673,7 +4677,7 @@ void name(                                                                     \
                 if (r < output_size)                                           \
                     outputs[(long long)(slot_base + t) * output_size + r] =    \
                         sorted_routes[slot_base + t] >= 0                      \
-                            ? acc[rf][tf][item] : 0.0f;                        \
+                            ? acc[rf][tf][item] * expert_scale : 0.0f;                        \
             }                                                                  \
 }
 #define FLYWEIGHT_Q8_MMQ_ROUTED(name, decode_fn, stride, block_shift, group_shift)\
@@ -4705,11 +4709,15 @@ void name(                                                                     \
     const int* sorted_routes, const signed char* vectors,                      \
     const __half* vector_scales, float* outputs,                               \
     const int input_size, const int output_size,                               \
-    const int top_k, const int scale_stride, const int blocks                  \
+    const int top_k, const int scale_stride, const int blocks,                \
+    const float* expert_scales                                                 \
 ) {                                                                            \
     const int row_base = blockIdx.x * FLYWEIGHT_MOE_MMQ_ROWS;                  \
     const int route_block = blockIdx.y;                                        \
     if (row_base >= output_size || route_block >= blocks) return;              \
+    /* One factor per expert (NVFP4's weight_scale_2); null means 1.   */\
+    const float expert_scale = expert_scales                                \
+        ? expert_scales[block_experts[route_block]] : 1.0f;                \
     const int slot_base = route_block * (FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8); \
     const unsigned char* packed =                                              \
         (const unsigned char*)expert_ptrs[block_experts[route_block]];         \
@@ -4878,7 +4886,7 @@ void name(                                                                     \
                 if (r < output_size)                                           \
                     outputs[(long long)(slot_base + t) * output_size + r] =    \
                         sorted_routes[slot_base + t] >= 0                      \
-                            ? acc[rf][tf][item] : 0.0f;                        \
+                            ? acc[rf][tf][item] * expert_scale : 0.0f;                        \
             }                                                                  \
 }
 
@@ -5297,11 +5305,15 @@ extern "C" __global__ void name(                                                
     const int* sorted_routes, const signed char* vectors,                      \
     const __half* vector_scales, float* outputs,                               \
     const int input_size, const int output_size,                               \
-    const int top_k, const int scale_stride, const int blocks                  \
+    const int top_k, const int scale_stride, const int blocks,                \
+    const float* expert_scales                                                 \
 ) {                                                                            \
     const int row_base = blockIdx.x * FLYWEIGHT_MOE_MMQ_MIN_ROWS;              \
     const int route_block = blockIdx.y;                                        \
     if (row_base >= output_size || route_block >= blocks) return;              \
+    /* One factor per expert (NVFP4's weight_scale_2); null means 1.   */\
+    const float expert_scale = expert_scales                                \
+        ? expert_scales[block_experts[route_block]] : 1.0f;                \
     const int slot_base = route_block * (FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1); \
     const unsigned char* packed =                                              \
         (const unsigned char*)expert_ptrs[block_experts[route_block]];         \
@@ -5437,7 +5449,7 @@ extern "C" __global__ void name(                                                
             const int t = warp_token + tf * 8 + slot * 2 + (item & 1);         \
             if (r < output_size)                                               \
                 outputs[(long long)(slot_base + t) * output_size + r] =        \
-                    sorted_routes[slot_base + t] >= 0 ? acc[tf][item] : 0.0f;  \
+                    sorted_routes[slot_base + t] >= 0 ? acc[tf][item] * expert_scale : 0.0f;  \
         }                                                                      \
 }
 
@@ -11135,6 +11147,54 @@ __device__ __forceinline__ float nvfp4_value(
     return scale * fp4_e2m1_to_float(val);
 }
 
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// NVFP4 for the routed MMQ. Twice an E2M1 code is an integer in 0..12, so a
+// sub-block decodes exactly to int8 with half its UE4M3 scale, and the int8
+// tensor-core MMQ runs it like any other block format: one launch per role
+// and tile instead of a cuBLASLt GEMM (and an operand repack) per expert. A
+// 36-byte block is four scale bytes then four 8-byte sub-blocks of 16 values,
+// element j of a sub-block in the low nibble of byte j for j < 8 and the high
+// nibble of byte j-8 otherwise. 64 values make two Q8 groups: the (6, 1)
+// shifts, and each group's two k16 halves are one sub-block each, so the
+// decode's low/high scales are exactly NVFP4's per-16 scales. weight_scale_2
+// is not in the block: it reaches the kernel as the expert_scales argument.
+__device__ const signed char kFp4E2m1x2[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+// Four bytes of codes, one nibble of each (shift 0 the low, 4 the high),
+// as four packed int8 in byte order.
+__device__ __forceinline__ int nvfp4_x2_word(const unsigned int bytes, const int shift) {
+    return ((int)(unsigned char)kFp4E2m1x2[(bytes >> shift) & 15])
+        | ((int)(unsigned char)kFp4E2m1x2[(bytes >> (shift + 8)) & 15] << 8)
+        | ((int)(unsigned char)kFp4E2m1x2[(bytes >> (shift + 16)) & 15] << 16)
+        | ((int)(unsigned char)kFp4E2m1x2[(bytes >> (shift + 24)) & 15] << 24);
+}
+
+__device__ __forceinline__ void nvfp4_q8_decode(
+    const unsigned char* row_data, const int linear_group,
+    int* words, float* scale_low, float* scale_high) {
+    const unsigned char* base = row_data + (linear_group >> 1) * 36;
+    const int first = (linear_group & 1) * 2;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        unsigned int low_bytes, high_bytes;
+        memcpy(&low_bytes, base + 4 + (first + half) * 8, 4);
+        memcpy(&high_bytes, base + 8 + (first + half) * 8, 4);
+        words[half * 4 + 0] = nvfp4_x2_word(low_bytes, 0);   // elements 0..3
+        words[half * 4 + 1] = nvfp4_x2_word(high_bytes, 0);  // 4..7
+        words[half * 4 + 2] = nvfp4_x2_word(low_bytes, 4);   // 8..11
+        words[half * 4 + 3] = nvfp4_x2_word(high_bytes, 4);  // 12..15
+    }
+    *scale_low = 0.5f * ue4m3_to_float(base[first]);
+    *scale_high = 0.5f * ue4m3_to_float(base[first + 1]);
+}
+
+FLYWEIGHT_Q8_MMQ_ROUTED(nvfp4_q8_mmq_routed, nvfp4_q8_decode, 36, 6, 1)
+FLYWEIGHT_Q8_MMQ_ROUTED_SHAPED(nvfp4_q8_mmq_routed_w, nvfp4_q8_decode, 36, 6, 1, FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS)
+
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // cuBLASLt's block-scaled FP4 Tensor Core path consumes E2M1 values and
 // UE4M3 scales in separate arrays. GGUF type 40 interleaves four scales with
 // 32 value bytes for every 64 weights, so split it on-device before GEMM.

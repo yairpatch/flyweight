@@ -1166,6 +1166,9 @@ static bool routed_available(const FlyweightV2RaonRuntime& rt, const raon::Layer
     // A resident layer must have its shared expert resident too: it writes
     // the token rows before the routed folds add to them.
     if (resident && g.shared_experts > 0 && f.shared_gate && !gl->shared_gate) return false;
+    // qwen's NVFP4 routed kernel exists, but it was measured on qwen4exp only;
+    // raon's NVFP4 experts keep the path they had.
+    if (gate == 40 || up == 40 || down == 40) return false;
     return enabled && rt.int8_tensor_cores && rt.prefill_route_tables &&
            !qwen_routed_mmq_kernel(gate, static_cast<int>(g.hidden)).empty() &&
            !qwen_routed_mmq_kernel(up, static_cast<int>(g.hidden)).empty() &&
@@ -1276,8 +1279,9 @@ static void routed_experts(FlyweightV2RaonRuntime& rt, const raon::LayerWeights&
                                    std::uint64_t input, std::uint64_t scales, std::uint64_t output,
                                    int in, int out, int top_k, int count) {
         int scale_stride = (in / 32) * 2;
+        std::uint64_t no_scales = 0;  // no per-expert factor
         void* arguments[] = {&table, &tile_experts, &tile_sorted, &input, &scales, &output,
-                             &in, &out, &top_k, &scale_stride, &count};
+                             &in, &out, &top_k, &scale_stride, &count, &no_scales};
         const std::uint32_t row_tile = is_min(type) ? 64u : 128u;
         launch(name.c_str(), (static_cast<std::uint32_t>(out) + row_tile - 1) / row_tile,
                static_cast<std::uint32_t>(count), is_min(type) ? 512u : 256u, arguments);
