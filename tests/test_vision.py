@@ -80,6 +80,58 @@ class ContentParsingTests(unittest.TestCase):
         self.assertEqual(messages[0]["content"], IMAGE_PLACEHOLDER + "hi")
         self.assertEqual(len(messages[0]["images"]), 1)
 
+    def test_anthropic_tool_result_image_reaches_the_tower(self) -> None:
+        # How an agent returns a screenshot or a read of a PNG file.
+        _, messages, _ = _anthropic_request({"max_tokens": 5, "messages": [
+            {"role": "user", "content": "open shot.png"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "text", "text": "shot.png: "},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                             "data": base64.b64encode(PNG).decode()}},
+            ]}]},
+        ]})
+        turn = messages[-1]
+        self.assertIn("shot.png: " + IMAGE_PLACEHOLDER, turn["content"])
+        self.assertNotIn("unsupported", turn["content"])
+        self.assertEqual([image.data for image in turn["images"]], [PNG])
+
+    def test_anthropic_tool_result_bad_image_degrades_to_a_note(self) -> None:
+        _, messages, _ = _anthropic_request({"max_tokens": 5, "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "image", "source": {"type": "file", "file_id": "x"}},
+            ]}]},
+        ]})
+        self.assertIn("[image omitted:", messages[-1]["content"])
+        self.assertNotIn("images", messages[-1])
+
+    def test_openai_tool_message_image(self) -> None:
+        messages, _ = _chat_messages({"messages": [
+            {"role": "user", "content": "open shot.png"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function",
+                "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [
+                {"type": "image_url", "image_url": {"url": DATA_URL}}]},
+        ]})
+        turn = messages[-1]
+        self.assertIn(IMAGE_PLACEHOLDER, turn["content"])
+        self.assertEqual([image.data for image in turn["images"]], [PNG])
+
+    def test_responses_function_call_output_image(self) -> None:
+        messages = _validate_response_input([
+            {"role": "user", "content": "open shot.png"},
+            {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_image", "image_url": DATA_URL}]},
+        ])
+        turn = messages[-1]
+        self.assertIn(IMAGE_PLACEHOLDER, turn["content"])
+        self.assertEqual(len(turn["images"]), 1)
+
     def test_chat_key_distinguishes_pictures(self) -> None:
         a = [{"role": "user", "content": IMAGE_PLACEHOLDER, "images": [ImageInput.of(b"a")]}]
         b = [{"role": "user", "content": IMAGE_PLACEHOLDER, "images": [ImageInput.of(b"b")]}]

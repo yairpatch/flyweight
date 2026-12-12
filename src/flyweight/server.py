@@ -4735,11 +4735,16 @@ def _chat_messages(
         if role == "tool":
             # A tool may legitimately produce no output; keep the (possibly
             # empty) tool_response block so the turn structure is preserved.
+            # Image parts are kept: agents return screenshots this way.
+            tool_content, tool_images = _content_with_images(
+                message.get("content"), index, allow_remote=allow_remote_images
+            )
             messages.append(
                 _tool_turn(
-                    _optional_text_content(message.get("content"), index),
+                    tool_content,
                     architecture=architecture,
                     tool_call_id=message.get("tool_call_id"),
+                    images=tool_images,
                 )
             )
             continue
@@ -5179,14 +5184,20 @@ def _anthropic_request(
                     }
                 )
             elif block_type == "tool_result" and role == "user":
+                # Agents deliver pictures here -- a screenshot tool, a file
+                # read of a PNG -- so an image in a tool result reaches the
+                # tower like one in user text rather than being dropped.
+                result_text, result_images = _anthropic_tool_result_content(
+                    block.get("content"), f"messages[{index}].content",
+                    allow_remote=allow_remote_images,
+                )
                 tool_results.append(
                     _tool_turn(
-                        _anthropic_prompt_text(
-                            block.get("content"), f"messages[{index}].content"
-                        ),
+                        result_text,
                         architecture=architecture,
                         tool_call_id=block.get("tool_use_id"),
                         is_error=block.get("is_error") is True,
+                        images=result_images,
                     )
                 )
             else:
@@ -5337,6 +5348,32 @@ def _anthropic_prompt_text(value: Any, parameter: str) -> str:
     return "".join(parts)
 
 
+def _anthropic_tool_result_content(
+    value: Any, parameter: str, *, allow_remote: bool
+) -> tuple[str, list[ImageInput]]:
+    """A tool_result's content as prompt text plus the images it carries.
+
+    Like _anthropic_prompt_text, except that an image block becomes the
+    model's placeholder and its bytes are returned in order; one that cannot
+    be read degrades to a note saying why.
+    """
+    if not isinstance(value, list):
+        return _anthropic_prompt_text(value, parameter), []
+    parts: list[str] = []
+    images: list[ImageInput] = []
+    for block in value:
+        if isinstance(block, dict) and block.get("type") == "image":
+            try:
+                images.append(image_from_anthropic_block(block, allow_remote=allow_remote))
+            except ImageError as error:
+                parts.append(_omitted_image_text(error))
+            else:
+                parts.append(IMAGE_PLACEHOLDER)
+        else:
+            parts.append(_anthropic_prompt_text([block], parameter))
+    return "".join(parts), images
+
+
 def _omitted_image_text(reason: object) -> str:
     return f"[image omitted: {reason}]"
 
@@ -5348,7 +5385,7 @@ def _unsupported_block_text(block_type: Any) -> str:
 
 def _tool_turn(
     content: str, *, architecture: str | None, tool_call_id: Any = None,
-    is_error: bool = False,
+    is_error: bool = False, images: Sequence[ImageInput] = (),
 ) -> dict[str, Any]:
     """One tool result in the prompt shape this architecture reads.
 
@@ -5359,6 +5396,8 @@ def _tool_turn(
     `is_error` is Anthropic's flag for a tool that failed. Nothing in the
     prompt shapes carries it, so the model was reading failure output as an
     ordinary result; it is spelled out in the text instead.
+
+    `images` are the pictures whose placeholders `content` carries, in order.
     """
     if is_error and not content.lower().startswith("error"):
         content = f"Error: {content}" if content else "Error: the tool call failed"
@@ -5366,11 +5405,14 @@ def _tool_turn(
         turn: dict[str, Any] = {"role": "tool", "content": content}
         if isinstance(tool_call_id, str) and tool_call_id:
             turn["tool_call_id"] = tool_call_id
-        return turn
-    return {
-        "role": "user",
-        "content": f"<tool_response>\n{content}\n</tool_response>",
-    }
+    else:
+        turn = {
+            "role": "user",
+            "content": f"<tool_response>\n{content}\n</tool_response>",
+        }
+    if images:
+        turn["images"] = list(images)
+    return turn
 
 
 def _selected_tools(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -7010,12 +7052,20 @@ def _validate_response_input(
             continue
         if item_type == "function_call_output":
             output = item.get("output")
-            if not isinstance(output, str):
+            output_images: list[ImageInput] = []
+            if isinstance(output, list):
+                # The content-list form: input_text and input_image items.
+                output, output_images = _content_with_images(
+                    output, index, allow_remote=allow_remote_images,
+                    parameter="input",
+                )
+            elif not isinstance(output, str):
                 raise APIError(400, "function output must be text", parameter="input")
             messages.append(_tool_turn(
                 output,
                 architecture=architecture,
                 tool_call_id=item.get("call_id"),
+                images=output_images,
             ))
             continue
         if item_type == "function_call":
