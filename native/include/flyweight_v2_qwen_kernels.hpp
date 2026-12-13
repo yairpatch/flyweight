@@ -17945,6 +17945,52 @@ void qwen4_group_rms_rows(
         out[i] = in[i] * scale * w[i];
 }
 
+// qwen4_group_rms_rows that also writes the Q8 copy the next dense
+// projection reads, in quantize_q8_blocks_rows's layout (int8 row-major at the
+// full row width, one half scale per 32 values at scale_stride halves a row).
+// The hyper-connection pre-norm's 4x-hidden output was otherwise written in
+// f32 and read straight back by a separate quantize pass, twice a layer.
+// Each 32-value group is quantized from the exact float stored to `output`,
+// so the Q8 bytes and scales equal what the separate pass produced. Needs
+// group_size and blockDim to be multiples of 32, so every warp covers one
+// whole group per step.
+extern "C" __global__
+void qwen4_group_rms_q8_rows(
+    const float* input, const float* weights, float* output,
+    signed char* q8, __half* scales,
+    const int groups, const int group_size, const float epsilon,
+    const int scale_stride
+) {
+    const long long row = blockIdx.y;
+    const int group = blockIdx.x;
+    const long long at = (row * groups + group) * group_size;
+    const float* in = input + at;
+    float* out = output + at;
+    signed char* q = q8 + at;
+    __half* s = scales + row * scale_stride + (long long)group * (group_size / 32);
+    const float* w = weights + (long long)group * group_size;
+    float partial = 0.0f;
+    for (int i = threadIdx.x; i < group_size; i += blockDim.x)
+        partial += in[i] * in[i];
+    partial = block_reduce_sum(partial);
+    __shared__ float scale;
+    if (threadIdx.x == 0)
+        scale = rsqrtf(partial / (float)group_size + epsilon);
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
+        const float value = in[i] * scale * w[i];
+        out[i] = value;
+        float maximum = fabsf(value);
+        for (int offset = 16; offset > 0; offset >>= 1)
+            maximum = fmaxf(maximum, __shfl_down_sync(0xffffffff, maximum, offset));
+        maximum = __shfl_sync(0xffffffff, maximum, 0);
+        const float group_scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+        if (lane == 0) s[i / 32] = __float2half(group_scale);
+        q[i] = (signed char)max(-127, min(127, __float2int_rn(value / group_scale)));
+    }
+}
+
 extern "C" __global__
 void qwen4_hc_mix_rows(
     const float* normed, const float* up_out, float* block_input,
