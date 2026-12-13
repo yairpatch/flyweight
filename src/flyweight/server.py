@@ -93,11 +93,12 @@ class Tokenizer(Protocol):
     ) -> str: ...
 
 
-# 16 MiB. An agentic session replays its whole history on every request --
+# 64 MiB. An agentic session replays its whole history on every request --
 # file contents, tool results, and (now degraded to placeholders) images --
-# and 1 MiB rejected legitimate sessions long before the context window did.
-# The body is read into memory, so the bound stays finite.
-MAX_REQUEST_BYTES = 16 * 1024 * 1024
+# and 1 MiB rejected legitimate sessions long before the context window did;
+# 16 MiB still rejected chats carrying a handful of base64 screenshots. The
+# body is read into memory, so the bound stays finite.
+MAX_REQUEST_BYTES = 64 * 1024 * 1024
 UI_DIRECTORY = Path(__file__).with_name("ui")
 # The UI is a Vite build (see web/): index.html plus hashed files under
 # assets/. Only these extensions are served, so a stray file in the package
@@ -4152,18 +4153,40 @@ def create_handler(
 
             return report
 
+        def _abandon_request_body(self) -> None:
+            """Close the connection after answering a request whose body is
+            left unread. On a kept-alive connection the unread bytes would be
+            parsed as the next request line -- a large JSON body then showed up
+            as a spurious "414 URI Too Long" after the real error."""
+            self.close_connection = True
+
+        def _request_body_length(self) -> int:
+            """The declared body length, rejected (with the connection closed)
+            when it is malformed or over the limit."""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError as error:
+                self._abandon_request_body()
+                raise APIError(400, "invalid Content-Length header") from error
+            if length < 0:
+                self._abandon_request_body()
+                raise APIError(400, "invalid Content-Length header")
+            if length > MAX_REQUEST_BYTES:
+                self._abandon_request_body()
+                raise APIError(
+                    413,
+                    f"request body is too large ({length / 2**20:.1f} MiB;"
+                    f" the limit is {MAX_REQUEST_BYTES // 2**20} MiB)",
+                )
+            return length
+
         def _read_multipart_images(self) -> Mapping[str, Any]:
             """OpenAI's images/edits form: `image` parts (one or more) become the
             `images` list as data URLs, every other field is a string the image
             service parses, and `n`/`seed`/`steps` are read as integers."""
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError as error:
-                raise APIError(400, "invalid Content-Length header") from error
+            length = self._request_body_length()
             if length <= 0:
                 raise APIError(400, "request body must not be empty")
-            if length > MAX_REQUEST_BYTES:
-                raise APIError(413, "request body is too large")
             import base64
             import email.parser
             import email.policy
@@ -4205,15 +4228,11 @@ def create_handler(
         def _read_json(self) -> Mapping[str, Any]:
             content_type = self.headers.get_content_type()
             if content_type != "application/json":
+                self._abandon_request_body()
                 raise APIError(415, "content type must be application/json")
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError as error:
-                raise APIError(400, "invalid Content-Length header") from error
+            length = self._request_body_length()
             if length <= 0:
                 raise APIError(400, "request body must not be empty")
-            if length > MAX_REQUEST_BYTES:
-                raise APIError(413, "request body is too large")
             try:
                 payload = json.loads(self.rfile.read(length))
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
@@ -4224,12 +4243,7 @@ def create_handler(
 
         def _discard_request_body(self) -> None:
             """Consume an optional probe body before keeping the connection alive."""
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError as error:
-                raise APIError(400, "invalid Content-Length header") from error
-            if length < 0 or length > MAX_REQUEST_BYTES:
-                raise APIError(413, "request body is too large")
+            length = self._request_body_length()
             if length:
                 self.rfile.read(length)
 
@@ -4635,6 +4649,8 @@ def create_handler(
                 # guesses for a wait that is usually under one.
                 self.send_header("Retry-After", "1")
             self.send_header("Content-Length", str(len(body)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
