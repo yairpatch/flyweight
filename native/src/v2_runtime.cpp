@@ -1041,6 +1041,10 @@ struct FlyweightV2QwenRuntime {
     // token; null when unavailable, which keeps the mapping path.
     std::shared_ptr<flyweight::v2::PleReader> ple_reader;
     bool ple_reader_tried = false;
+    // Rows already read, shared by ple_reader and the prompt prefetch
+    // worker's reader so a prompt finds the rows earlier requests read
+    // (qwen4_ple_row_cache; FLYWEIGHT_PLE_ROW_CACHE rows, 0 turns it off).
+    std::shared_ptr<flyweight::v2::PleRowCache> ple_row_cache;
     // The next prompt chunk's n-gram rows, gathered on a worker while the
     // current chunk runs (qwen4_stage_ple_embed_rows). next_* is the request
     // the prompt driver leaves for that call to start.
@@ -8014,6 +8018,25 @@ bool qwen4_ple_direct_planned() {
 // The direct reader, opened on first use. FLYWEIGHT_PLE_DIRECT=0 keeps the
 // mapping path for A/B; FLYWEIGHT_PLE_ROW_CACHE sets the row cache size in
 // rows (default 1M, ~90 MB for IQ4_NL rows; 0 disables it).
+// The row cache both readers share, made on first use. FLYWEIGHT_PLE_ROW_CACHE
+// sizes it in rows (default 1M: ~136 MB of a Q8_0 table's 136-byte rows);
+// 0 turns it off.
+static std::shared_ptr<flyweight::v2::PleRowCache> qwen4_ple_row_cache(
+    FlyweightV2QwenRuntime& runtime
+) {
+    if (runtime.ple_row_cache) return runtime.ple_row_cache;
+    std::uint64_t cache_rows = 1ull << 20;
+    if (const char* rows = std::getenv("FLYWEIGHT_PLE_ROW_CACHE"))
+        cache_rows = std::strtoull(rows, nullptr, 10);
+    if (!cache_rows) return nullptr;
+    const std::uint64_t row_bytes = qwen4_ple_row_bytes(
+        runtime.model->tensors[runtime.ple_table].type,
+        runtime.model->config.per_layer_embedding_size);
+    runtime.ple_row_cache =
+        std::make_shared<flyweight::v2::PleRowCache>(cache_rows, row_bytes);
+    return runtime.ple_row_cache;
+}
+
 flyweight::v2::PleReader* qwen4_ple_reader(FlyweightV2QwenRuntime& runtime) {
     if (runtime.ple_reader_tried) return runtime.ple_reader.get();
     runtime.ple_reader_tried = true;
@@ -8032,15 +8055,12 @@ flyweight::v2::PleReader* qwen4_ple_reader(FlyweightV2QwenRuntime& runtime) {
     for (const auto& shard : runtime.model->shards)
         if (!owner && shard && holds(*shard)) owner = shard.get();
     if (!owner || owner->path.empty()) return nullptr;
-    std::uint64_t cache_rows = 1ull << 20;
-    if (const char* rows = std::getenv("FLYWEIGHT_PLE_ROW_CACHE"))
-        cache_rows = std::strtoull(rows, nullptr, 10);
     const std::uint64_t row_bytes = qwen4_ple_row_bytes(
         table.type, runtime.model->config.per_layer_embedding_size);
     auto reader = std::make_shared<flyweight::v2::PleReader>();
     if (!reader->open(owner->path,
             static_cast<std::uint64_t>(address - owner->data), row_bytes,
-            table.shape[1], cache_rows)) {
+            table.shape[1], qwen4_ple_row_cache(runtime))) {
         std::fprintf(stderr,
             "[flyweight] n-gram table: direct reads unavailable, reading "
             "through the mapping\n");
@@ -8179,12 +8199,27 @@ static void qwen4_ple_gather_rows_host(
     if (reader && bulk_threads > 0 && rows.size() >= 2048) {
         auto* out = gathered.data();
         const auto type = table.type;
+        const std::uint64_t requests = reader->requests(), hits = reader->hits(),
+                            reads = reader->reads();
         if (!reader->read_bulk(rows.data(), rows.size(), bulk_threads,
                 [&](std::size_t index, const std::uint8_t* raw) {
                     qwen4_ple_decode_row(type, row_width, raw,
                         out + index * row_width);
                 }))
             throw std::runtime_error("native qwen4exp PLE direct read failed");
+        // FLYWEIGHT_PLE_TRACE=1: what a bulk pass read, and what the row
+        // cache served.
+        static const bool trace = [] {
+            const char* setting = std::getenv("FLYWEIGHT_PLE_TRACE");
+            return setting && setting[0] == '1';
+        }();
+        if (trace)
+            std::fprintf(stderr,
+                "[ple] bulk rows=%zu distinct=%llu cached=%llu read=%llu\n",
+                rows.size(),
+                static_cast<unsigned long long>(reader->requests() - requests),
+                static_cast<unsigned long long>(reader->hits() - hits),
+                static_cast<unsigned long long>(reader->reads() - reads));
     } else if (reader) {
         constexpr int kTicket = flyweight::v2::PleReader::kCapacity;
         for (std::size_t first = 0; first < rows.size(); first += kTicket) {
@@ -8207,7 +8242,8 @@ static void qwen4_ple_gather_rows_host(
 
 // The prefetch worker's own reader: the runtime's is a one-ticket device that
 // a decode step of another slot may issue on between two chunks of a prompt.
-// No row cache -- a prompt's rows are read once.
+// It shares the runtime's row cache (PleRowCache locks), so rows a prompt
+// reads serve the next prompt and decode, and theirs serve it.
 static flyweight::v2::PleReader* qwen4_ple_prefetch_reader(
     FlyweightV2QwenRuntime& runtime
 ) {
@@ -8232,7 +8268,7 @@ static flyweight::v2::PleReader* qwen4_ple_prefetch_reader(
     auto reader = std::make_shared<flyweight::v2::PleReader>();
     if (!reader->open(owner->path,
             static_cast<std::uint64_t>(address - owner->data), row_bytes,
-            table.shape[1], 0))
+            table.shape[1], qwen4_ple_row_cache(runtime)))
         return nullptr;
     prefetch.reader = std::move(reader);
     return prefetch.reader.get();
