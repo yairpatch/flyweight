@@ -2819,6 +2819,46 @@ class HTTPServerTests(unittest.TestCase):
         self.assertNotIn("Traceback", errors.getvalue())
         self.assertNotIn("ConnectionAbortedError", errors.getvalue())
 
+    def test_rejected_body_closes_the_connection(self) -> None:
+        # Rejecting a request without reading its body left the bytes on a
+        # kept-alive socket, where they were parsed as the next request line:
+        # every oversized chat logged a 413 followed by a "414 URI Too Long".
+        payload = b'{"messages": "' + b"x" * (2 << 20) + b'"}'
+        cases = [
+            ({"Content-Type": "application/json"}, 413),
+            ({"Content-Type": "text/plain"}, 415),
+        ]
+        for headers, status in cases:
+            with self.subTest(status=status), patch(
+                "flyweight.server.MAX_REQUEST_BYTES", 1 << 20
+            ):
+                raw = socket.create_connection(("127.0.0.1", self.server.server_port))
+                raw.settimeout(5)
+                try:
+                    head = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+                    raw.sendall(
+                        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                        + head.encode()
+                        + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+                    )
+                    # The server answers on the headers alone; the client may
+                    # still be writing the body when it closes.
+                    with contextlib.suppress(OSError):
+                        raw.sendall(payload)
+                    received = b""
+                    with contextlib.suppress(OSError):
+                        while chunk := raw.recv(65536):
+                            received += chunk
+                finally:
+                    raw.close()
+                self.assertTrue(received.startswith(f"HTTP/1.0 {status}".encode())
+                                or received.startswith(f"HTTP/1.1 {status}".encode()),
+                                received[:80])
+                self.assertIn(b"Connection: close", received)
+                self.assertNotIn(b"414", received)
+                if status == 413:
+                    self.assertIn(b"the limit is 1 MiB", received)
+
     def test_chat_ui_static_assets(self) -> None:
         self.connection.request("GET", "/")
         response = self.connection.getresponse()
