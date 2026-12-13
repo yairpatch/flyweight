@@ -21,8 +21,8 @@
 // reads), and even from threads O_DIRECT reads waited 1.4 ms a token against
 // 0.3-0.5 ms buffered (checksummed direct I/O is the slow path there).
 //
-// Rows already fetched are kept in a bounded direct-mapped row cache, since
-// common bigrams recur. On Windows `open` fails and callers keep the mapping
+// Rows already fetched are kept in a bounded direct-mapped row cache
+// (PleRowCache, below), since common bigrams recur. On Windows `open` fails and callers keep the mapping
 // path.
 
 #include <algorithm>
@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -44,6 +45,43 @@
 #endif
 
 namespace flyweight::v2 {
+
+// Rows already fetched, kept across requests: common n-grams recur within a
+// prompt and from one request to the next (an agent re-sends files it has
+// read). Direct-mapped, `rows` slots of `row_bytes`; a slot's tag is its
+// row + 1. Shared by the runtime's reader (decode tickets) and the prompt
+// prefetch worker's, which run on different threads, so every access takes
+// the lock -- once per ticket or per bulk pass, never per row on the hot path
+// of a ticket.
+class PleRowCache {
+public:
+    PleRowCache(std::uint64_t rows, std::uint64_t row_bytes)
+        : rows_(rows), row_bytes_(row_bytes), tags_(rows, 0),
+          bytes_(rows * row_bytes, 0) {}
+
+    std::uint64_t rows() const { return rows_; }
+    std::mutex& mutex() { return mutex_; }
+
+    // Callers hold mutex().
+    const std::uint8_t* find_locked(std::uint64_t row) const {
+        const std::uint64_t at = index(row);
+        return tags_[at] == row + 1 ? &bytes_[at * row_bytes_] : nullptr;
+    }
+    void store_locked(std::uint64_t row, const std::uint8_t* raw) {
+        const std::uint64_t at = index(row);
+        tags_[at] = row + 1;
+        std::memcpy(&bytes_[at * row_bytes_], raw, row_bytes_);
+    }
+
+private:
+    std::uint64_t index(std::uint64_t row) const {
+        return (row * 0x9E3779B97F4A7C15ull >> 20) % rows_;
+    }
+    std::uint64_t rows_, row_bytes_;
+    std::vector<std::uint64_t> tags_;
+    std::vector<std::uint8_t> bytes_;
+    std::mutex mutex_;
+};
 
 class PleReader {
 public:
@@ -58,10 +96,11 @@ public:
     ~PleReader() { close(); }
 
     // `table_offset` is the file offset of row 0 and `rows` the row count;
-    // `cache_rows` sizes the row cache (0 disables it).
+    // `cache` is the row cache, possibly shared with another reader of the
+    // same table (null disables it).
     bool open(const std::string& path, std::uint64_t table_offset,
               std::uint64_t row_bytes, std::uint64_t rows,
-              std::uint64_t cache_rows) {
+              std::shared_ptr<PleRowCache> cache) {
 #if defined(__linux__)
         close();
         if (row_bytes == 0 || row_bytes > kPage) return false;
@@ -80,9 +119,7 @@ public:
         table_offset_ = table_offset;
         row_bytes_ = row_bytes;
         rows_ = rows;
-        cache_rows_ = cache_rows;
-        tags_.assign(cache_rows, 0);
-        cache_.assign(cache_rows * row_bytes, 0);
+        cache_ = cache && cache->rows() ? std::move(cache) : nullptr;
         raw_.assign(kCapacity * row_bytes, 0);
         stop_ = false;
         for (int index = 0; index < kThreads; ++index)
@@ -103,7 +140,7 @@ public:
         return true;
 #else
         (void)path; (void)table_offset; (void)row_bytes; (void)rows;
-        (void)cache_rows;
+        (void)cache;
         return false;
 #endif
     }
@@ -136,6 +173,8 @@ public:
         if (count > kCapacity) count = kCapacity;
         count_ = count;
         int blocks = 0;
+        std::unique_lock<std::mutex> cache_lock;
+        if (cache_) cache_lock = std::unique_lock<std::mutex>(cache_->mutex());
         for (int index = 0; index < count; ++index) {
             const std::uint64_t row = rows[index];
             ++requests_;
@@ -146,11 +185,9 @@ public:
                 std::memset(&raw_[index * row_bytes_], 0, row_bytes_);
                 continue;
             }
-            if (cache_rows_) {
-                const std::uint64_t at = cache_index(row);
-                if (tags_[at] == row + 1) {
-                    std::memcpy(&raw_[index * row_bytes_],
-                                &cache_[at * row_bytes_], row_bytes_);
+            if (cache_) {
+                if (const std::uint8_t* hit = cache_->find_locked(row)) {
+                    std::memcpy(&raw_[index * row_bytes_], hit, row_bytes_);
                     ++hits_;
                     continue;
                 }
@@ -175,6 +212,7 @@ public:
             want.slot = slot;
             want.within = offset - start;
         }
+        if (cache_lock.owns_lock()) cache_lock.unlock();
         reads_ += static_cast<std::uint64_t>(blocks);
         {
             std::lock_guard<std::mutex> guard(mutex_);
@@ -200,18 +238,17 @@ public:
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - started).count());
         if (failed_) return false;
+        std::unique_lock<std::mutex> cache_lock;
+        if (cache_) cache_lock = std::unique_lock<std::mutex>(cache_->mutex());
         for (int index = 0; index < count_; ++index) {
             const Want& want = wants_[index];
             if (want.slot < 0) continue;
             const std::uint8_t* source = pages_
                 + static_cast<std::uint64_t>(want.slot) * 2 * kPage + want.within;
             std::memcpy(&raw_[index * row_bytes_], source, row_bytes_);
-            if (cache_rows_) {
-                const std::uint64_t at = cache_index(want.row);
-                tags_[at] = want.row + 1;
-                std::memcpy(&cache_[at * row_bytes_], source, row_bytes_);
-            }
+            if (cache_) cache_->store_locked(want.row, source);
         }
+        if (cache_lock.owns_lock()) cache_lock.unlock();
         // Collected once: a repeat collect must not recache stale pages.
         for (int index = 0; index < count_; ++index) wants_[index].slot = -1;
         return true;
@@ -227,8 +264,10 @@ public:
     // take the pool's lock per page, which is right for a decode token's 16
     // rows and slow for a 4096-token chunk's 65K; here each thread walks its
     // own run of the rows sorted by table position, so a row the chunk repeats
-    // is read once and the drive sees `threads` reads in flight. Independent
-    // of the ticket state and of the row cache. False if any read failed.
+    // is read once and the drive sees `threads` reads in flight. Rows the
+    // cache holds are served from it first, and every row read is stored, so
+    // the next prompt finds them. Independent of the ticket state. False if
+    // any read failed.
     template <typename Sink>
     bool read_bulk(const std::uint64_t* rows, std::size_t count, int threads,
                    Sink&& sink) {
@@ -242,9 +281,38 @@ public:
             [&](std::uint32_t left, std::uint32_t right) {
                 return rows[left] < rows[right];
             });
+        // Hits first, under one lock: a hit's entries are sunk here and
+        // dropped from `order`, so the threads below see only misses.
+        std::uint64_t hit_rows = 0, distinct = 0;
+        for (std::size_t at = 0; at < count; ++at)
+            if (at == 0 || rows[order[at]] != rows[order[at - 1]]) ++distinct;
+        if (cache_) {
+            std::lock_guard<std::mutex> guard(cache_->mutex());
+            std::size_t kept = 0;
+            for (std::size_t at = 0; at < count;) {
+                const std::uint64_t row = rows[order[at]];
+                std::size_t end = at + 1;
+                while (end < count && rows[order[end]] == row) ++end;
+                const std::uint8_t* hit = row < rows_ ? cache_->find_locked(row) : nullptr;
+                if (hit) {
+                    ++hit_rows;
+                    for (std::size_t k = at; k < end; ++k)
+                        sink(static_cast<std::size_t>(order[k]), hit);
+                } else {
+                    for (std::size_t k = at; k < end; ++k) order[kept++] = order[k];
+                }
+                at = end;
+            }
+            order.resize(kept);
+            count = kept;
+        }
+        requests_ += distinct;
+        hits_ += hit_rows;
+        if (count == 0) return true;
         threads = std::max(1, std::min<int>(threads,
             static_cast<int>(count / 64 + 1)));
         std::atomic<std::size_t> next{0};
+        std::atomic<std::uint64_t> reads{0};
         std::atomic<bool> failed{false};
         constexpr std::size_t kRun = 64;
         auto body = [&] {
@@ -276,6 +344,11 @@ public:
                             (offset + row_bytes_ + kPage - 1) / kPage * kPage;
                         (void)posix_fadvise(fd_, static_cast<off_t>(start),
                             static_cast<off_t>(stop - start), POSIX_FADV_DONTNEED);
+                        reads.fetch_add(1, std::memory_order_relaxed);
+                        if (cache_) {
+                            std::lock_guard<std::mutex> guard(cache_->mutex());
+                            cache_->store_locked(row, raw);
+                        }
                     }
                     // Past `end` too: the rest of a straddling run is ours.
                     while (at < count && rows[order[at]] == row) {
@@ -291,6 +364,7 @@ public:
         for (int index = 1; index < threads; ++index) pool.emplace_back(body);
         body();
         for (auto& thread : pool) thread.join();
+        reads_ += reads.load();
         {
             std::lock_guard<std::mutex> guard(mutex_);
             last_issue_ = last_io_ = std::chrono::steady_clock::now();
@@ -315,10 +389,6 @@ private:
     struct Block {
         std::uint64_t start = 0, bytes = 0;
     };
-
-    std::uint64_t cache_index(std::uint64_t row) const {
-        return (row * 0x9E3779B97F4A7C15ull >> 20) % cache_rows_;
-    }
 
     void drain() {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -420,9 +490,9 @@ private:
     Want wants_[kCapacity]{};
     Block blocks_[kCapacity]{};
     int count_ = 0;
-    std::uint64_t table_offset_ = 0, row_bytes_ = 0, rows_ = 0, cache_rows_ = 0;
-    std::vector<std::uint64_t> tags_;
-    std::vector<std::uint8_t> cache_, raw_;
+    std::uint64_t table_offset_ = 0, row_bytes_ = 0, rows_ = 0;
+    std::shared_ptr<PleRowCache> cache_;
+    std::vector<std::uint8_t> raw_;
     std::uint64_t requests_ = 0, hits_ = 0, reads_ = 0, wait_ns_ = 0;
 
     std::mutex mutex_;
