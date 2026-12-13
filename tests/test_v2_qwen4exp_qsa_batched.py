@@ -57,7 +57,9 @@ class Qwen4ExpQsaBatchedTest(unittest.TestCase):
 
     def _run(self, path: Path, backend: str, mode: str,
              batched: bool = True,
-             host_select: bool = False) -> tuple[list[int], str]:
+             host_select: bool = False,
+             cache_type: str = "q8_0",
+             qsa: str | None = "1") -> tuple[list[int], str]:
         """`generate`: chunked rows prefill, then decode. `decode`: the whole
         prompt token by token, then the same continuation."""
         script = f"""
@@ -65,8 +67,8 @@ import json, sys
 from flyweight.v2 import V2Model
 V2Model.select_backend({backend!r})
 with V2Model(sys.argv[1]) as model:
-    with model.native_qwen_runtime(context_limit=256, cache_type_k="q8_0",
-                                   cache_type_v="q8_0") as runtime:
+    with model.native_qwen_runtime(context_limit=256, cache_type_k={cache_type!r},
+                                   cache_type_v={cache_type!r}) as runtime:
         runtime.prepare()
         if {mode!r} == "generate":
             out = []
@@ -79,10 +81,13 @@ with V2Model(sys.argv[1]) as model:
 print(json.dumps(out))
 """
         environment = dict(
-            os.environ, FLYWEIGHT_QSA="1", FLYWEIGHT_QSA_TRACE="1",
+            os.environ, FLYWEIGHT_QSA_TRACE="1",
             FLYWEIGHT_PREFILL_ROWS="16",
             FLYWEIGHT_QSA_BATCHED="1" if batched else "0",
             FLYWEIGHT_QSA_HOST_SELECT="1" if host_select else "0")
+        environment.pop("FLYWEIGHT_QSA", None)
+        if qsa is not None:
+            environment["FLYWEIGHT_QSA"] = qsa
         result = subprocess.run(
             [sys.executable, "-c", script, str(path)], env=environment,
             capture_output=True, text=True, timeout=600,
@@ -117,6 +122,28 @@ print(json.dumps(out))
                     host, _ = self._run(path, backend, "decode", host_select=True)
                     self.assertEqual(len(device), CONTINUATION)
                     self.assertEqual(device, host)
+
+    def test_default_runs_qsa_only_on_a_q8_0_cache(self) -> None:
+        """Unset, FLYWEIGHT_QSA turns QSA on only where its fast kernels run.
+        On the default f16 cache it fell to the per-row loop, and a 14K-token
+        prompt read 7x slower than dense, so f16 now runs those layers dense:
+        the same tokens as FLYWEIGHT_QSA=0, and not those of forced QSA."""
+        path = self.paths["group8"]
+        for backend in self.backends:
+            with self.subTest(backend=backend):
+                _, q8_trace = self._run(path, backend, "generate", qsa=None)
+                self.assertIn(TRACE, q8_trace)
+                f16_default, f16_trace = self._run(
+                    path, backend, "generate", cache_type="f16", qsa=None)
+                self.assertNotIn(TRACE, f16_trace)
+                f16_dense, _ = self._run(
+                    path, backend, "generate", cache_type="f16", qsa="0")
+                f16_forced, _ = self._run(
+                    path, backend, "generate", cache_type="f16", qsa="1")
+                self.assertEqual(f16_default, f16_dense)
+                # Guards the comparison: selection must change the output,
+                # or "same as dense" says nothing about QSA being off.
+                self.assertNotEqual(f16_forced, f16_dense)
 
 
 if __name__ == "__main__":

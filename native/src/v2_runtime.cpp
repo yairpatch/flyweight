@@ -4070,7 +4070,9 @@ void build_qwen4exp_plan(FlyweightV2QwenRuntime& runtime) {
             // every requirement of the indexer has to be settled HERE or those
             // four sites drift apart. A file that names a ratio but omits any
             // of the three indexer scalars keeps the layer dense.
-            // QSA is on unless FLYWEIGHT_QSA=0. It is the attention the model
+            // QSA is on unless FLYWEIGHT_QSA=0 (and, unforced, only with a
+            // q8_0 cache: see the runtime-options gate, which clears this
+            // ratio again once the cache type is resolved). It is the attention the model
             // was trained with above 2048 tokens, so dense past that is an
             // approximation, and it is now also the faster one: selection runs
             // on the device and attention on the tensor cores over the selected
@@ -21355,11 +21357,19 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         runtime->fused_attention=fused[0]!='0'; // legacy name
     if(const char*fused=std::getenv("FLYWEIGHT_FUSED_MOE_GATE_UP"))
         runtime->fused_moe_gate_up=fused[0]!='0';
-    // On unless FLYWEIGHT_QSA=0; see the plan-builder gate. Both sites must
-    // agree, or the arena is reserved for selection that never runs (or vice
-    // versa).
+    // FLYWEIGHT_QSA=0 turns QSA off and =1 forces it on. Unset, it is on only
+    // where its fast kernels run: the batched prefill and the tensor-core
+    // decode both read a q8_0 cache. Any other cache type fell to the per-row
+    // host loop, and a 14K-token prompt on the default f16 cache read at
+    // 336 tok/s against ~2,500 dense (RTX 5070 Ti Laptop, Qwen4-35B-A3B).
+    // The cache type is resolved only now (after the plan builder's gate), so
+    // an off decision clears `qsa_ratio` here, before the arena reservation
+    // below reads it: a layer without a ratio holds no QSA state at all.
     const char*qsa_setting=std::getenv("FLYWEIGHT_QSA");
-    runtime->qsa_enabled=!(qsa_setting&&qsa_setting[0]=='0');
+    const bool qsa_kernels=runtime->options.cache_type_k==3&&runtime->options.cache_type_v==3;
+    runtime->qsa_enabled=qsa_setting&&qsa_setting[0]?qsa_setting[0]!='0':qsa_kernels;
+    if(!runtime->qsa_enabled)
+        for(auto&layer:runtime->layers)layer.qsa_ratio=0;
     if(const char*strict=std::getenv("FLYWEIGHT_EXPERT_CACHE_STRICT_ADMISSION"))
         runtime->strict_cache_admission=strict[0]!='0';
     // FLYWEIGHT_MTP_PROFILE reuses the prefill profiling events to split MTP
