@@ -4503,7 +4503,25 @@ R"FLYWEIGHT_CUDA(            kinv[t] = rsqrtf(key_square + 1.0e-6f);
 // Pass 2: invert (I + A) and apply it to the two right-hand sides, producing
 // Wm (64 x 128, against the state) and U (64 x 128, the state-free part of
 // Omega).  Grid (chunks, value_heads), block 256.
-extern "C" __global__
+//
+// The substitution gives each of the first 64 threads one column of
+// T = (I + A)^-1 (columns are independent) and unrolls it whole, so the column
+// lives in registers and the block needs no barrier per row. A block barrier
+// per row (128 of them) made the earlier one-row-at-a-time form about half of
+// this kernel. Each column runs the same sequence as that form did -- sum
+// starts at the identity entry, then sum -= A[i][m] * T[m][j] for every m < i,
+// zero terms included -- so T is bit-identical. Rows past `valid` keep A's
+// entries, which the old form also left unsubstituted.
+//
+// The apply walks four passes (two sides x two 64-column halves). Each thread
+// holds a 4 x 4 output tile; m ascends from 0 and stops at the tile's last row
+// (T is lower triangular), the order the old per-element loop summed in. A
+// pass's global reads are issued into registers before the previous pass
+// computes, and the first pass's reads are in flight across the substitution.
+#define DELTA_SOLVE_PAD (DELTA_CHUNK + 1)
+// The bound holds the kernel to 128 registers: at 130 an SM fits one block,
+// not two.
+extern "C" __global__ __launch_bounds__(256, 2)
 void qwen_delta_wy_solve(
     const float* convolved, const float* attn, const float* g_cumsum,
     const float* beta_in, const float* kinv_in, float* w_rows, float* u_rows,
@@ -4520,70 +4538,111 @@ void qwen_delta_wy_solve(
     const long long stride = (long long)(total_key * 2 + value_heads * DELTA_DIM);
     const int tid = threadIdx.x;
 
-    __shared__ float tri[DELTA_CHUNK][DELTA_CHUNK];   // A, overwritten by T
-    __shared__ float slab[DELTA_CHUNK][DELTA_CHUNK];  // staged right-hand side
+    __shared__ float tri[DELTA_CHUNK * DELTA_SOLVE_PAD];   // A, then each staged right-hand side
+    __shared__ float inverse[DELTA_CHUNK * DELTA_SOLVE_PAD];   // T, row-major
     __shared__ float kinv[DELTA_CHUNK];
+    __shared__ float betas[DELTA_CHUNK];
+    __shared__ float decays[DELTA_CHUNK];
 
     const long long mat = ((long long)chunk * value_heads + head)
         * (DELTA_CHUNK * DELTA_CHUNK);
-    for (int index = tid; index < DELTA_CHUNK * DELTA_CHUNK; index += blockDim.x)
-        tri[index / DELTA_CHUNK][index % DELTA_CHUNK] = attn[mat + index];
-    if (tid < valid)
-        kinv[tid] = kinv_in[(long long)(base + tid) * value_heads + head];
+    for (int index = tid; index < DELTA_CHUNK * DELTA_CHUNK; index += 256)
+        tri[(index / DELTA_CHUNK) * DELTA_SOLVE_PAD + index % DELTA_CHUNK] = attn[mat + index];
+    if (tid < DELTA_CHUNK) {
+        float k = 0.0f, b = 0.0f, e = 0.0f;
+        if (tid < valid) {
+            const long long scalar = (long long)(base + tid) * value_heads + head;
+            k = kinv_in[scalar];
+            b = beta_in[scalar];
+            e = expf(g_cumsum[scalar]);
+        }
+        kinv[tid] = k;
+        betas[tid] = b;
+        decays[tid] = e;
+    }
     __syncthreads();
 
-    // Forward substitution, one row at a time and in place. Row i reads A[i][m]
-    // before it is overwritten, and rows m < i already hold T. Every thread
-    // reaches both barriers so the row swap is ordered block-wide.
-    for (int i = 0; i < valid; ++i) {
-        float sum = 0.0f;
-        if (tid < DELTA_CHUNK) {
-            sum = (tid == i) ? 1.0f : 0.0f;
-            for (int m = 0; m < i; ++m) sum -= tri[i][m] * tri[m][tid];
+    // 64 rows x 64 columns per pass, 16 values a thread.
+    float staged[16];
+    const auto load_pass = [&](const int pass) {
+        const int side = pass >> 1, slab_base = (pass & 1) * DELTA_CHUNK;
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const int index = tid + k * 256;
+            const int m = index / DELTA_CHUNK, d = index % DELTA_CHUNK;
+            float value = 0.0f;
+            if (m < valid) {
+                const float* row = convolved + (long long)(base + m) * stride;
+                value = side == 0
+                    ? row[total_key + key_off + slab_base + d]
+                    : row[total_key * 2 + head * DELTA_DIM + slab_base + d];
+            }
+            staged[k] = value;
         }
-        __syncthreads();
-        if (tid < DELTA_CHUNK) tri[i][tid] = sum;
-        __syncthreads();
+    };
+    load_pass(0);
+    if (tid < DELTA_CHUNK) {
+        const int j = tid;
+        float column[DELTA_CHUNK];
+        #pragma unroll
+        for (int i = 0; i < DELTA_CHUNK; ++i) {
+            float sum = (i == j) ? 1.0f : 0.0f;
+            #pragma unroll
+            for (int m = 0; m < i; ++m) sum -= tri[i * DELTA_SOLVE_PAD + m] * column[m];
+            column[i] = i < valid ? sum : tri[i * DELTA_SOLVE_PAD + j];
+        }
+        #pragma unroll
+        for (int i = 0; i < DELTA_CHUNK; ++i) inverse[i * DELTA_SOLVE_PAD + j] = column[i];
     }
+    __syncthreads();
 
-    // Apply T to both right-hand sides, 64 columns at a time.
     //   Wm[i][d] = sum_m T[i][m] * exp(G_m) * beta_m * kn_m[d]
     //   U[i][d]  = sum_m T[i][m] * beta_m * v_m[d]
-    for (int side = 0; side < 2; ++side) {
-        for (int slab_base = 0; slab_base < DELTA_DIM; slab_base += DELTA_CHUNK) {
-            for (int index = tid; index < DELTA_CHUNK * DELTA_CHUNK; index += blockDim.x) {
-                const int m = index / DELTA_CHUNK, d = index % DELTA_CHUNK;
-                float value = 0.0f;
-                if (m < valid) {
-                    const long long scalar = (long long)(base + m) * value_heads + head;
-                    const float* row = convolved + (long long)(base + m) * stride;
-                    const float beta = beta_in[scalar];
-                    if (side == 0) {
-                        value = row[total_key + key_off + slab_base + d] * kinv[m]
-                            * beta * expf(g_cumsum[scalar]);
-                    } else {
-                        value = row[total_key * 2 + head * DELTA_DIM + slab_base + d] * beta;
-                    }
-                }
-                slab[m][d] = value;
-            }
-            __syncthreads();
-            for (int index = tid; index < DELTA_CHUNK * DELTA_CHUNK; index += blockDim.x) {
-                const int i = index / DELTA_CHUNK, d = index % DELTA_CHUNK;
-                float sum = 0.0f;
-                if (i < valid)
-                    for (int m = 0; m <= i; ++m) sum += tri[i][m] * slab[m][d];
-                if (i < valid) {
-                    float* target = side == 0 ? w_rows : u_rows;
-                    target[((long long)(base + i) * value_heads + head) * DELTA_DIM
-                           + slab_base + d] = sum;
-                }
-            }
-            __syncthreads();
+    const int i0 = (tid >> 4) * 4, d0 = (tid & 15) * 4;
+    const int m_end = i0 + 4 < valid ? i0 + 4 : valid;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int side = pass >> 1, slab_base = (pass & 1) * DELTA_CHUNK;
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const int index = tid + k * 256;
+            const int m = index / DELTA_CHUNK, d = index % DELTA_CHUNK;
+            float value = 0.0f;
+            if (m < valid)
+                value = side == 0 ? staged[k] * kinv[m] * betas[m] * decays[m]
+                                  : staged[k] * betas[m];
+            tri[m * DELTA_SOLVE_PAD + d] = value;
         }
+        __syncthreads();
+        if (pass < 3) load_pass(pass + 1);
+        float acc[4][4] = {};
+        for (int m = 0; m < m_end; ++m) {
+            float t[4], s[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) t[r] = inverse[(i0 + r) * DELTA_SOLVE_PAD + m];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) s[c] = tri[m * DELTA_SOLVE_PAD + d0 + c];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                if (m <= i0 + r)
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) acc[r][c] += t[r] * s[c];
+        }
+        float* target = side == 0 ? w_rows : u_rows;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = i0 + r;
+            if (i < valid)
+                #pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    target[((long long)(base + i) * value_heads + head) * DELTA_DIM
+                           + slab_base + d0 + c] = acc[r][c];
+        }
+        __syncthreads();
     }
 }
 
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // Pass 3: the only serial part. Walks chunks in order, carrying the state, and
 // emits the un-normalized core outputs. The value dimension is independent
 // across the whole recurrence, so the grid splits it into tiles and each block
@@ -4593,14 +4652,26 @@ void qwen_delta_wy_solve(
 
 // Every stage issues all of its global reads before its first shared store
 // (the t* register arrays): a staging loop that read and stored one value at
-// a time made each warp wait on memory once per value -- 112 waits a chunk --
-// and the recurrence is latency-bound, so that was a third of the pass
-// (70 -> 46 us a chunk). A row past `valid` reads the last valid row instead
-// and stores zero. The block size is a compile-time constant for the same
-// reason: the staging trip counts must be known to unroll.
+// a time made each warp wait on memory once per value, and the recurrence is
+// latency-bound. A row past `valid` reads the last valid row instead and
+// stores zero. The block size is a compile-time constant so the staging trip
+// counts unroll.
+//
+// Shared memory is kept under a third of an SM (29 KB): at 41 KB only two
+// blocks fit, and a Qwen4 layer's 128 blocks ran in two waves on a 46-SM part.
+// Every staged operand is laid out [depth][row] at a pitch of
+// DELTA_STATE_PITCH floats, a multiple of 4, so a thread's four rows are one
+// 16-byte shared load; reading them one float at a time made the pass bound on
+// shared-load issue (10 loads per 16 FMAs). The buffers are float4 arrays for
+// the alignment that needs, on the host backend too. The Q slab borrows omega's
+// space, which is free until the slabs are done. Each output still sums in the
+// same order as before (m, then j, ascending), so results are bit-identical.
+// The launch bound keeps registers at 85 or fewer, which three blocks need.
 #define DELTA_STATE_THREADS 256
+#define DELTA_STATE_DEPTH 16
+#define DELTA_STATE_PITCH 68
 
-extern "C" __global__
+extern "C" __global__ __launch_bounds__(DELTA_STATE_THREADS, 3)
 void qwen_delta_state_pass(
     const float* convolved, const float* pmat, const float* g_cumsum,
     const float* qinv_in, const float* kinv_in,
@@ -4615,16 +4686,18 @@ void qwen_delta_state_pass(
     const long long stride = (long long)(total_key * 2 + value_heads * DELTA_DIM);
     const int tid = threadIdx.x;
     const int chunks = (rows + DELTA_CHUNK - 1) / DELTA_CHUNK;
-    __shared__ float carried[DELTA_DIM][DELTA_TILE];
-    __shared__ float omega[DELTA_CHUNK][DELTA_TILE];
-    __shared__ float scratch[DELTA_CHUNK * (DELTA_CHUNK + 1)];
-    __shared__ float qscale[DELTA_CHUNK];
-    __shared__ float kscale[DELTA_CHUNK];
+    __shared__ float4 carried4[DELTA_DIM * DELTA_TILE / 4];
+    __shared__ float4 omega4[DELTA_CHUNK * DELTA_TILE / 4];
+    __shared__ float4 scratch4[(DELTA_STATE_DEPTH * DELTA_STATE_PITCH + 2 * DELTA_CHUNK) / 4];
+    float* const carried = reinterpret_cast<float*>(carried4);   // [DELTA_DIM][DELTA_TILE]
+    float* const omega = reinterpret_cast<float*>(omega4);       // [DELTA_CHUNK][DELTA_TILE]
+    float* const scratch = reinterpret_cast<float*>(scratch4);   // [depth][pitch]
+    float* const qslab = omega;
+    float* const qscale = scratch + DELTA_STATE_DEPTH * DELTA_STATE_PITCH;
+    float* const kscale = qscale + DELTA_CHUNK;
     const int col = (tid & 15) * 2;
-    const int band = tid >> 4;
-    const int row4 = band * 4;
-    enum { kSlabN = DELTA_SLAB * DELTA_CHUNK / DELTA_STATE_THREADS,
-           kMatN = DELTA_CHUNK * DELTA_CHUNK / DELTA_STATE_THREADS,
+    const int row4 = (tid >> 4) * 4;
+    enum { kStageN = DELTA_STATE_DEPTH * DELTA_CHUNK / DELTA_STATE_THREADS,
            kCarN = DELTA_DIM * DELTA_TILE / DELTA_STATE_THREADS };
     {
         float t[kCarN];
@@ -4635,10 +4708,7 @@ void qwen_delta_state_pass(
             t[k] = state[((long long)head * DELTA_DIM + m) * DELTA_DIM + tile + d];
         }
         #pragma unroll
-        for (int k = 0; k < kCarN; ++k) {
-            const int index = tid + k * DELTA_STATE_THREADS;
-            carried[index / DELTA_TILE][index % DELTA_TILE] = t[k];
-        }
+        for (int k = 0; k < kCarN; ++k) carried[tid + k * DELTA_STATE_THREADS] = t[k];
     }
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int base = chunk * DELTA_CHUNK;
@@ -4647,45 +4717,53 @@ void qwen_delta_state_pass(
             * (DELTA_CHUNK * DELTA_CHUNK);
         const float g_last =
             g_cumsum[(long long)(base + valid - 1) * value_heads + head];
-        if (tid < valid) {
-            const long long scalar = (long long)(base + tid) * value_heads + head;
-            const float g = g_cumsum[scalar];
-            qscale[tid] = qinv_in[scalar] * expf(g);
-            kscale[tid] = kinv_in[scalar] * expf(g_last - g);
+        __syncthreads();   // the previous chunk is done with omega, carried and kscale
+        if (tid < DELTA_CHUNK) {
+            float qs = 0.0f, ks = 0.0f;
+            if (tid < valid) {
+                const long long scalar = (long long)(base + tid) * value_heads + head;
+                const float g = g_cumsum[scalar];
+                qs = qinv_in[scalar] * expf(g);
+                ks = kinv_in[scalar] * expf(g_last - g);
+            }
+            qscale[tid] = qs;
+            kscale[tid] = ks;
         }
         __syncthreads();
+        // omega_acc = W S and core_acc = (q * qscale) S, DELTA_STATE_DEPTH
+        // state rows at a time.
         float omega_acc[4][2] = {}, core_acc[4][2] = {};
-        for (int slab = 0; slab < DELTA_DIM; slab += DELTA_SLAB) {
-            float tw[kSlabN], tq[kSlabN];
+        for (int slab = 0; slab < DELTA_DIM; slab += DELTA_STATE_DEPTH) {
+            float tw[kStageN], tq[kStageN];
             #pragma unroll
-            for (int k = 0; k < kSlabN; ++k) {
+            for (int k = 0; k < kStageN; ++k) {
                 const int index = tid + k * DELTA_STATE_THREADS;
-                const int i = index / DELTA_SLAB, m = index % DELTA_SLAB;
+                const int i = index / DELTA_STATE_DEPTH, m = index % DELTA_STATE_DEPTH;
                 const int ic = i < valid ? i : valid - 1;
                 tw[k] = w_rows[((long long)(base + ic) * value_heads + head) * DELTA_DIM
                                + slab + m];
                 tq[k] = convolved[(long long)(base + ic) * stride + key_off + slab + m];
             }
             #pragma unroll
-            for (int k = 0; k < kSlabN; ++k) {
+            for (int k = 0; k < kStageN; ++k) {
                 const int index = tid + k * DELTA_STATE_THREADS;
-                const int i = index / DELTA_SLAB, m = index % DELTA_SLAB;
+                const int i = index / DELTA_STATE_DEPTH, m = index % DELTA_STATE_DEPTH;
                 const bool live = i < valid;
-                scratch[m * (DELTA_CHUNK + 1) + i] = live ? tw[k] : 0.0f;
-                scratch[DELTA_SLAB * (DELTA_CHUNK + 1) + m * (DELTA_CHUNK + 1) + i] =
-                    live ? tq[k] * qscale[i] : 0.0f;
+                scratch[m * DELTA_STATE_PITCH + i] = live ? tw[k] : 0.0f;
+                qslab[m * DELTA_STATE_PITCH + i] = live ? tq[k] * qscale[i] : 0.0f;
             }
             __syncthreads();
-            for (int m = 0; m < DELTA_SLAB; ++m) {
-                float state_column[2], w_row[4], q_row[4];
-                #pragma unroll
-                for (int c = 0; c < 2; ++c) state_column[c] = carried[slab + m][col + c];
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    w_row[r] = scratch[m * (DELTA_CHUNK + 1) + row4 + r];
-                    q_row[r] = scratch[DELTA_SLAB * (DELTA_CHUNK + 1)
-                                       + m * (DELTA_CHUNK + 1) + row4 + r];
-                }
+            #pragma unroll 4
+            for (int m = 0; m < DELTA_STATE_DEPTH; ++m) {
+                const float2 s = *reinterpret_cast<const float2*>(
+                    carried + (slab + m) * DELTA_TILE + col);
+                const float4 w = *reinterpret_cast<const float4*>(
+                    scratch + m * DELTA_STATE_PITCH + row4);
+                const float4 q = *reinterpret_cast<const float4*>(
+                    qslab + m * DELTA_STATE_PITCH + row4);
+                const float w_row[4] = {w.x, w.y, w.z, w.w};
+                const float q_row[4] = {q.x, q.y, q.z, q.w};
+                const float state_column[2] = {s.x, s.y};
                 #pragma unroll
                 for (int r = 0; r < 4; ++r)
                     #pragma unroll
@@ -4696,45 +4774,49 @@ void qwen_delta_state_pass(
             }
             __syncthreads();
         }
-)FLYWEIGHT_CUDA"
-R"FLYWEIGHT_CUDA(        {
-            float tu[4][2], tp[kMatN];
+        // omega = U - W S
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = row4 + r;
+            const int ic = i < valid ? i : valid - 1;
             #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const int i = row4 + r;
-                const int ic = i < valid ? i : valid - 1;
-                #pragma unroll
-                for (int c = 0; c < 2; ++c)
-                    tu[r][c] = u_rows[((long long)(base + ic) * value_heads + head) * DELTA_DIM
-                                      + tile + col + c];
-            }
-            #pragma unroll
-            for (int k = 0; k < kMatN; ++k) tp[k] = pmat[mat + tid + k * DELTA_STATE_THREADS];
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const int i = row4 + r;
-                #pragma unroll
-                for (int c = 0; c < 2; ++c)
-                    omega[i][col + c] = i < valid ? tu[r][c] - omega_acc[r][c] : 0.0f;
-            }
-            #pragma unroll
-            for (int k = 0; k < kMatN; ++k) {
-                const int index = tid + k * DELTA_STATE_THREADS;
-                scratch[(index / DELTA_CHUNK) * (DELTA_CHUNK + 1) + index % DELTA_CHUNK] = tp[k];
+            for (int c = 0; c < 2; ++c) {
+                const float u = u_rows[((long long)(base + ic) * value_heads + head) * DELTA_DIM
+                                       + tile + col + c];
+                omega[i * DELTA_TILE + col + c] = i < valid ? u - omega_acc[r][c] : 0.0f;
             }
         }
-        __syncthreads();
-        for (int j = 0; j < DELTA_CHUNK; ++j) {
-            float omega_column[2], p_row[4];
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(        // core += P omega, P staged [j][i] DELTA_STATE_DEPTH columns at a time.
+        for (int js = 0; js < DELTA_CHUNK; js += DELTA_STATE_DEPTH) {
+            float tp[kStageN];
             #pragma unroll
-            for (int c = 0; c < 2; ++c) omega_column[c] = omega[j][col + c];
+            for (int k = 0; k < kStageN; ++k) {
+                const int index = tid + k * DELTA_STATE_THREADS;
+                tp[k] = pmat[mat + (index / DELTA_STATE_DEPTH) * DELTA_CHUNK
+                             + js + index % DELTA_STATE_DEPTH];
+            }
             #pragma unroll
-            for (int r = 0; r < 4; ++r)
-                p_row[r] = scratch[(row4 + r) * (DELTA_CHUNK + 1) + j];
-            #pragma unroll
-            for (int r = 0; r < 4; ++r)
+            for (int k = 0; k < kStageN; ++k) {
+                const int index = tid + k * DELTA_STATE_THREADS;
+                scratch[(index % DELTA_STATE_DEPTH) * DELTA_STATE_PITCH
+                        + index / DELTA_STATE_DEPTH] = tp[k];
+            }
+            __syncthreads();
+            #pragma unroll 4
+            for (int jj = 0; jj < DELTA_STATE_DEPTH; ++jj) {
+                const float2 o = *reinterpret_cast<const float2*>(
+                    omega + (js + jj) * DELTA_TILE + col);
+                const float4 p = *reinterpret_cast<const float4*>(
+                    scratch + jj * DELTA_STATE_PITCH + row4);
+                const float p_row[4] = {p.x, p.y, p.z, p.w};
+                const float omega_column[2] = {o.x, o.y};
                 #pragma unroll
-                for (int c = 0; c < 2; ++c) core_acc[r][c] += p_row[r] * omega_column[c];
+                for (int r = 0; r < 4; ++r)
+                    #pragma unroll
+                    for (int c = 0; c < 2; ++c) core_acc[r][c] += p_row[r] * omega_column[c];
+            }
+            __syncthreads();
         }
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -4745,53 +4827,60 @@ R"FLYWEIGHT_CUDA(        {
                 core[((long long)(base + i) * value_heads + head) * DELTA_DIM
                      + tile + col + c] = core_acc[r][c];
         }
-        __syncthreads();
+        // S = exp(G_last) S + Ktilde^T omega, in two 64-row halves; K staged
+        // [j][m] DELTA_STATE_DEPTH tokens at a time.
         const float closing = expf(g_last);
         for (int half = 0; half < 2; ++half) {
             const int m_base = half * DELTA_CHUNK;
-            float tk[kMatN];
-            #pragma unroll
-            for (int k = 0; k < kMatN; ++k) {
-                const int index = tid + k * DELTA_STATE_THREADS;
-                const int j = index / DELTA_CHUNK, m = index % DELTA_CHUNK;
-                const int jc = j < valid ? j : valid - 1;
-                tk[k] = convolved[(long long)(base + jc) * stride + total_key + key_off
-                                  + m_base + m];
-            }
-            #pragma unroll
-            for (int k = 0; k < kMatN; ++k) {
-                const int index = tid + k * DELTA_STATE_THREADS;
-                const int j = index / DELTA_CHUNK, m = index % DELTA_CHUNK;
-                scratch[j * (DELTA_CHUNK + 1) + m] = j < valid ? tk[k] * kscale[j] : 0.0f;
-            }
-            __syncthreads();
             float acc[4][2] = {};
-            for (int j = 0; j < DELTA_CHUNK; ++j) {
-                float omega_column[2], k_row[4];
+            for (int js = 0; js < DELTA_CHUNK; js += DELTA_STATE_DEPTH) {
+                float tk[kStageN];
                 #pragma unroll
-                for (int c = 0; c < 2; ++c) omega_column[c] = omega[j][col + c];
+                for (int k = 0; k < kStageN; ++k) {
+                    const int index = tid + k * DELTA_STATE_THREADS;
+                    const int j = js + index / DELTA_CHUNK, m = index % DELTA_CHUNK;
+                    const int jc = j < valid ? j : valid - 1;
+                    tk[k] = convolved[(long long)(base + jc) * stride + total_key + key_off
+                                      + m_base + m];
+                }
                 #pragma unroll
-                for (int r = 0; r < 4; ++r)
-                    k_row[r] = scratch[j * (DELTA_CHUNK + 1) + row4 + r];
-                #pragma unroll
-                for (int r = 0; r < 4; ++r)
+                for (int k = 0; k < kStageN; ++k) {
+                    const int index = tid + k * DELTA_STATE_THREADS;
+                    const int jj = index / DELTA_CHUNK, m = index % DELTA_CHUNK;
+                    scratch[jj * DELTA_STATE_PITCH + m] =
+                        js + jj < valid ? tk[k] * kscale[js + jj] : 0.0f;
+                }
+                __syncthreads();
+                #pragma unroll 4
+                for (int jj = 0; jj < DELTA_STATE_DEPTH; ++jj) {
+                    const float2 o = *reinterpret_cast<const float2*>(
+                        omega + (js + jj) * DELTA_TILE + col);
+                    const float4 kv = *reinterpret_cast<const float4*>(
+                        scratch + jj * DELTA_STATE_PITCH + row4);
+                    const float k_row[4] = {kv.x, kv.y, kv.z, kv.w};
+                    const float omega_column[2] = {o.x, o.y};
                     #pragma unroll
-                    for (int c = 0; c < 2; ++c) acc[r][c] += k_row[r] * omega_column[c];
+                    for (int r = 0; r < 4; ++r)
+                        #pragma unroll
+                        for (int c = 0; c < 2; ++c) acc[r][c] += k_row[r] * omega_column[c];
+                }
+                __syncthreads();
             }
-            __syncthreads();
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 const int m = m_base + row4 + r;
                 #pragma unroll
-                for (int c = 0; c < 2; ++c)
-                    carried[m][col + c] = carried[m][col + c] * closing + acc[r][c];
+                for (int c = 0; c < 2; ++c) {
+                    float& value = carried[m * DELTA_TILE + col + c];
+                    value = value * closing + acc[r][c];
+                }
             }
-            __syncthreads();
         }
     }
+    __syncthreads();
     for (int index = tid; index < DELTA_DIM * DELTA_TILE; index += DELTA_STATE_THREADS) {
         const int m = index / DELTA_TILE, d = index % DELTA_TILE;
-        state[((long long)head * DELTA_DIM + m) * DELTA_DIM + tile + d] = carried[m][d];
+        state[((long long)head * DELTA_DIM + m) * DELTA_DIM + tile + d] = carried[index];
     }
 }
 
