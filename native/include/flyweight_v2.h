@@ -424,6 +424,9 @@ typedef struct FlyweightV2QwenRuntimeInfo {
     uint64_t mova_prefetch_predictions;
     uint64_t mova_prefetch_hits;
     uint64_t mova_prefetch_bytes;
+    /* Expert layers paging straight from registered host memory. direct_paging
+       says it was requested; this says the registration landed. */
+    uint64_t paging_registered_layers;
 } FlyweightV2QwenRuntimeInfo;
 
 /* Cooperative multi-request engine: tasks are submitted from any thread; ONE

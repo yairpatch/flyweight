@@ -21286,6 +21286,9 @@ int flyweight_v2_qwen_runtime_info(const FlyweightV2QwenRuntime*runtime,Flyweigh
     out->mova_prefetch_predictions=runtime->mova_prefetch_predictions;
     out->mova_prefetch_hits=runtime->mova_prefetch_hits;
     out->mova_prefetch_bytes=runtime->mova_prefetch_bytes;
+    out->paging_registered_layers=static_cast<std::uint64_t>(std::count_if(
+        runtime->layers.begin(),runtime->layers.end(),
+        [](const QwenLayerPlan& layer){return layer.expert_dma;}));
     return 0;
 });}
 // Reset ONLY the active slot's conversation: arena zeroed, bookkeeping
@@ -24460,6 +24463,11 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                         static_cast<std::size_t>(expert_layers-covered),
                         budget/1073741824.0);
                 auto* target=runtime;
+                // A prepare retry tears the first attempt down, which cancels
+                // its registration through this flag; left set, it cancelled
+                // this one before its first range and the retried runtime
+                // stayed staged with direct paging requested.
+                target->registration_cancel.store(false,std::memory_order_release);
                 target->registration_thread=std::thread([target,merged,promoted,
                                                          registration_started]{
                     std::vector<std::pair<const std::uint8_t*,std::uint64_t>> ranges;

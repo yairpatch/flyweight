@@ -527,6 +527,7 @@ class _QwenRuntimeInfo(ctypes.Structure):
         ("mova_prefetch_predictions", ctypes.c_uint64),
         ("mova_prefetch_hits", ctypes.c_uint64),
         ("mova_prefetch_bytes", ctypes.c_uint64),
+        ("paging_registered_layers", ctypes.c_uint64),
     ]
 
 
