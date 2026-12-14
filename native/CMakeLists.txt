@@ -562,6 +562,44 @@ if(BUILD_TESTING)
     set_tests_properties(flyweight_iq_kernel_contract PROPERTIES TIMEOUT 3600)
 endif()
 
+# NVFP4 experts on the decode Q8 grouped kernels, against a double reference.
+add_executable(
+    flyweight_nvfp4_q8_contract
+    tests/qwen_nvfp4_q8_contract.cpp
+    src/cpu_backend.cpp
+    src/cpu_kernels.cpp
+    src/cpu_native_kernels.cpp
+    src/cpu_q8_dot_avx2.cpp
+    src/cpu_q8_dot_avx512.cpp
+    src/cpu_shim.cpp
+    src/q4_dispatch.cpp
+    src/q4_scalar.cpp
+    src/q4_avx2.cpp
+    src/q4_avx512.cpp
+)
+target_compile_features(flyweight_nvfp4_q8_contract PRIVATE cxx_std_20)
+target_compile_definitions(flyweight_nvfp4_q8_contract PRIVATE FLYWEIGHT_V2_STATIC)
+target_include_directories(
+    flyweight_nvfp4_q8_contract PRIVATE include src ${FLYWEIGHT_CPU_KERNEL_DIR}
+)
+add_dependencies(flyweight_nvfp4_q8_contract flyweight_cpu_kernel_sources)
+if(NOT WIN32)
+    target_link_libraries(flyweight_nvfp4_q8_contract PRIVATE ${CMAKE_DL_LIBS})
+endif()
+target_link_libraries(flyweight_nvfp4_q8_contract PRIVATE Threads::Threads)
+if(BUILD_TESTING)
+    add_test(
+        NAME flyweight_nvfp4_q8_contract
+        COMMAND flyweight_nvfp4_q8_contract
+    )
+    # The two corpus-emulating tests run every case one fiber per CUDA thread,
+    # which is roughly a thousand times slower than the GPU and puts this one at
+    # ten to sixteen minutes on a CI Linux runner. ctest's default 1500 s is
+    # within a factor of two of that on the faster of the two platforms, which
+    # is not a margin -- say the budget instead of discovering it.
+    set_tests_properties(flyweight_nvfp4_q8_contract PROPERTIES TIMEOUT 3600)
+endif()
+
 add_executable(flyweight_turboquant_bench tools/bench_turboquant.cpp)
 target_compile_features(flyweight_turboquant_bench PRIVATE cxx_std_20)
 target_include_directories(flyweight_turboquant_bench PRIVATE src)
