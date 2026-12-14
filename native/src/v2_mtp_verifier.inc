@@ -2606,8 +2606,31 @@ void qwen_forward_rows(
             // must see its own setting.
             const char*qsa_batched_env=std::getenv("FLYWEIGHT_QSA_BATCHED");
             const bool qsa_batched_enabled=!(qsa_batched_env&&qsa_batched_env[0]=='0');
+            // The union attention (qsa_union_build + qsa_union_attention_*):
+            // every row of the span is scored and selected per batch as
+            // below, then one launch attends the whole span, 16 rows per
+            // block over the union of their selections. It also covers an
+            // f16 cache, which the per-row kernels do not. GPU only (mma),
+            // groups of exactly 8; FLYWEIGHT_QSA_UNION=0 keeps the per-batch
+            // attention.
+            const bool qsa_cache_q8=runtime.options.cache_type_k==3&&runtime.options.cache_type_v==3;
+            const bool qsa_cache_f16=runtime.options.cache_type_k==1&&runtime.options.cache_type_v==1;
+            const char*qsa_union_kernel=qsa_cache_q8?"qsa_union_attention_gate_q8_256"
+                :qsa_cache_f16?"qsa_union_attention_gate_f16_256":nullptr;
+            const char*qsa_union_env=std::getenv("FLYWEIGHT_QSA_UNION");
+            const int qsa_slot_stride=qsa_ratio>0
+                ?static_cast<int>(runtime.model->config.indexer_top_k)/qsa_ratio*qsa_ratio+qsa_ratio-1:0;
+            const bool qsa_union=qsa_chunk_selecting&&qsa_union_kernel&&
+                !(qsa_union_env&&qsa_union_env[0]=='0')&&
+                !flyweight_backend_is_cpu()&&heads==kv_heads*8&&head_dim==256&&
+                qsa_ratio>0&&32%qsa_ratio==0&&
+                static_cast<std::uint64_t>(runtime.position)+span_begin+rows<=runtime.options.context_limit&&
+                workspace_layout.qsa_slots.size>=static_cast<std::uint64_t>(rows)*(qsa_slot_stride+1)*sizeof(std::int32_t)&&
+                workspace_layout.qsa_union.size>0&&
+                flyweight_gpu_kernel_available("qsa_union_build")&&
+                flyweight_gpu_kernel_available(qsa_union_kernel);
             const bool qsa_batched=qsa_chunk_selecting&&qsa_batched_enabled&&
-                runtime.options.cache_type_k==3&&runtime.options.cache_type_v==3&&
+                (qsa_cache_q8||qsa_union)&&
                 head_dim==256&&kv_heads>0&&heads%kv_heads==0&&heads/kv_heads<=8&&
                 qsa_key_len<=128&&qsa_key_len%4==0&&
                 static_cast<std::uint64_t>(runtime.position)+span_begin+rows<=layer.cache_capacity&&
@@ -2650,8 +2673,15 @@ void qwen_forward_rows(
                 // the f32 kernel.
                 const bool qsa_mma=!flyweight_backend_is_cpu()&&heads==kv_heads*8&&
                     flyweight_gpu_kernel_available("qsa_attention_rows_gqa_q8_256");
+                // Union: lists for the whole span, lengths after them.
+                const std::uint64_t union_counts=qsa_slots_base+
+                    static_cast<std::uint64_t>(rows)*slot_stride*sizeof(std::int32_t);
                 for(int row0=0;row0<rows;row0+=batch_rows){
                     int n=std::min(batch_rows,rows-row0);
+                    if(qsa_union){
+                        slots=qsa_slots_base+static_cast<std::uint64_t>(row0)*slot_stride*sizeof(std::int32_t);
+                        counts=union_counts+static_cast<std::uint64_t>(row0)*sizeof(std::int32_t);
+                    }
                     int batch_base=base+row0;
                     auto batch_queries=prepped+static_cast<std::uint64_t>(row0)*qsa_heads*qsa_key_len*sizeof(float);
                     const int max_blocks=(batch_base+n)/qsa_ratio;
@@ -2666,6 +2696,7 @@ void qwen_forward_rows(
                     void*select_args[]={&scores,&score_stride,&slots,&slot_stride,&counts,
                         &batch_base,&ratio_arg,&budget_arg};
                     launch("qsa_select_rows",static_cast<std::uint32_t>(n),1,256,select_args);
+                    if(qsa_union)continue;
                     auto batch_q=queries+static_cast<std::uint64_t>(row0)*query_elements*sizeof(float);
                     auto batch_g=gates+static_cast<std::uint64_t>(row0)*query_elements*sizeof(float);
                     auto batch_out=third+static_cast<std::uint64_t>(row0)*query_elements*sizeof(float);
@@ -2685,6 +2716,49 @@ void qwen_forward_rows(
                     }
                     launch("qsa_attention_rows_q8_256",static_cast<std::uint32_t>(n),
                            static_cast<std::uint32_t>(kv_heads),256,attention_args);
+                }
+                if(qsa_union){
+                    if(std::getenv("FLYWEIGHT_QSA_TRACE")){
+                        static bool shown=false;
+                        if(!shown){shown=true;
+                            std::fprintf(stderr,"[qsa] union attention: layer=%u rows=%d\n",layer_number,rows);}
+                    }
+                    const int tiles=(rows+15)/16;
+                    int union_stride=static_cast<int>(flyweight::v2::workspace::qsa_union_entries(
+                        runtime.options.context_limit,runtime.model->config.indexer_top_k,
+                        static_cast<std::uint64_t>(qsa_ratio)));
+                    int mask_stride=static_cast<int>(runtime.options.context_limit/qsa_ratio+1);
+                    std::uint64_t union_blocks=workspace_layout.qsa_union.address(rows_workspace);
+                    std::uint64_t union_lengths=union_blocks+
+                        static_cast<std::uint64_t>(tiles)*union_stride*2*sizeof(std::int32_t);
+                    std::uint64_t union_masks=union_lengths+static_cast<std::uint64_t>(tiles)*sizeof(std::int32_t);
+                    std::uint64_t all_slots=qsa_slots_base,all_counts=union_counts;
+                    int all_rows=rows,ratio_arg=qsa_ratio;
+                    void*build_args[]={&all_slots,&slot_stride,&all_counts,&all_rows,&base,
+                        &ratio_arg,&union_masks,&mask_stride,&union_blocks,&union_stride,&union_lengths};
+                    launch("qsa_union_build",static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        flyweight::v2::workspace::kQsaUnionBuilders,static_cast<std::uint64_t>(tiles))),
+                        1,256,build_args);
+                    auto all_q=queries,all_g=gates,all_out=third;
+                    void*union_args[]={&all_q,&all_g,&cache_keys,&cache_values,&all_out,
+                        const_cast<int*>(&heads),const_cast<int*>(&kv_heads),&all_rows,
+                        &capacity,&base,&scale,&ratio_arg,&union_blocks,&union_lengths,&union_stride};
+                    launch(qsa_union_kernel,static_cast<std::uint32_t>(tiles),
+                           static_cast<std::uint32_t>(kv_heads),256,union_args);
+                    // FLYWEIGHT_QSA_UNION_STATS=1 (debug, synchronises): each
+                    // launch's union size against the rows' own lists.
+                    if(std::getenv("FLYWEIGHT_QSA_UNION_STATS")){
+                        std::vector<std::int32_t> lengths(tiles),row_counts(rows);
+                        if(flyweight_gpu_download(lengths.data(),union_lengths,tiles*sizeof(std::int32_t),runtime.stream)==0&&
+                           flyweight_gpu_download(row_counts.data(),union_counts,rows*sizeof(std::int32_t),runtime.stream)==0&&
+                           flyweight_gpu_stream_sync(runtime.stream)==0){
+                            double unioned=0,own=0;
+                            for(int t=0;t<tiles;++t)unioned+=lengths[t];
+                            for(int r=0;r<rows;++r)own+=(row_counts[r]+qsa_ratio-1)/qsa_ratio;
+                            std::fprintf(stderr,"[qsa-union] layer=%u base=%d rows=%d union/own=%.2f\n",
+                                layer_number,base,rows,(unioned/tiles)/(own/rows));
+                        }
+                    }
                 }
             }else if(qsa_chunk_selecting){
                 // Per-row sparse attention: rows past the indexer budget score
