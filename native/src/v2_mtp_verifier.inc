@@ -1156,10 +1156,29 @@ void qwen_forward_rows(
         const auto wide=hc_private_slice(hc_wide_base,hc_wide_size);
         const auto low=hc_private_slice(hc_low_base,hc_low_rank);
         const auto gates_raw=hc_slice(hc_gates_base,hc_count);
-        void*norm_args[]={const_cast<std::uint64_t*>(&streams),&norm_weights,
-            const_cast<std::uint64_t*>(&normed),const_cast<int*>(&hc_count),
-            const_cast<int*>(&hidden_size),const_cast<float*>(&epsilon)};
-        launch("qwen4_group_rms_rows",hc_count,rows,256,norm_args);
+        // On the GPU the norm also writes the Q8 copy dense_rows would make
+        // of `normed` (same bytes; see qwen4_group_rms_q8_rows) and marks it
+        // cached, so neither the down projection nor the inject quantizes.
+        // FLYWEIGHT_HC_NORM_Q8=0 keeps the separate quantize pass.
+        static const bool fused_norm_q8=[]{
+            const char*setting=std::getenv("FLYWEIGHT_HC_NORM_Q8");
+            return !(setting&&setting[0]=='0');
+        }();
+        if(fused_norm_q8&&rows>1&&!flyweight_backend_is_cpu()&&hidden_size%32==0&&
+           flyweight_gpu_kernel_available("qwen4_group_rms_q8_rows")){
+            int scale_stride=static_cast<int>(hc_wide_size/32)*2;
+            void*norm_args[]={const_cast<std::uint64_t*>(&streams),&norm_weights,
+                const_cast<std::uint64_t*>(&normed),&small_q8,&small_q8_scales,
+                const_cast<int*>(&hc_count),const_cast<int*>(&hidden_size),
+                const_cast<float*>(&epsilon),&scale_stride};
+            launch("qwen4_group_rms_q8_rows",hc_count,rows,256,norm_args);
+            q8_cached_input=normed;q8_cached_width=static_cast<int>(hc_wide_size);
+        }else{
+            void*norm_args[]={const_cast<std::uint64_t*>(&streams),&norm_weights,
+                const_cast<std::uint64_t*>(&normed),const_cast<int*>(&hc_count),
+                const_cast<int*>(&hidden_size),const_cast<float*>(&epsilon)};
+            launch("qwen4_group_rms_rows",hc_count,rows,256,norm_args);
+        }
         dense_rows(down_index,normed,low,
                    static_cast<int>(hc_wide_size),hc_low_rank);
         // The inject reads `normed` as well, so it goes while dense_rows
