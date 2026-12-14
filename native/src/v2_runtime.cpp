@@ -7723,6 +7723,28 @@ const char* qwen_q8_grouped_down_kernel(std::uint32_t down_type, int input_size)
     return name && flyweight_gpu_kernel_available(name) ? name : nullptr;
 }
 
+// NVFP4 experts on the Q8 grouped kernels (nvfp4_q8_grouped_swiglu/_down):
+// all three roles NVFP4, rows of whole 64-value blocks, under the same Q8
+// switches as the K-quants plus FLYWEIGHT_NVFP4_Q8_DECODE=0 for the float
+// kernels. Unlike the K-quant kernels these take the role-scale tables.
+bool qwen_nvfp4_q8_experts(std::uint32_t gate_type, std::uint32_t up_type,
+                           std::uint32_t down_type, int hidden, int intermediate) {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("FLYWEIGHT_NVFP4_Q8_DECODE");
+        return !setting || setting[0] != '0';
+    }();
+    if (!enabled || gate_type != 40 || up_type != 40 || down_type != 40 ||
+        hidden <= 0 || intermediate <= 0 || hidden % 64 || intermediate % 64 ||
+        !qwen_q8_grouped_swiglu_kernel(12, 12, 256))
+        return false;
+    static const bool available =
+        flyweight_gpu_kernel_available("nvfp4_q8_grouped_swiglu") &&
+        flyweight_gpu_kernel_available("nvfp4_q8_grouped_down") &&
+        flyweight_gpu_kernel_available("quantize_q8_blocks") &&
+        flyweight_gpu_kernel_available("quantize_q8_blocks_rows");
+    return available;
+}
+
 // Threads for a grouped Q8 kernel walking `input_size / 32` groups per row:
 // enough warps to cover them, at most the four its block reduction holds.
 inline std::uint32_t qwen_q8_grouped_block(int input_size) {
@@ -28276,6 +28298,53 @@ static QwenCpuMoeWorker* qwen_cpu_moe_worker(FlyweightV2QwenRuntime& runtime) {
     return runtime.cpu_worker.get();
 }
 
+// One decode step's NVFP4 experts on the Q8 grouped kernels: quantize the
+// input, gate/up with the role scales, quantize the activations, then the
+// down projection accumulates weights[e] * down_e . activated_e into
+// `output`. The tables hold `count` entries; up_scales already carry the
+// down scale. Returns false when the model is not eligible, and the caller
+// runs the float kernels.
+template <class Launch>
+static bool qwen_launch_nvfp4_q8_experts(
+    FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer, Launch&& launch,
+    std::uint64_t gate_table, std::uint64_t up_table, std::uint64_t down_table,
+    std::uint64_t gate_scales, std::uint64_t up_scales, std::uint64_t weights,
+    std::uint64_t input, std::uint64_t activated, std::uint64_t output,
+    int hidden, int intermediate, int count) {
+    const auto& tensors = runtime.model->tensors;
+    if (!qwen_nvfp4_q8_experts(tensors[layer.expert_tensors[0]].type,
+                               tensors[layer.expert_tensors[1]].type,
+                               tensors[layer.expert_tensors[2]].type, hidden, intermediate))
+        return false;
+    if (count <= 0) return true;
+    const auto& layout = runtime.decode_workspace_layout;
+    std::uint64_t q8 = layout.dense_q8.address(runtime.workspace);
+    std::uint64_t q8_scales = layout.dense_q8_scales.address(runtime.workspace);
+    int width = hidden;
+    void* quant_args[] = {&input, &q8, &q8_scales, &width};
+    launch("quantize_q8_blocks", static_cast<std::uint32_t>((hidden + 31) / 32), 1, 32, quant_args);
+    std::uint64_t no_counts = 0;
+    int unused_top_k = 0, one_row = 1, scale_stride = hidden / 32;
+    void* gate_up_args[] = {
+        &gate_table, &up_table, &q8, &q8_scales, &activated, &hidden, &intermediate,
+        &count, &no_counts, &unused_top_k, &one_row, &scale_stride,
+        &gate_scales, &up_scales};
+    launch("nvfp4_q8_grouped_swiglu", static_cast<std::uint32_t>(intermediate),
+           static_cast<std::uint32_t>(count), qwen_q8_grouped_block(hidden), gate_up_args);
+    std::uint64_t eq8 = layout.expert_q8.address(runtime.workspace);
+    std::uint64_t eq8_scales = layout.expert_q8_scales.address(runtime.workspace);
+    int down_width = intermediate, down_stride = (intermediate / 32) * 2;
+    void* rows_args[] = {&activated, &eq8, &eq8_scales, &down_width, &down_stride};
+    launch("quantize_q8_blocks_rows", static_cast<std::uint32_t>((intermediate + 255) / 256),
+           static_cast<std::uint32_t>(count), 256, rows_args);
+    void* down_args[] = {
+        &down_table, &eq8, &eq8_scales, &output, &weights, &no_counts,
+        &intermediate, &hidden, &unused_top_k, &count, &down_stride};
+    launch("nvfp4_q8_grouped_down", static_cast<std::uint32_t>(hidden), 1,
+           qwen_q8_grouped_block(intermediate), down_args);
+    return true;
+}
+
 // One hybrid routed-expert step, shared by single-token decode and
 // multi-decode. Resident experts run on the GPU; misses run on the CPU and
 // are admitted into the cache. `fence_staging` is the multi-decode case,
@@ -28847,6 +28916,12 @@ static void qwen_run_hybrid_experts(
             if (status != 0)
                 throw std::runtime_error("native hybrid MoE down projection failed");
             if (moe_profile_enabled()) moe_prof.queue += moe_now() - t_launch;
+        } else if (!tensor_cores_done &&
+                   qwen_launch_nvfp4_q8_experts(
+                       runtime, layer, launch, gate_table, up_table, down_table,
+                       gate_scale_table, up_scale_table, weight_table, normalized,
+                       activated, third, hidden_size, intermediate, gpu_count)) {
+            if(profile)profile->expert_subprofile_mask|=6;
         } else if (!tensor_cores_done) {
             const double t_launch = moe_now();
             void* gate_up_args[] = {
@@ -30970,7 +31045,12 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
                     std::fprintf(stderr,"[nvfp4-tc] decode fallback status=%d experts=%d\n",tc_status,top_k);
             }
         }
-        if(!tc_done){
+        if(!tc_done&&qwen_launch_nvfp4_q8_experts(
+               *runtime,layer,launch_named,gate_table,up_table,down_table,
+               gate_scale_table,up_scale_table,route_weights,normalized,
+               activated,third,hidden_size,intermediate,top_k)){
+            if(profile)profile->expert_subprofile_mask|=6;
+        }else if(!tc_done){
             const bool nvfp4_tiled=env_nvfp4_tiled;
             void*gate_up_args[]={const_cast<std::uint64_t*>(&gate_table),const_cast<std::uint64_t*>(&up_table),const_cast<std::uint64_t*>(&normalized),const_cast<std::uint64_t*>(&activated),const_cast<int*>(&hidden_size),const_cast<int*>(&intermediate),const_cast<int*>(&top_k),const_cast<std::uint64_t*>(&gate_scale_table),const_cast<std::uint64_t*>(&up_scale_table)};
             if(profile)profile_record(profile->expert_gate_up_start);

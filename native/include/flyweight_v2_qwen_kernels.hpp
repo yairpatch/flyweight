@@ -10099,7 +10099,7 @@ R"FLYWEIGHT_CUDA(
 // sit `scale_stride` halves apart (the rows layout pads them to float stride).
 // Like the float kernels, the gate/up role scales are not applied: they are
 // 1 for every K-quant stack.
-#define FLYWEIGHT_Q8_GROUPED_SWIGLU_BODY(STRIDE, DECODE_GATE, DECODE_UP, DOT)   \
+#define FLYWEIGHT_Q8_GROUPED_SWIGLU_BODY(STRIDE, DECODE_GATE, DECODE_UP, DOT, SCALE) \
     const int row = blockIdx.x;                                                 \
     const int route = blockIdx.y;                                               \
     int token = 0;                                                              \
@@ -10144,6 +10144,7 @@ R"FLYWEIGHT_CUDA(
         gate += __shfl_down_sync(0xffffffffu, gate, offset);                    \
         up += __shfl_down_sync(0xffffffffu, up, offset);                        \
     }                                                                           \
+    SCALE                                                                       \
     if (lane == 0)                                                              \
         activated[(long long)route * output_size + row] =                       \
             (gate / (1.0f + expf(-fminf(80.0f, fmaxf(-80.0f, gate))))) * up;
@@ -10163,7 +10164,7 @@ FLYWEIGHT_Q8_GROUPED_SWIGLU_SIGNATURE(name) {                                   
     FLYWEIGHT_Q8_GROUPED_SWIGLU_BODY(stride,                                    \
         decode_fn(gate_row, g, words, &s_lo, &s_hi);,                           \
         decode_fn(up_row, g, words, &s_lo, &s_hi);,                             \
-        q8_group_dot_sym(words, acts, s_lo, s_hi))                              \
+        q8_group_dot_sym(words, acts, s_lo, s_hi), )                            \
 }
 // Asymmetric K-quants (Q2_K/Q4_K/Q5_K): a per-half minimum, folded through the
 // activation sums as in FLYWEIGHT_Q8_MATVEC_ROWS_MIN.
@@ -10173,7 +10174,28 @@ FLYWEIGHT_Q8_GROUPED_SWIGLU_SIGNATURE(name) {                                   
     FLYWEIGHT_Q8_GROUPED_SWIGLU_BODY(stride,                                    \
         decode_fn(gate_row, g, words, &s_lo, &s_hi, &o_lo, &o_hi);,             \
         decode_fn(up_row, g, words, &s_lo, &s_hi, &o_lo, &o_hi);,               \
-        q8_group_dot_min(words, acts, s_lo, s_hi, o_lo, o_hi))                  \
+        q8_group_dot_min(words, acts, s_lo, s_hi, o_lo, o_hi), )                \
+}
+
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(// Symmetric formats with a per-expert role scale (NVFP4's weight_scale_2):
+// gate and up are scaled before the SiLU, as nvfp4_grouped_swiglu does. The
+// tables are indexed like the pointer tables (route); the host folds the down
+// scale into up_scales, so the down kernel needs none.
+#define FLYWEIGHT_Q8_GROUPED_SWIGLU_SCALED(name, decode_fn, stride)             \
+extern "C" __global__ void name(                                                \
+    const unsigned long long* gate_ptrs, const unsigned long long* up_ptrs,     \
+    const signed char* vectors, const __half* vector_scales,                    \
+    float* activated, const int input_size, const int output_size,              \
+    const int experts, const int* counts, const int top_k, const int rows,      \
+    const int scale_stride, const float* gate_scales, const float* up_scales) { \
+    float s_lo, s_hi;                                                           \
+    FLYWEIGHT_Q8_GROUPED_SWIGLU_BODY(stride,                                    \
+        decode_fn(gate_row, g, words, &s_lo, &s_hi);,                           \
+        decode_fn(up_row, g, words, &s_lo, &s_hi);,                             \
+        q8_group_dot_sym(words, acts, s_lo, s_hi),                              \
+        if (gate_scales) gate *= gate_scales[route];                            \
+        if (up_scales) up *= up_scales[route];)                                 \
 }
 
 __device__ __forceinline__ float q8_group_dot_sym(
@@ -11459,6 +11481,19 @@ __device__ __forceinline__ void nvfp4_q8_decode(
 
 FLYWEIGHT_Q8_MMQ_ROUTED(nvfp4_q8_mmq_routed, nvfp4_q8_decode, 36, 6, 1)
 FLYWEIGHT_Q8_MMQ_ROUTED_SHAPED(nvfp4_q8_mmq_routed_w, nvfp4_q8_decode, 36, 6, 1, FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS)
+
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// NVFP4 experts on the decode step's Q8 grouped kernels. The float twins
+// (nvfp4_grouped_swiglu / nvfp4_grouped_accumulate) decode one nibble per
+// thread per step against f32 activations and ran at ~85 GB/s on the
+// Qwen4-35B-A3B NVFP4 decode, 6 ms of a 24 ms token; these decode a 32-value
+// group to int8 once (nvfp4_q8_decode, exact: twice an E2M1 code is an
+// integer) and take dp4a, as the K-quant stacks do. Stride 144 is four
+// 36-byte blocks per 256 values, and q8_weight_row's 32-value tail is half a
+// block, 18 bytes. weight_scale_2 rides in the swiglu's role-scale tables.
+FLYWEIGHT_Q8_GROUPED_SWIGLU_SCALED(nvfp4_q8_grouped_swiglu, nvfp4_q8_decode, 144)
+FLYWEIGHT_Q8_GROUPED_DOWN(nvfp4_q8_grouped_down, nvfp4_q8_decode, 144)
 
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(

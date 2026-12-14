@@ -1785,6 +1785,7 @@ extern "C" int flyweight_gpu_compile(
              "iq1s_q8_grouped_swiglu", "iq1s_q8_grouped_down",
              "iq1m_q8_grouped_swiglu", "iq1m_q8_grouped_down",
              "q20_q8_grouped_swiglu", "q20_q8_grouped_down",
+             "nvfp4_q8_grouped_swiglu", "nvfp4_q8_grouped_down",
              "q20_matmul_rows", "q20_matvec_transposed_warp",
              "qwen_attention_query_f16", "kv_attention_softmax_f16",
              "qwen_attention_query_bf16", "kv_attention_softmax_bf16",
