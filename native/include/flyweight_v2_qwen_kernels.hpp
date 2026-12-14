@@ -4648,6 +4648,15 @@ void name(                                                                     \
     __shared__ float w_high[FLYWEIGHT_MOE_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];         \
     __shared__ int4 a_units[(FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * token_frags * 8)][FLYWEIGHT_MMQ_ROW_UNITS];    \
     __shared__ float a_scale[(FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * token_frags * 8)][FLYWEIGHT_MMQ_GROUPS];      \
+    /* Each slot's token row, once: the table does not change along K, */      \
+    /* and reading it in every step put a dependent load in front of   */      \
+    /* each activation copy. -1 marks a padded slot.                   */      \
+    __shared__ int slot_token[(FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * token_frags * 8)];\
+    for (int t = threadIdx.x; t < (FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * token_frags * 8); t += blockDim.x) {\
+        const int route = sorted_routes[slot_base + t];                        \
+        slot_token[t] = route < 0 ? -1                                         \
+            : (top_k > 0 ? route / top_k : slot_base + t);                     \
+    }                                                                          \
     const int lane = threadIdx.x & 31;                                         \
     const int warp = threadIdx.x >> 5;                                         \
     const int warp_row =                                                       \
@@ -4689,10 +4698,9 @@ void name(                                                                     \
              i < (FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * token_frags * 8) * FLYWEIGHT_MMQ_GROUPS; i += blockDim.x) {\
             const int t = i / FLYWEIGHT_MMQ_GROUPS;                              \
             const int g = i - t * FLYWEIGHT_MMQ_GROUPS;                          \
-            const int route = sorted_routes[slot_base + t];                    \
-            if (route >= 0 && base + g < groups_per_row) {                     \
-                const long long token = top_k > 0                              \
-                    ? (long long)(route / top_k) : (long long)(slot_base + t); \
+            const int token_index = slot_token[t];                             \
+            if (token_index >= 0 && base + g < groups_per_row) {               \
+                const long long token = token_index;                           \
                 const int4* source = (const int4*)(                            \
                     vectors + token * input_size                               \
                     + (long long)(base + g) * 32);                             \
@@ -4821,6 +4829,15 @@ void name(                                                                     \
     __shared__ __half a_scale[(FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8)][FLYWEIGHT_MMQ_GROUPS]; \
     __shared__ short a_sum_low[(FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8)][FLYWEIGHT_MMQ_GROUPS]; \
     __shared__ short a_sum_high[(FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8)][FLYWEIGHT_MMQ_GROUPS]; \
+    /* Each slot's token row, once: the table does not change along K, */      \
+    /* and reading it in every step put a dependent load in front of   */      \
+    /* each activation copy. -1 marks a padded slot.                   */      \
+    __shared__ int slot_token[(FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8)];\
+    for (int t = threadIdx.x; t < (FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8); t += blockDim.x) {\
+        const int route = sorted_routes[slot_base + t];                        \
+        slot_token[t] = route < 0 ? -1                                         \
+            : (top_k > 0 ? route / top_k : slot_base + t);                     \
+    }                                                                          \
     const int lane = threadIdx.x & 31;                                         \
     const int warp = threadIdx.x >> 5;                                         \
     const int warp_row =                                                       \
@@ -4865,10 +4882,9 @@ void name(                                                                     \
              i < (FLYWEIGHT_MOE_MMQ_TOKEN_WARPS * FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS * 8) * FLYWEIGHT_MMQ_GROUPS; i += blockDim.x) { \
             const int t = i / FLYWEIGHT_MMQ_GROUPS;                            \
             const int g = i - t * FLYWEIGHT_MMQ_GROUPS;                        \
-            const int route = sorted_routes[slot_base + t];                    \
-            if (route >= 0 && base + g < groups_per_row) {                     \
-                const long long token = top_k > 0                              \
-                    ? (long long)(route / top_k) : (long long)(slot_base + t); \
+            const int token_index = slot_token[t];                             \
+            if (token_index >= 0 && base + g < groups_per_row) {               \
+                const long long token = token_index;                           \
                 const int4* source = (const int4*)(                            \
                     vectors + token * input_size                               \
                     + (long long)(base + g) * 32);                             \
@@ -4881,7 +4897,8 @@ void name(                                                                     \
                 sum_low = __dp4a(0x01010101, first.z, sum_low);                \
                 sum_low = __dp4a(0x01010101, first.w, sum_low);                \
                 sum_high = __dp4a(0x01010101, second.x, sum_high);             \
-                sum_high = __dp4a(0x01010101, second.y, sum_high);             \
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(                sum_high = __dp4a(0x01010101, second.y, sum_high);             \
                 sum_high = __dp4a(0x01010101, second.z, sum_high);             \
                 sum_high = __dp4a(0x01010101, second.w, sum_high);             \
                 a_sum_low[t][g] = (short)sum_low;                              \
@@ -5417,6 +5434,15 @@ extern "C" __global__ void name(                                                
     __shared__ float a_scale[FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1][FLYWEIGHT_MMQ_GROUPS]; \
     __shared__ float a_sum_low[FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1][FLYWEIGHT_MMQ_GROUPS]; \
     __shared__ float a_sum_high[FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1][FLYWEIGHT_MMQ_GROUPS]; \
+    /* Each slot's token row, once: the table does not change along K, */      \
+    /* and reading it in every step put a dependent load in front of   */      \
+    /* each activation copy. -1 marks a padded slot.                   */      \
+    __shared__ int slot_token[FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1];               \
+    for (int t = threadIdx.x; t < FLYWEIGHT_MOE_MMQ_MIN_TOKENS * 1; t += blockDim.x) {\
+        const int route = sorted_routes[slot_base + t];                        \
+        slot_token[t] = route < 0 ? -1                                         \
+            : (top_k > 0 ? route / top_k : slot_base + t);                     \
+    }                                                                          \
     const int lane = threadIdx.x & 31;                                         \
     const int warp = threadIdx.x >> 5;                                         \
     const int warp_row = (warp / FLYWEIGHT_MOE_MMQ_MIN_TOKEN_WARPS) * 16;      \
@@ -5456,10 +5482,9 @@ extern "C" __global__ void name(                                                
              i += blockDim.x) {                                                \
             const int t = i / FLYWEIGHT_MMQ_GROUPS;                            \
             const int g = i - t * FLYWEIGHT_MMQ_GROUPS;                        \
-            const int route = sorted_routes[slot_base + t];                    \
-            if (route >= 0 && base + g < groups_per_row) {                     \
-                const long long token = top_k > 0                              \
-                    ? (long long)(route / top_k) : (long long)(slot_base + t); \
+            const int token_index = slot_token[t];                             \
+            if (token_index >= 0 && base + g < groups_per_row) {               \
+                const long long token = token_index;                           \
                 const int4* source = (const int4*)(                            \
                     vectors + token * input_size                               \
                     + (long long)(base + g) * 32);                             \
@@ -10149,11 +10174,31 @@ __device__ __forceinline__ void q6k_q8_decode(
     const unsigned char* highs = base + 128 + half * 32;
     const int shift = (lane_group >> 1) * 4;
     const int bit_shift = lane_group * 2;
+    // A block is 210 bytes, so an odd block starts 2 mod 4 and a 4-byte
+    // memcpy here compiled to four byte loads -- 64 for the two runs, which
+    // made the decode, not the MMA, what the routed Q6_K kernels waited on.
+    // Both runs share the block's alignment: read the nine aligned words
+    // around each and shift every pair down by the misalignment (a funnel
+    // shift on the GPU). The words cover 2 bytes before the run and 2 after
+    // when misaligned, both inside the row: an odd block follows its
+    // neighbour's scale, and the runs end at least 16 bytes before the
+    // block does.
+    const int misalign = (int)((unsigned long long)lows & 3ull);
+    const unsigned int* low_words = (const unsigned int*)(lows - misalign);
+    const unsigned int* high_words = (const unsigned int*)(highs - misalign);
+    const unsigned int bit_offset = (unsigned int)misalign * 8u;
+    unsigned int low_run[9], high_run[9];
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        low_run[i] = low_words[i];
+        high_run[i] = high_words[i];
+    }
     #pragma unroll
     for (int quad = 0; quad < 8; ++quad) {
-        unsigned int word, high_word;
-        memcpy(&word, lows + quad * 4, 4);
-        memcpy(&high_word, highs + quad * 4, 4);
+        const unsigned int word = (unsigned int)(
+            (((unsigned long long)low_run[quad + 1] << 32) | low_run[quad]) >> bit_offset);
+        const unsigned int high_word = (unsigned int)(
+            (((unsigned long long)high_run[quad + 1] << 32) | high_run[quad]) >> bit_offset);
         const unsigned int weights = ((word >> shift) & 0x0f0f0f0fu)
             | (((high_word >> bit_shift) & 0x03030303u) << 4);
         words[quad] = __vsub4((int)weights, 0x20202020);
