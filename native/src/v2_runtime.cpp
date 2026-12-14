@@ -1009,6 +1009,69 @@ struct QwenEngineTask {
     bool cancelled = false;
 };
 
+// The decode doorbell (FLYWEIGHT_DOORBELL=1, see qwen_doorbell_layer). The
+// GPU splits each routed layer into cache hits and misses against a device
+// copy of the expert residency, rings a sequence word in mapped memory, and
+// waits on a flag word for the CPU's misses; the host enqueues the whole
+// token without waiting on the GPU once. Residency changes are batched after
+// the token and mirrored into the device table.
+struct QwenDoorbellState {
+    static constexpr std::uint64_t kNoKey = std::numeric_limits<std::uint64_t>::max();
+    static constexpr int kMaxRoutes = 64;
+    // Mapped block: the GPU's sequence word, the host's flag word (each on
+    // its own 64-byte line), then the published routes and expert input, and
+    // the CPU's output.
+    std::uint8_t* host = nullptr;
+    std::uint64_t device = 0;
+    std::uint64_t input_offset = 0, output_offset = 0;
+    int hidden = 0;
+    std::uint32_t seq = 0;
+    // Device: the residency table (slot per layer * experts + expert, -1 when
+    // none) and the compacted hit tables the grouped kernels read.
+    std::uint64_t table = 0, table_entries = 0, hits = 0;
+    // The slot each entry names once every admission lands (the host's
+    // residency, by table index), and per cache slot the key it maps there
+    // (kNoKey for none).
+    std::vector<std::int32_t> table_host;
+    std::vector<std::uint64_t> mirror;
+    // Per cache slot, the token whose admission batch last wrote it (0 for
+    // none, or a slot filled outside the doorbell). The device table names a
+    // slot only once that batch is published, which happens at the start of
+    // the second doorbell token after it, on the decode stream, behind a
+    // wait on the batch's copies. A fixed lag rather than "when the copy
+    // lands" keeps residency, and so the GPU/CPU split of every route, a
+    // function of the token history: a greedy run repeats exactly.
+    std::vector<std::uint64_t> slot_batch;
+    std::uint64_t published_through = 0;
+    // Entries changed since the last flush to the decode stream, deduped.
+    std::vector<std::int32_t> dirty;
+    std::vector<std::uint32_t> dirty_mark;
+    std::uint32_t dirty_generation = 1;
+    // Mapped (index, value) pairs the decode stream applies at a token's start.
+    int* pairs_decode = nullptr;
+    std::uint64_t pairs_decode_device = 0;
+    std::uint64_t pairs_capacity = 0;
+    // The two admission batches that can be unpublished at once (this
+    // token's and the last one's), by token parity: their copies' event,
+    // their table entries, and pinned bundles for layers without direct
+    // expert paging. A batch's bundles are free again once it is published.
+    struct Batch {
+        std::uint64_t token = 0;
+        std::uint64_t event = 0;
+        std::vector<std::int32_t> indices;
+        bool pending = false;
+        std::uint8_t* staging = nullptr;
+        std::uint64_t staging_bytes = 0;
+    };
+    Batch batches[2];
+    // Whether this runtime's models pass the per-layer checks; -1 unknown.
+    int layers_ok = -1;
+    bool announced = false;
+    std::uint64_t tokens = 0, layers = 0, hits_total = 0, misses_total = 0;
+    std::uint64_t admissions = 0, admissions_deferred = 0;
+    std::uint64_t external_syncs = 0;
+};
+
 struct FlyweightV2QwenRuntime {
     FlyweightV2Model* model = nullptr;
     bool gemma4 = false;
@@ -1702,6 +1765,7 @@ struct FlyweightV2QwenRuntime {
     std::uint32_t* cpu_flag_host = nullptr;
     std::uint64_t cpu_flag_device = 0;
     std::uint32_t cpu_flag_seq = 0;
+    QwenDoorbellState doorbell;
     // The decode CPU-expert thread (QwenCpuMoeWorker), created on first use.
     std::shared_ptr<QwenCpuMoeWorker> cpu_worker;
     std::uint64_t cpu_worker_mismatches = 0;
@@ -2864,6 +2928,19 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     runtime.predict_host = nullptr;
     flyweight_gpu_host_free(runtime.cpu_flag_host);
     runtime.cpu_flag_host = nullptr;
+    {
+        // The worker that polls these went with cpu_worker.reset() above.
+        auto& bell = runtime.doorbell;
+        flyweight_gpu_host_free(bell.host);
+        flyweight_gpu_host_free(bell.pairs_decode);
+        for (auto& batch : bell.batches) {
+            flyweight_gpu_host_free(batch.staging);
+            if (batch.event) flyweight_gpu_event_destroy(batch.event);
+        }
+        if (bell.table) flyweight_gpu_free(bell.table);
+        if (bell.hits) flyweight_gpu_free(bell.hits);
+        bell = QwenDoorbellState{};
+    }
     runtime.cpu_flag_device = 0;
     runtime.cpu_flag_seq = 0;
     runtime.predict_layer = -1;
@@ -28149,6 +28226,30 @@ struct QwenCpuMoeWorker {
     int prefetch_list[64]{};
     int prefetch_count = 0;
     std::atomic<std::uint64_t> prefetch_bytes{0}, prefetch_layers{0}, prefetch_stopped{0};
+    // Doorbell decode (qwen_doorbell_layer): the decode thread posts one job
+    // per routed layer as it enqueues the layer; the worker waits for the
+    // GPU's ring, computes the misses the GPU published, records the routes
+    // for the post-token admission pass and releases the GPU's wait.
+    struct DoorbellJob {
+        const QwenLayerPlan* layer = nullptr;
+        std::uint32_t layer_number = 0;
+        std::uint32_t target = 0;
+    };
+    struct DoorbellResult {
+        std::uint32_t layer_number = 0;
+        int count = 0;
+        std::array<std::int32_t, QwenDoorbellState::kMaxRoutes> ids{};
+        std::array<std::int32_t, QwenDoorbellState::kMaxRoutes> slots{};
+    };
+    static constexpr std::uint64_t kDoorbellRing = 1024;
+    std::array<DoorbellJob, kDoorbellRing> doorbell_jobs{};
+    std::vector<DoorbellResult> doorbell_results;
+    std::atomic<std::uint64_t> doorbell_posted{0}, doorbell_done{0};
+    std::uint64_t doorbell_base = 0;
+    std::atomic<bool> doorbell_abort{false};
+    int doorbell_top_k = 0;
+    std::uint64_t doorbell_stream = 0;
+    std::vector<float> doorbell_activated;
     std::mutex error_mutex;
     std::exception_ptr error;
     std::thread thread;
@@ -28157,6 +28258,9 @@ struct QwenCpuMoeWorker {
         thread = std::thread([this] { loop(); });
     }
     ~QwenCpuMoeWorker() {
+        // Jobs still posted are released without computing (the GPU must not
+        // be left waiting on a flag), then the loop sees stop and exits.
+        doorbell_abort.store(true, std::memory_order_release);
         stop.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(sleep_mutex);
@@ -28187,10 +28291,119 @@ struct QwenCpuMoeWorker {
                compute_posted.load(std::memory_order_relaxed))
             qwen_cpu_relax();
     }
+    void post_doorbell(const DoorbellJob& job) {
+        const auto index = doorbell_posted.load(std::memory_order_relaxed);
+        if (index - doorbell_done.load(std::memory_order_acquire) >= kDoorbellRing)
+            throw std::runtime_error("native doorbell job ring overflow");
+        doorbell_jobs[index % kDoorbellRing] = job;
+        doorbell_posted.store(index + 1, std::memory_order_release);
+        notify();
+    }
+    void wait_doorbell() const {
+        while (doorbell_done.load(std::memory_order_acquire) !=
+               doorbell_posted.load(std::memory_order_relaxed))
+            qwen_cpu_relax();
+    }
+    void record_error(std::exception_ptr pending) {
+        std::lock_guard<std::mutex> lock(error_mutex);
+        if (!error) error = pending;
+    }
+    void serve_doorbell(std::uint64_t index) {
+        auto& bell = runtime.doorbell;
+        const auto job = doorbell_jobs[index % kDoorbellRing];
+        auto* const seq = reinterpret_cast<volatile std::uint32_t*>(bell.host);
+        auto* const flag = reinterpret_cast<volatile std::uint32_t*>(bell.host + 64);
+        auto* const ids = reinterpret_cast<const volatile std::int32_t*>(bell.host + 128);
+        auto* const weights = reinterpret_cast<const volatile float*>(bell.host + 128 + 256);
+        auto* const slots = reinterpret_cast<const volatile std::int32_t*>(bell.host + 128 + 512);
+        const auto* input = reinterpret_cast<const float*>(bell.host + bell.input_offset);
+        auto* output = reinterpret_cast<float*>(bell.host + bell.output_offset);
+        const int hidden = bell.hidden;
+        const auto rang = [&] {
+            return static_cast<std::int32_t>(*seq - job.target) >= 0;
+        };
+        bool ok = !doorbell_abort.load(std::memory_order_acquire);
+        if (ok) {
+            // A ring that is slow to come is either queued work WDDM has not
+            // submitted yet -- flushed here -- or a stream that failed or ran
+            // dry without ringing, which would otherwise spin forever.
+            using Clock = std::chrono::steady_clock;
+            auto last_flush = Clock::now();
+            std::uint32_t spins = 0;
+            while (!rang()) {
+                qwen_cpu_relax();
+                if ((++spins & 1023u) != 0) continue;
+                if (doorbell_abort.load(std::memory_order_acquire)) { ok = false; break; }
+                const auto now = Clock::now();
+                if (now - last_flush < std::chrono::milliseconds(2)) continue;
+                last_flush = now;
+                const int state = flyweight_gpu_stream_query(doorbell_stream);
+                if (rang()) break;
+                if (state != 1) {
+                    record_error(std::make_exception_ptr(std::runtime_error(
+                        "native doorbell: layer " + std::to_string(job.layer_number) +
+                        " never rang (stream " + (state == 0 ? "idle" : "failed") + ")")));
+                    doorbell_abort.store(true, std::memory_order_release);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        bool computed = false;
+        if (ok) {
+            const int top_k = doorbell_top_k;
+            const auto result_index = index - doorbell_base;
+            std::array<std::int32_t, QwenDoorbellState::kMaxRoutes> selected{};
+            std::array<float, QwenDoorbellState::kMaxRoutes> cpu_weights{};
+            int count = 0;
+            const int experts = static_cast<int>(runtime.model->config.expert_count);
+            try {
+                DoorbellResult* result = result_index < doorbell_results.size()
+                    ? &doorbell_results[result_index] : nullptr;
+                if (result) {
+                    result->layer_number = job.layer_number;
+                    result->count = top_k;
+                }
+                for (int rank = 0; rank < top_k; ++rank) {
+                    const int expert = ids[rank];
+                    const int slot = slots[rank];
+                    if (result) {
+                        result->ids[rank] = expert;
+                        result->slots[rank] = slot;
+                    }
+                    if (expert < 0 || expert >= experts)
+                        throw std::runtime_error("native doorbell: the router selected an invalid expert");
+                    if (slot >= 0) continue;
+                    if (qwen_route_tail_skip() > 0 && rank >= qwen_route_tail_skip()) continue;
+                    selected[count] = expert;
+                    // The eligibility check leaves no per-expert down scale to
+                    // fold in, so the miss keeps the router's weight.
+                    cpu_weights[count] = weights[rank];
+                    ++count;
+                }
+                if (count) {
+                    qwen_cpu_moe(runtime, *job.layer, selected.data(), cpu_weights.data(),
+                                 count, input, doorbell_activated.data(), output);
+                    computed = true;
+                }
+            } catch (...) {
+                record_error(std::current_exception());
+                computed = false;
+            }
+        }
+        // No misses, a failure or an abort all hand the GPU a zero sum: its
+        // wait has to end whatever happened here.
+        if (!computed) std::memset(output, 0, static_cast<std::size_t>(hidden) * sizeof(float));
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        *flag = job.target;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     // Stops a prefetch in flight and waits until the worker is idle; the
     // caller then owns the cores (and the decode team) again.
     void quiesce() {
         cancel.fetch_add(1, std::memory_order_release);
+        wait_doorbell();
         wait_compute();
         while (prefetch_done.load(std::memory_order_acquire) !=
                prefetch_posted.load(std::memory_order_relaxed))
@@ -28212,8 +28425,18 @@ struct QwenCpuMoeWorker {
         qwen_decode_team_reserve = reserve;
         std::uint64_t seen_compute = 0, seen_prefetch = 0;
         int idle_spins = 0;
-        while (!stop.load(std::memory_order_acquire)) {
+        while (!stop.load(std::memory_order_acquire) ||
+               doorbell_posted.load(std::memory_order_acquire) !=
+                   doorbell_done.load(std::memory_order_relaxed)) {
             const auto observed = wake.load(std::memory_order_acquire);
+            // A doorbell job first: the GPU is (or soon will be) waiting on it.
+            const auto bell_done = doorbell_done.load(std::memory_order_relaxed);
+            if (doorbell_posted.load(std::memory_order_acquire) != bell_done) {
+                serve_doorbell(bell_done);
+                doorbell_done.store(bell_done + 1, std::memory_order_release);
+                idle_spins = 0;
+                continue;
+            }
             const auto compute = compute_posted.load(std::memory_order_acquire);
             if (compute != seen_compute) {
                 seen_compute = compute;
@@ -29043,6 +29266,535 @@ static void qwen_run_hybrid_experts(
     }
 }
 
+// ---- The decode doorbell (FLYWEIGHT_DOORBELL=1) ----------------------------
+//
+// The hybrid decode above splits a layer's routes on the host: it waits for
+// the routing result, looks each expert up in the residency map, builds and
+// uploads the grouped kernels' pointer tables, launches them, and only then
+// enqueues the next layer. Under WDDM every one of those steps is an OS
+// submission, and the GPU idles through all of them: a Qwen4-35B Q6_K decode
+// on a 5070 Ti laptop measured the GPU busy 16% of a 23.7 ms token.
+//
+// The doorbell moves the split onto the GPU. qwen_doorbell_publish reads a
+// device copy of the residency, compacts the hits for the counted Q8 grouped
+// kernels, and publishes the routes and its per-rank decision to mapped
+// memory behind a sequence word. The CPU-expert worker polls that word,
+// computes exactly the ranks the GPU called misses, writes their sum to
+// mapped memory and bumps a flag that qwen_flag_wait_add waits on. Nothing in
+// a layer waits for the host, so the decode thread enqueues the whole token
+// up front. Cache bookkeeping and admissions run after the token, in layer
+// order, through the same policy calls; the admissions' copies go on the
+// prefetch stream. An evicted entry is cleared at the next token's start,
+// before anything can read the slot being overwritten; an admitted one is
+// published at the start of the second token on, behind a wait on its
+// copies. That lag is fixed rather than "once the bytes land" because a GPU
+// hit and a CPU miss of one expert differ in the last bits: residency that
+// followed copy timing made greedy output vary from run to run.
+
+// Every routed layer runs the counted Q8 grouped kernels with no per-expert
+// role scale, three roles, and a slot that holds them.
+static bool qwen_doorbell_layers_ok(const FlyweightV2QwenRuntime& runtime) {
+    const int experts = static_cast<int>(runtime.model->config.expert_count);
+    const int hidden = static_cast<int>(runtime.model->config.hidden_size);
+    const int intermediate = static_cast<int>(runtime.moe_intermediate);
+    if (experts <= 0 || hidden <= 0 || intermediate <= 0) return false;
+    constexpr auto none = std::numeric_limits<std::uint64_t>::max();
+    bool any = false;
+    for (const auto& layer : runtime.layers) {
+        if (!qwen_layer_expert_count(runtime, layer)) continue;
+        any = true;
+        if (layer.expert_tensor_count != 3 || layer.mova_v_exps != none ||
+            layer.expert_gate_scale != none || layer.expert_up_scale != none ||
+            layer.expert_down_scale != none)
+            return false;
+        std::uint64_t bytes = 0;
+        for (int role = 0; role < 3; ++role)
+            bytes += runtime.model->tensors[layer.expert_tensors[role]].size / experts;
+        if (bytes > runtime.expert_slot_bytes) return false;
+        const auto gate = runtime.model->tensors[layer.expert_tensors[0]].type;
+        const auto up = runtime.model->tensors[layer.expert_tensors[1]].type;
+        const auto down = runtime.model->tensors[layer.expert_tensors[2]].type;
+        if (!qwen_q8_grouped_swiglu_kernel(gate, up, hidden) ||
+            !qwen_q8_grouped_down_kernel(down, intermediate))
+            return false;
+    }
+    return any;
+}
+
+// Whether this decode step runs on the doorbell. Anything the doorbell does
+// not replicate keeps the host split: profiling and diagnostics (they sync
+// inside the layer), GPU-computed misses, route pruning, the persistent NVFP4
+// cache, and the model families with their own expert layouts.
+static bool qwen_doorbell_token(
+    FlyweightV2QwenRuntime& runtime,
+    const flyweight::v2::ExpertExecutionPolicy& policy, int top_k) {
+    static const bool requested = [] {
+        const char* setting = std::getenv("FLYWEIGHT_DOORBELL");
+        return setting && setting[0] == '1';
+    }();
+    if (!requested) return false;
+    if (flyweight_backend_is_cpu() || flyweight_gpu_is_hip()) return false;
+    if (runtime.nemotron || runtime.gemma4 || !policy.is_hybrid()) return false;
+    if (qwen_hybrid_gpu_miss_mode() != 0 || runtime.expert_native_cache) return false;
+    if (runtime.expert_slots.empty() || !runtime.whole_expert_layer_slots.empty())
+        return false;
+    if (runtime.cuda_profile || qwen_lm_diag_enabled() ||
+        std::getenv("FLYWEIGHT_LM_DIAG") != nullptr)
+        return false;
+    if (runtime.options.expert_top_k > 0 ||
+        (runtime.options.expert_top_p > 0.0f && runtime.options.expert_top_p < 1.0f) ||
+        qwen_route_tail_skip() > 0)
+        return false;
+    if (top_k <= 0 || top_k > QwenDoorbellState::kMaxRoutes) return false;
+    auto& bell = runtime.doorbell;
+    if (bell.layers_ok < 0) {
+        bell.layers_ok = qwen_doorbell_layers_ok(runtime) &&
+            flyweight_gpu_kernel_available("qwen_doorbell_publish") &&
+            flyweight_gpu_kernel_available("qwen_residency_apply") &&
+            flyweight_gpu_kernel_available("qwen_flag_wait_add") &&
+            flyweight_gpu_kernel_available("quantize_q8_blocks") &&
+            flyweight_gpu_kernel_available("quantize_q8_blocks_rows") ? 1 : 0;
+        if (!bell.layers_ok)
+            std::fprintf(stderr,
+                "[flyweight] FLYWEIGHT_DOORBELL=1: this model's routed experts are not "
+                "eligible (needs counted Q8 grouped kernels and no per-expert scales); "
+                "decoding with the host split\n");
+    }
+    return bell.layers_ok == 1;
+}
+
+static void qwen_doorbell_touch(QwenDoorbellState& bell, std::int32_t index) {
+    if (bell.dirty_mark[static_cast<std::size_t>(index)] == bell.dirty_generation) return;
+    bell.dirty_mark[static_cast<std::size_t>(index)] = bell.dirty_generation;
+    bell.dirty.push_back(index);
+}
+
+// (layer, expert) key -> table index, or -1 outside the table.
+static std::int64_t qwen_doorbell_index(
+    const FlyweightV2QwenRuntime& runtime, std::uint64_t key) {
+    const std::uint64_t experts = runtime.model->config.expert_count;
+    const std::uint64_t layer = key >> 32, expert = key & 0xffffffffull;
+    if (layer >= runtime.layers.size() || expert >= experts) return -1;
+    return static_cast<std::int64_t>(layer * experts + expert);
+}
+
+// Allocates on first use, brings the device table in line with the cache's
+// slots, and readies the worker. Called before the token enqueues anything.
+static void qwen_doorbell_begin_token(
+    FlyweightV2QwenRuntime& runtime, int top_k, int hidden) {
+    auto& bell = runtime.doorbell;
+    const std::uint64_t experts = runtime.model->config.expert_count;
+    const std::uint64_t entries = runtime.layers.size() * experts;
+    if (!bell.announced) {
+        bell.announced = true;
+        std::fprintf(stderr,
+            "[flyweight] doorbell decode: the GPU splits cache hits from misses; "
+            "CPU misses hand off through mapped memory (FLYWEIGHT_DOORBELL=1)\n");
+    }
+    if (!bell.host) {
+        bell.hidden = hidden;
+        bell.input_offset = 1024;
+        bell.output_offset = (bell.input_offset +
+            static_cast<std::uint64_t>(hidden) * sizeof(float) + 255) / 256 * 256;
+        const auto bytes = bell.output_offset + static_cast<std::uint64_t>(hidden) * sizeof(float);
+        void* pointer = nullptr;
+        if (flyweight_gpu_host_alloc_mapped(bytes, &pointer, &bell.device) != 0)
+            throw std::runtime_error("native doorbell: mapped allocation failed");
+        bell.host = static_cast<std::uint8_t*>(pointer);
+        std::memset(bell.host, 0, bytes);
+        bell.seq = 0;
+    }
+    if (bell.hidden != hidden)
+        throw std::runtime_error("native doorbell: hidden size changed");
+    if (!bell.hits && flyweight_gpu_alloc(4096, &bell.hits) != 0)
+        throw std::runtime_error("native doorbell: hit table allocation failed");
+    if (!bell.table || bell.table_entries != entries) {
+        if (bell.table) flyweight_gpu_free(bell.table);
+        bell.table = 0;
+        if (flyweight_gpu_alloc(entries * sizeof(std::int32_t), &bell.table) != 0)
+            throw std::runtime_error("native doorbell: residency table allocation failed");
+        // Every byte 0xff: every entry -1.
+        if (flyweight_gpu_memset(bell.table, 0xff, entries * sizeof(std::int32_t),
+                                 runtime.stream) != 0)
+            throw std::runtime_error("native doorbell: residency table reset failed");
+        bell.table_entries = entries;
+        bell.table_host.assign(entries, -1);
+        bell.mirror.clear();
+        bell.dirty.clear();
+        bell.dirty_mark.assign(entries, 0);
+        bell.dirty_generation = 1;
+    }
+    if (bell.pairs_capacity < entries) {
+        flyweight_gpu_host_free(bell.pairs_decode);
+        bell.pairs_decode = nullptr;
+        bell.pairs_capacity = 0;
+        void* decode = nullptr;
+        if (flyweight_gpu_host_alloc_mapped(entries * 2 * sizeof(int), &decode,
+                                            &bell.pairs_decode_device) != 0)
+            throw std::runtime_error("native doorbell: pair buffer allocation failed");
+        bell.pairs_decode = static_cast<int*>(decode);
+        bell.pairs_capacity = entries;
+    }
+    // Publish the batches of two or more doorbell tokens ago: the decode
+    // stream waits on their copies (long since landed, in practice) and the
+    // flush below writes their entries.
+    const auto publish_through = bell.tokens ? bell.tokens - 1 : 0;
+    for (auto& batch : bell.batches) {
+        if (!batch.pending || batch.token > publish_through) continue;
+        if (flyweight_gpu_stream_wait_event(runtime.stream, batch.event) != 0)
+            throw std::runtime_error("native doorbell: admission fence failed");
+        for (const auto index : batch.indices) qwen_doorbell_touch(bell, index);
+        batch.pending = false;
+    }
+    bell.published_through = std::max(bell.published_through, publish_through);
+    // Residency changes made outside the doorbell (prefill seeding, an MTP
+    // verify pass, a host-split token) show up as slots whose key differs
+    // from what the table maps there.
+    bool external = false;
+    if (bell.mirror.size() != runtime.expert_slots.size()) {
+        for (std::size_t index = 0; index < bell.table_host.size(); ++index)
+            if (bell.table_host[index] >= 0) {
+                bell.table_host[index] = -1;
+                qwen_doorbell_touch(bell, static_cast<std::int32_t>(index));
+            }
+        bell.mirror.assign(runtime.expert_slots.size(), QwenDoorbellState::kNoKey);
+        bell.slot_batch.assign(runtime.expert_slots.size(), 0);
+        external = true;
+    }
+    for (std::size_t slot = 0; slot < runtime.expert_slots.size(); ++slot) {
+        const auto& item = runtime.expert_slots[slot];
+        const auto current = item.valid ? item.key : QwenDoorbellState::kNoKey;
+        auto& mapped = bell.mirror[slot];
+        if (current == mapped) continue;
+        external = true;
+        if (mapped != QwenDoorbellState::kNoKey) {
+            const auto index = qwen_doorbell_index(runtime, mapped);
+            if (index >= 0 && bell.table_host[static_cast<std::size_t>(index)] ==
+                                  static_cast<std::int32_t>(slot)) {
+                bell.table_host[static_cast<std::size_t>(index)] = -1;
+                qwen_doorbell_touch(bell, static_cast<std::int32_t>(index));
+            }
+        }
+        if (current != QwenDoorbellState::kNoKey) {
+            const auto index = qwen_doorbell_index(runtime, current);
+            if (index >= 0) {
+                bell.table_host[static_cast<std::size_t>(index)] =
+                    static_cast<std::int32_t>(slot);
+                qwen_doorbell_touch(bell, static_cast<std::int32_t>(index));
+            }
+        }
+        // Filled by another path, whose copy the fence below covers.
+        bell.slot_batch[slot] = 0;
+        mapped = current;
+    }
+    if (!bell.dirty.empty()) {
+        // An external change may name a slot whose copy is still on the
+        // prefetch stream: let it land first.
+        if (external && runtime.verify_admit_pending && runtime.verify_admit_event) {
+            if (flyweight_gpu_stream_wait_event(runtime.stream, runtime.verify_admit_event) != 0)
+                throw std::runtime_error("native doorbell: residency fence failed");
+            ++bell.external_syncs;
+        }
+        int count = static_cast<int>(bell.dirty.size());
+        for (int pair = 0; pair < count; ++pair) {
+            const auto index = bell.dirty[static_cast<std::size_t>(pair)];
+            bell.pairs_decode[2 * pair] = index;
+            // An entry names its slot only once the slot's batch is published.
+            auto value = bell.table_host[static_cast<std::size_t>(index)];
+            if (value >= 0 && bell.slot_batch[static_cast<std::size_t>(value)] >
+                                  bell.published_through)
+                value = -1;
+            bell.pairs_decode[2 * pair + 1] = value;
+        }
+        std::uint64_t table = bell.table, pairs = bell.pairs_decode_device;
+        void* args[] = {&table, &pairs, &count};
+        if (flyweight_gpu_launch_named("qwen_residency_apply",
+                static_cast<std::uint32_t>((count + 255) / 256), 1, 256, 0,
+                runtime.stream, args) != 0)
+            throw std::runtime_error("native doorbell: residency apply failed");
+        bell.dirty.clear();
+        if (++bell.dirty_generation == 0) {
+            std::fill(bell.dirty_mark.begin(), bell.dirty_mark.end(), 0);
+            bell.dirty_generation = 1;
+        }
+    }
+    auto* worker = qwen_cpu_moe_worker(runtime);
+    worker->wait_doorbell();
+    worker->rethrow();
+    worker->doorbell_abort.store(false, std::memory_order_release);
+    worker->doorbell_top_k = top_k;
+    worker->doorbell_stream = runtime.stream;
+    worker->doorbell_results.resize(runtime.layers.size());
+    const auto activated = static_cast<std::size_t>(QwenDoorbellState::kMaxRoutes) *
+        runtime.moe_intermediate;
+    if (worker->doorbell_activated.size() < activated)
+        worker->doorbell_activated.resize(activated);
+    worker->doorbell_base = worker->doorbell_posted.load(std::memory_order_relaxed);
+    ++bell.tokens;
+}
+
+// One routed layer: publish and split, the hits on the GPU, the wait for the
+// CPU's misses. Enqueued behind the router and the shared expert, which have
+// written `normalized`, the routes and `third`.
+template <class Launch>
+static void qwen_doorbell_layer(
+    FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
+    std::uint32_t layer_number, int top_k, int hidden, int intermediate, int experts,
+    std::uint64_t selected_device, std::uint64_t route_weights,
+    std::uint64_t normalized, std::uint64_t activated, std::uint64_t third,
+    Launch& launch) {
+    auto& bell = runtime.doorbell;
+    auto* worker = runtime.cpu_worker.get();
+    unsigned int target = ++bell.seq;
+    const auto& gate_tensor = runtime.model->tensors[layer.expert_tensors[0]];
+    const auto& up_tensor = runtime.model->tensors[layer.expert_tensors[1]];
+    const auto& down_tensor = runtime.model->tensors[layer.expert_tensors[2]];
+    const std::uint64_t gate_bytes = gate_tensor.size / experts;
+    const std::uint64_t up_bytes = up_tensor.size / experts;
+    std::uint64_t table_row = bell.table +
+        static_cast<std::uint64_t>(layer_number) * experts * sizeof(std::int32_t);
+    std::uint64_t cache_base = runtime.expert_cache, slot_bytes = runtime.expert_slot_bytes;
+    std::uint64_t up_offset = gate_bytes, down_offset = gate_bytes + up_bytes;
+    std::uint64_t gate_ptrs = bell.hits, up_ptrs = bell.hits + 512,
+        down_ptrs = bell.hits + 1024, hit_weights = bell.hits + 1536,
+        hit_count = bell.hits + 1792;
+    std::uint64_t host_seq = bell.device, host_ids = bell.device + 128,
+        host_weights = bell.device + 384, host_slots = bell.device + 640,
+        host_input = bell.device + bell.input_offset;
+    std::uint64_t ids = selected_device, weights = route_weights, input = normalized;
+    void* publish_args[] = {&ids, &weights, &input, &table_row, &cache_base, &slot_bytes,
+        &up_offset, &down_offset, &gate_ptrs, &up_ptrs, &down_ptrs, &hit_weights,
+        &hit_count, &host_ids, &host_weights, &host_slots, &host_input, &host_seq,
+        &target, &top_k, &hidden, &experts};
+    launch("qwen_doorbell_publish", 1, 1, 256, publish_args);
+    // The hits: the host split's Q8 grouped kernels, counted from the device.
+    const auto& workspace = runtime.decode_workspace_layout;
+    std::uint64_t q8 = workspace.dense_q8.address(runtime.workspace);
+    std::uint64_t q8_scales = workspace.dense_q8_scales.address(runtime.workspace);
+    int width = hidden;
+    void* quant_args[] = {&input, &q8, &q8_scales, &width};
+    launch("quantize_q8_blocks", static_cast<std::uint32_t>((hidden + 31) / 32), 1, 32, quant_args);
+    const char* swiglu = qwen_q8_grouped_swiglu_kernel(gate_tensor.type, up_tensor.type, hidden);
+    const char* down = qwen_q8_grouped_down_kernel(down_tensor.type, intermediate);
+    if (!swiglu || !down)
+        throw std::runtime_error("native doorbell: no counted Q8 grouped kernel for this layer");
+    std::uint64_t activated_rows = activated;
+    int input_size = hidden, output_size = intermediate, routes = top_k, one_row = 1,
+        scale_stride = hidden / 32;
+    void* swiglu_args[] = {&gate_ptrs, &up_ptrs, &q8, &q8_scales, &activated_rows,
+        &input_size, &output_size, &routes, &hit_count, &routes, &one_row, &scale_stride};
+    launch(swiglu, static_cast<std::uint32_t>(intermediate), static_cast<std::uint32_t>(top_k),
+           qwen_q8_grouped_block(hidden), swiglu_args);
+    std::uint64_t expert_q8 = workspace.expert_q8.address(runtime.workspace);
+    std::uint64_t expert_q8_scales = workspace.expert_q8_scales.address(runtime.workspace);
+    int rows_width = intermediate, rows_stride = (intermediate / 32) * 2;
+    void* rows_args[] = {&activated_rows, &expert_q8, &expert_q8_scales, &rows_width, &rows_stride};
+    launch("quantize_q8_blocks_rows", static_cast<std::uint32_t>((intermediate + 255) / 256),
+           static_cast<std::uint32_t>(top_k), 256, rows_args);
+    std::uint64_t output = third;
+    int down_input = intermediate, down_output = hidden;
+    void* down_args[] = {&down_ptrs, &expert_q8, &expert_q8_scales, &output, &hit_weights,
+        &hit_count, &down_input, &down_output, &routes, &routes, &rows_stride};
+    launch(down, static_cast<std::uint32_t>(hidden), 1, qwen_q8_grouped_block(intermediate),
+           down_args);
+    // The misses: the worker's sum, added once its flag says it is written.
+    std::uint64_t flag = bell.device + 64;
+    std::uint64_t values = bell.device + bell.output_offset;
+    int count = hidden;
+    void* wait_args[] = {&flag, &target, &values, &output, &count};
+    launch("qwen_flag_wait_add", 1, 1, 1024, wait_args);
+    worker->post_doorbell({&layer, layer_number, target});
+    ++bell.layers;
+    // WDDM holds launches in a command buffer until it fills or something
+    // synchronizes; nothing does here any more, so submit the layer now.
+    if (flyweight_gpu_wddm()) (void)flyweight_gpu_stream_query(runtime.stream);
+}
+
+// FLYWEIGHT_DOORBELL_TRACE: running counters every 64 doorbell tokens.
+static void qwen_doorbell_trace(const QwenDoorbellState& bell) {
+    static const bool trace = std::getenv("FLYWEIGHT_DOORBELL_TRACE") != nullptr;
+    if (trace && bell.tokens % 64 == 0)
+        std::fprintf(stderr,
+            "[doorbell] %llu tokens: hit %.1f%%, %.1f admits/token, %.1f deferred/token, "
+            "%llu external syncs\n",
+            static_cast<unsigned long long>(bell.tokens),
+            100.0 * bell.hits_total / std::max<std::uint64_t>(1, bell.hits_total + bell.misses_total),
+            static_cast<double>(bell.admissions) / bell.tokens,
+            static_cast<double>(bell.admissions_deferred) / bell.tokens,
+            static_cast<unsigned long long>(bell.external_syncs));
+}
+
+// After the token's final sync: the worker has served every layer. Replays
+// the token's routes through the cache policy in layer order -- hits as
+// accesses, misses through select_expert_cache_slot -- and queues the
+// admissions' copies on the prefetch stream. Their table entries wait for the
+// batch's publication two doorbell tokens on (QwenDoorbellState::slot_batch).
+static void qwen_doorbell_end_token(
+    FlyweightV2QwenRuntime& runtime,
+    const flyweight::v2::ExpertExecutionPolicy& policy) {
+    auto& bell = runtime.doorbell;
+    auto* worker = runtime.cpu_worker.get();
+    worker->wait_doorbell();
+    worker->rethrow();
+    const std::uint64_t experts = runtime.model->config.expert_count;
+    // Other paths' view of in-flight slots; residency here does not depend
+    // on it (see QwenDoorbellState::slot_batch).
+    if (runtime.verify_admit_pending &&
+        (!runtime.verify_admit_event ||
+         flyweight_gpu_event_query(runtime.verify_admit_event) == 1)) {
+        runtime.verify_admit_pending = false;
+        std::fill(runtime.verify_admit_inflight.begin(),
+                  runtime.verify_admit_inflight.end(), 0);
+    }
+    // This token's batch reuses the slot of the batch two tokens back,
+    // which the start of this token published (its copies have landed).
+    auto& batch = bell.batches[bell.tokens % 2];
+    if (batch.pending)
+        throw std::runtime_error("native doorbell: admission batch still pending");
+    static const int admit_cap = [] {
+        const char* setting = std::getenv("FLYWEIGHT_DOORBELL_ADMITS");
+        return setting ? std::max(0, std::atoi(setting)) : 16;
+    }();
+    struct Admit { std::size_t slot; std::uint32_t layer, expert; std::int64_t index; };
+    std::vector<Admit> admits;
+    const auto used = worker->doorbell_posted.load(std::memory_order_relaxed) -
+        worker->doorbell_base;
+    for (std::uint64_t entry = 0; entry < used && entry < worker->doorbell_results.size(); ++entry) {
+        const auto& result = worker->doorbell_results[entry];
+        const auto layer = result.layer_number;
+        const QwenRouteEpoch route_epoch(runtime);
+        runtime.route_expert_sum += static_cast<std::uint64_t>(result.count);
+        for (int rank = 0; rank < result.count; ++rank) {
+            const auto expert = static_cast<std::uint32_t>(result.ids[rank]);
+            const int slot = result.slots[rank];
+            if (slot >= 0 && static_cast<std::size_t>(slot) < runtime.expert_slots.size()) {
+                auto& item = runtime.expert_slots[static_cast<std::size_t>(slot)];
+                record_expert_cache_hit(runtime, item);
+                const auto& history = record_expert_access(runtime, layer, expert);
+                if (policy.residency_may_change()) item.last_used = history.last_used;
+                item.route_epoch = runtime.expert_route_epoch;
+                ++bell.hits_total;
+                continue;
+            }
+            ++runtime.expert_cache_misses;
+            ++bell.misses_total;
+            const auto key = (static_cast<std::uint64_t>(layer) << 32) | expert;
+            // Resident on the host but not yet in the device table (a batch
+            // not yet published): nothing to admit.
+            if (runtime.expert_residency.count(key) ||
+                static_cast<int>(admits.size()) >= admit_cap) {
+                record_expert_access(runtime, layer, expert);
+                if (!runtime.expert_residency.count(key)) ++bell.admissions_deferred;
+                continue;
+            }
+            const auto slot_index = select_expert_cache_slot(runtime, layer, expert, true);
+            if (slot_index == kNoExpertSlot) continue;
+            auto& item = runtime.expert_slots[slot_index];
+            // select_expert_cache_slot dropped the victim from the host map;
+            // drop it from the table too, on the decode stream before the
+            // next token, which is before anything can read the slot again.
+            const auto previous = bell.mirror.size() > slot_index
+                ? bell.mirror[slot_index] : QwenDoorbellState::kNoKey;
+            if (previous != QwenDoorbellState::kNoKey) {
+                const auto old_index = qwen_doorbell_index(runtime, previous);
+                if (old_index >= 0 && bell.table_host[static_cast<std::size_t>(old_index)] ==
+                                          static_cast<std::int32_t>(slot_index)) {
+                    bell.table_host[static_cast<std::size_t>(old_index)] = -1;
+                    qwen_doorbell_touch(bell, static_cast<std::int32_t>(old_index));
+                }
+            }
+            item.key = key;
+            item.valid = true;
+            item.native_valid = false;
+            item.last_used = ++runtime.expert_clock;
+            item.route_epoch = runtime.expert_route_epoch;
+            runtime.expert_residency[key] = slot_index;
+            if (bell.mirror.size() > slot_index) bell.mirror[slot_index] = key;
+            if (bell.slot_batch.size() > slot_index) bell.slot_batch[slot_index] = bell.tokens;
+            const auto index = qwen_doorbell_index(runtime, key);
+            if (index >= 0)
+                bell.table_host[static_cast<std::size_t>(index)] =
+                    static_cast<std::int32_t>(slot_index);
+            admits.push_back({slot_index, layer, expert, index});
+        }
+    }
+    qwen_doorbell_trace(bell);
+    if (admits.empty()) return;
+    // The copies: straight from the registered mapping where the layer has
+    // direct paging, else through the doorbell's own pinned bundles.
+    const auto stream = runtime.prefetch_stream ? runtime.prefetch_stream : runtime.stream;
+    std::uint64_t staged = 0;
+    for (const auto& admit : admits) {
+        const auto& plan = runtime.layers[admit.layer];
+        const auto slot_base = runtime.expert_cache + admit.slot * runtime.expert_slot_bytes;
+        if (plan.expert_dma) {
+            std::uint64_t offset = 0;
+            for (int role = 0; role < 3; ++role) {
+                const auto& tensor = runtime.model->tensors[plan.expert_tensors[role]];
+                const auto bytes = tensor.size / experts;
+                if (flyweight_gpu_upload(slot_base + offset,
+                        tensor_data(*runtime.model, tensor) + admit.expert * bytes,
+                        bytes, stream) != 0)
+                    throw std::runtime_error("native doorbell: expert upload failed");
+                offset += bytes;
+            }
+            continue;
+        }
+        std::uint64_t bundle = 0;
+        for (int role = 0; role < 3; ++role)
+            bundle += runtime.model->tensors[plan.expert_tensors[role]].size / experts;
+        if (staged + bundle > batch.staging_bytes) {
+            // Sized for the cap on first need; a batch never outgrows it.
+            if (staged != 0)
+                throw std::runtime_error("native doorbell: admission staging overflow");
+            const auto want = static_cast<std::uint64_t>(std::max(1, admit_cap)) *
+                runtime.expert_slot_bytes;
+            flyweight_gpu_host_free(batch.staging);
+            batch.staging = nullptr;
+            batch.staging_bytes = 0;
+            void* pointer = nullptr;
+            if (flyweight_gpu_host_alloc(want, &pointer) != 0)
+                throw std::runtime_error("native doorbell: admission staging allocation failed");
+            batch.staging = static_cast<std::uint8_t*>(pointer);
+            batch.staging_bytes = want;
+        }
+        std::uint64_t copied = 0;
+        for (int role = 0; role < 3; ++role) {
+            const auto& tensor = runtime.model->tensors[plan.expert_tensors[role]];
+            const auto bytes = tensor.size / experts;
+            std::memcpy(batch.staging + staged + copied,
+                        tensor_data(*runtime.model, tensor) + admit.expert * bytes, bytes);
+            copied += bytes;
+        }
+        if (flyweight_gpu_upload(slot_base, batch.staging + staged, copied, stream) != 0)
+            throw std::runtime_error("native doorbell: expert upload failed");
+        staged += copied;
+    }
+    // The table entries wait for the batch's publication; the event marks
+    // its copies.
+    batch.indices.clear();
+    for (const auto& admit : admits)
+        if (admit.index >= 0) batch.indices.push_back(static_cast<std::int32_t>(admit.index));
+    if (!batch.event && flyweight_gpu_event_create(&batch.event) != 0)
+        throw std::runtime_error("native doorbell: admission event failed");
+    if (flyweight_gpu_event_record(batch.event, stream) != 0)
+        throw std::runtime_error("native doorbell: admission event failed");
+    batch.token = bell.tokens;
+    batch.pending = true;
+    // Other paths read the host map, which already names these slots: they
+    // fence on verify_admit_event like any prefetch-stream admission.
+    if (!runtime.verify_admit_event &&
+        flyweight_gpu_event_create(&runtime.verify_admit_event) != 0)
+        throw std::runtime_error("native doorbell: admission event failed");
+    if (flyweight_gpu_event_record(runtime.verify_admit_event, stream) != 0)
+        throw std::runtime_error("native doorbell: admission event failed");
+    runtime.verify_admit_pending = true;
+    if (runtime.verify_admit_inflight.size() < runtime.expert_slots.size())
+        runtime.verify_admit_inflight.resize(runtime.expert_slots.size(), 0);
+    for (const auto& admit : admits) runtime.verify_admit_inflight[admit.slot] = 1;
+    bell.admissions += admits.size();
+}
+
 extern "C" {
 int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t input_token,uint32_t*output_token){return guarded([&]{
     if(!runtime||!output_token)throw std::runtime_error("invalid native Qwen decode arguments");
@@ -29053,9 +29805,18 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
     if(runtime->cache_admission_enabled)
         qwen_freeze_expert_residency(*runtime);
     qwen_absorb_registration(*runtime);
+    const auto expert_phase=runtime->cache_admission_enabled
+        ?flyweight::v2::ExpertExecutionPhase::decode
+        :flyweight::v2::ExpertExecutionPhase::prefill;
+    const auto expert_policy=qwen_expert_policy(*runtime,expert_phase);
+    // The doorbell reads residency from its device table, whose entries name
+    // a slot only once its copy has landed, so it skips the fence below: a
+    // token there does not wait on the previous token's admissions.
+    const bool doorbell_token=!runtime->gemma4&&qwen_doorbell_token(
+        *runtime,expert_policy,static_cast<int>(runtime->model->config.expert_used_count));
     // Slots an MTP verify pass admitted through the staging ring: their
     // uploads ride the prefetch stream, so order this token's kernels after.
-    if(runtime->verify_admit_pending){
+    if(runtime->verify_admit_pending&&!doorbell_token){
         if(flyweight_gpu_stream_wait_event(runtime->stream,runtime->verify_admit_event)!=0)
             throw std::runtime_error("native MTP verify admission fence failed");
         runtime->verify_admit_pending=false;
@@ -29063,10 +29824,6 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
     }
     qwen_route_prior_refresh(*runtime);
     if(runtime->gemma4)return gemma4_decode(*runtime,input_token,*output_token);
-    const auto expert_phase=runtime->cache_admission_enabled
-        ?flyweight::v2::ExpertExecutionPhase::decode
-        :flyweight::v2::ExpertExecutionPhase::prefill;
-    const auto expert_policy=qwen_expert_policy(*runtime,expert_phase);
     qwen_mtp_append_prompt_pair(*runtime,input_token);
     const auto decode_started=std::chrono::steady_clock::now();
     const int hidden_size=static_cast<int>(runtime->model->config.hidden_size);
@@ -29674,6 +30431,7 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
             throw std::runtime_error("native Qwen miss prediction failed");
         runtime->predict_layer=static_cast<int>(current+1);
     };
+    if(doorbell_token)qwen_doorbell_begin_token(*runtime,top_k,hidden_size);
     for(std::uint32_t layer_number=0;layer_number<runtime->layers.size();++layer_number){
         auto&layer=runtime->layers[layer_number];
         auto*profile=runtime->cuda_profile?&runtime->cuda_layer_profiles[layer_number]:nullptr;
@@ -30656,14 +31414,15 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         const auto cpu_output_offset=cpu_activated_offset+device_align(top_k*runtime->moe_intermediate*sizeof(float));
         auto*cpu_weights=reinterpret_cast<float*>(staging+cpu_weights_offset);auto*cpu_input=reinterpret_cast<float*>(staging+cpu_input_offset);auto*cpu_activated=reinterpret_cast<float*>(staging+cpu_activated_offset);auto*cpu_output=reinterpret_cast<float*>(staging+cpu_output_offset);
         // With mapped routes the router already wrote all three (route_publish).
-        if(!mapped_routes){
+        // The doorbell publishes its own copy behind the split.
+        if(!mapped_routes&&!doorbell_token){
         if(flyweight_gpu_download(selected_host,selected_device,top_k*sizeof(std::int32_t),runtime->stream)!=0)throw std::runtime_error("native Qwen route transfer failed");
         if(expert_policy.routed_cpu_execution_allowed()&&
            (flyweight_gpu_download(cpu_weights,route_weights,top_k*sizeof(float),runtime->stream)!=0||
             flyweight_gpu_download(cpu_input,normalized,hidden_size*sizeof(float),runtime->stream)!=0))
             throw std::runtime_error("native Qwen CPU MoE input transfer failed");
         }
-        if(flyweight_gpu_event_record(runtime->route_event,runtime->stream)!=0)throw std::runtime_error("native Qwen route event failed");
+        if(!doorbell_token&&flyweight_gpu_event_record(runtime->route_event,runtime->stream)!=0)throw std::runtime_error("native Qwen route event failed");
         if(profile){profile_record(profile->pre_end);profile_record(profile->shared_start);}
         const int intermediate=static_cast<int>(runtime->moe_intermediate);
         auto enqueue_shared=[&]{
@@ -30754,6 +31513,10 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         }
         if(!shared_launched)enqueue_shared();
         if(profile)profile_record(profile->shared_end);
+        if(doorbell_token){
+            qwen_doorbell_layer(*runtime,layer,layer_number,top_k,hidden_size,intermediate,
+                experts,selected_device,route_weights,normalized,activated,third,launch_named);
+        }else{
         const auto route_wait_started=timing_enabled()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
         // Decode miss prefetch: layer L's expert phase predicted this layer's
         // routes (predict_next_routes below). While the GPU runs the front
@@ -30995,6 +31758,7 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         }
         if(timing_enabled())runtime->expert_page_nanoseconds+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-pager_started).count();
         }
+        }
         // The feed-forward output takes its own norm before rejoining the
         // residual stream, mirroring the post-attention norm above.
         if(runtime->muse)post_rms(third,tensor(13));
@@ -31101,6 +31865,9 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
     if(runtime->cuda_profile)profile_record(runtime->cuda_tail_end);
     const auto tail_wait_started=(timing_enabled()||kernel_profile)?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     if(flyweight_gpu_stream_sync(runtime->stream)!=0)throw std::runtime_error("native Qwen output synchronization failed");
+    // Every routed layer has been served; replay its routes through the
+    // cache policy and queue the admissions.
+    if(doorbell_token)qwen_doorbell_end_token(*runtime,expert_policy);
     if(timing_enabled()||kernel_profile){
         const auto tail_wait_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-tail_wait_started).count();

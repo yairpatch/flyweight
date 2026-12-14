@@ -1344,6 +1344,85 @@ void route_publish(
 }
 
 )FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(// The decode doorbell (FLYWEIGHT_DOORBELL=1): the GPU, not the host, splits a
+// layer's routes into cache hits and misses. `table` is the layer's row of
+// the device residency table (the cache slot holding each expert, -1 when
+// none). Hits are compacted in rank order -- the order the host split used,
+// so the grouped kernels sum the same terms in the same order -- into the
+// pointer tables and `hit_count` the counted Q8 grouped kernels read. The
+// routing result and the per-rank decision (slot or -1) go to mapped host
+// memory beside the expert input, and `host_seq` is bumped to `target` last,
+// so a host thread polling it sees every byte the ring covers. The host then
+// computes exactly the ranks this kernel called misses. One block.
+extern "C" __global__
+void qwen_doorbell_publish(
+    const int* ids,
+    const float* weights,
+    const float* input,
+    const int* table,
+    const unsigned long long cache_base,
+    const unsigned long long slot_bytes,
+    const unsigned long long up_offset,
+    const unsigned long long down_offset,
+    unsigned long long* gate_ptrs,
+    unsigned long long* up_ptrs,
+    unsigned long long* down_ptrs,
+    float* hit_weights,
+    int* hit_count,
+    int* host_ids,
+    float* host_weights,
+    int* host_slots,
+    float* host_input,
+    unsigned int* host_seq,
+    const unsigned int target,
+    const int top_k,
+    const int hidden,
+    const int experts
+) {
+    if (threadIdx.x == 0) {
+        int count = 0;
+        for (int rank = 0; rank < top_k; ++rank) {
+            const int expert = ids[rank];
+            const int slot = expert >= 0 && expert < experts ? table[expert] : -1;
+            host_ids[rank] = expert;
+            host_weights[rank] = weights[rank];
+            host_slots[rank] = slot;
+            if (slot < 0) continue;
+            const unsigned long long base =
+                cache_base + (unsigned long long)slot * slot_bytes;
+            gate_ptrs[count] = base;
+            up_ptrs[count] = base + up_offset;
+            down_ptrs[count] = base + down_offset;
+            hit_weights[count] = weights[rank];
+            ++count;
+        }
+        *hit_count = count;
+    }
+    for (int index = threadIdx.x; index < hidden; index += blockDim.x)
+        host_input[index] = input[index];
+    // Every thread's stores reach host memory before the ring that covers
+    // them: fence, then meet, then one thread rings.
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile unsigned int*)host_seq = target;
+        __threadfence_system();
+    }
+}
+
+// Writes (index, value) pairs into the device residency table. The host
+// dedupes the pairs, so no two touch one entry and the order does not matter.
+extern "C" __global__
+void qwen_residency_apply(
+    int* table,
+    const int* pairs,
+    const int count
+) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < count) table[pairs[2 * index]] = pairs[2 * index + 1];
+}
+
+)FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(// Importance-matrix capture: the column-wise sum of squared activations, which
 // is what says how much each input channel of a weight matrix actually
 // contributes. One thread per column, looping the batch, so the accumulator is

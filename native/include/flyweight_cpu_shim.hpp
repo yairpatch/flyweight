@@ -40,6 +40,7 @@ using nv_bfloat16 = flyweight::cpu::BFloat16;
 inline void __syncthreads() { ::flyweight::cpu::t_scheduler->block_barrier(); }
 inline void __threadfence_block() {}
 inline void __threadfence() {}
+inline void __threadfence_system() {}
 
 // ---------------------------------------------------------------------------
 // Vector types

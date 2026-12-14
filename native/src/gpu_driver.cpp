@@ -1172,6 +1172,11 @@ extern "C" int flyweight_gpu_init(std::int32_t device) {
     return 0;
 }
 
+extern "C" int flyweight_gpu_is_hip() {
+    if (flyweight_backend_is_cpu()) return 0;
+    return platform_is_hip() ? 1 : 0;
+}
+
 extern "C" int flyweight_gpu_wddm() {
     if (flyweight_backend_is_cpu()) return 0;
     return g_wddm;
