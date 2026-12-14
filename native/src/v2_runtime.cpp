@@ -1029,6 +1029,11 @@ struct QwenDoorbellState {
     // Device: the residency table (slot per layer * experts + expert, -1 when
     // none) and the compacted hit tables the grouped kernels read.
     std::uint64_t table = 0, table_entries = 0, hits = 0;
+    // Device: per layer, the experts' role scales (gate, then up * down) for
+    // qwen_doorbell_publish; 0 when no routed layer has any. The host copy
+    // stays alive for the upload.
+    std::uint64_t role_scales = 0;
+    std::vector<float> role_scales_host;
     // The slot each entry names once every admission lands (the host's
     // residency, by table index), and per cache slot the key it maps there
     // (kNoKey for none).
@@ -2939,6 +2944,7 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
         }
         if (bell.table) flyweight_gpu_free(bell.table);
         if (bell.hits) flyweight_gpu_free(bell.hits);
+        if (bell.role_scales) flyweight_gpu_free(bell.role_scales);
         bell = QwenDoorbellState{};
     }
     runtime.cpu_flag_device = 0;
@@ -28399,9 +28405,10 @@ struct QwenCpuMoeWorker {
                     if (slot >= 0) continue;
                     if (qwen_route_tail_skip() > 0 && rank >= qwen_route_tail_skip()) continue;
                     selected[count] = expert;
-                    // The eligibility check leaves no per-expert down scale to
-                    // fold in, so the miss keeps the router's weight.
-                    cpu_weights[count] = weights[rank];
+                    // qwen_cpu_moe applies the gate/up role scales itself; the
+                    // down scale rides in the weight, as in the host split.
+                    cpu_weights[count] = weights[rank] *
+                        qwen_expert_role_scale(runtime, job.layer->expert_down_scale, expert);
                     ++count;
                 }
                 if (count) {
@@ -29366,8 +29373,25 @@ static void qwen_run_hybrid_experts(
 // hit and a CPU miss of one expert differ in the last bits: residency that
 // followed copy timing made greedy output vary from run to run.
 
-// Every routed layer runs the counted Q8 grouped kernels with no per-expert
-// role scale, three roles, and a slot that holds them.
+// The doorbell's hit kernels for a layer: NVFP4's scaled pair, which takes
+// the role scales qwen_doorbell_publish compacts, or the K-quant/codebook
+// pair, which takes none. Null when the layer has neither.
+struct QwenDoorbellKernels { const char* swiglu; const char* down; bool scaled; };
+static QwenDoorbellKernels qwen_doorbell_kernels(
+    const FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
+    int hidden, int intermediate) {
+    const auto gate = runtime.model->tensors[layer.expert_tensors[0]].type;
+    const auto up = runtime.model->tensors[layer.expert_tensors[1]].type;
+    const auto down = runtime.model->tensors[layer.expert_tensors[2]].type;
+    if (qwen_nvfp4_q8_experts(gate, up, down, hidden, intermediate))
+        return {"nvfp4_q8_grouped_swiglu", "nvfp4_q8_grouped_down", true};
+    return {qwen_q8_grouped_swiglu_kernel(gate, up, hidden),
+            qwen_q8_grouped_down_kernel(down, intermediate), false};
+}
+
+// Every routed layer runs counted Q8 grouped kernels, three roles, and a
+// slot that holds them; per-expert role scales only where the kernels take
+// them (NVFP4).
 static bool qwen_doorbell_layers_ok(const FlyweightV2QwenRuntime& runtime) {
     const int experts = static_cast<int>(runtime.model->config.expert_count);
     const int hidden = static_cast<int>(runtime.model->config.hidden_size);
@@ -29378,19 +29402,16 @@ static bool qwen_doorbell_layers_ok(const FlyweightV2QwenRuntime& runtime) {
     for (const auto& layer : runtime.layers) {
         if (!qwen_layer_expert_count(runtime, layer)) continue;
         any = true;
-        if (layer.expert_tensor_count != 3 || layer.mova_v_exps != none ||
-            layer.expert_gate_scale != none || layer.expert_up_scale != none ||
-            layer.expert_down_scale != none)
-            return false;
+        if (layer.expert_tensor_count != 3 || layer.mova_v_exps != none) return false;
         std::uint64_t bytes = 0;
         for (int role = 0; role < 3; ++role)
             bytes += runtime.model->tensors[layer.expert_tensors[role]].size / experts;
         if (bytes > runtime.expert_slot_bytes) return false;
-        const auto gate = runtime.model->tensors[layer.expert_tensors[0]].type;
-        const auto up = runtime.model->tensors[layer.expert_tensors[1]].type;
-        const auto down = runtime.model->tensors[layer.expert_tensors[2]].type;
-        if (!qwen_q8_grouped_swiglu_kernel(gate, up, hidden) ||
-            !qwen_q8_grouped_down_kernel(down, intermediate))
+        const auto kernels = qwen_doorbell_kernels(runtime, layer, hidden, intermediate);
+        if (!kernels.swiglu || !kernels.down) return false;
+        if (!kernels.scaled && (layer.expert_gate_scale != none ||
+                                layer.expert_up_scale != none ||
+                                layer.expert_down_scale != none))
             return false;
     }
     return any;
@@ -29432,7 +29453,8 @@ static bool qwen_doorbell_token(
         if (!bell.layers_ok)
             std::fprintf(stderr,
                 "[flyweight] FLYWEIGHT_DOORBELL=1: this model's routed experts are not "
-                "eligible (needs counted Q8 grouped kernels and no per-expert scales); "
+                "eligible (needs counted Q8 grouped kernels, and per-expert scales only "
+                "on NVFP4); "
                 "decoding with the host split\n");
     }
     return bell.layers_ok == 1;
@@ -29483,6 +29505,34 @@ static void qwen_doorbell_begin_token(
         throw std::runtime_error("native doorbell: hidden size changed");
     if (!bell.hits && flyweight_gpu_alloc(4096, &bell.hits) != 0)
         throw std::runtime_error("native doorbell: hit table allocation failed");
+    if (!bell.role_scales && bell.role_scales_host.empty()) {
+        // Built once: the scales are weights. Left empty (and the kernels
+        // unscaled) when no routed layer carries any.
+        constexpr auto none = std::numeric_limits<std::uint64_t>::max();
+        bool any = false;
+        for (const auto& layer : runtime.layers)
+            any |= layer.expert_gate_scale != none || layer.expert_up_scale != none ||
+                   layer.expert_down_scale != none;
+        if (any) {
+            auto& host = bell.role_scales_host;
+            host.assign(entries * 2, 1.0f);
+            for (std::size_t number = 0; number < runtime.layers.size(); ++number) {
+                const auto& layer = runtime.layers[number];
+                float* row = host.data() + number * experts * 2;
+                for (std::uint64_t expert = 0; expert < experts; ++expert) {
+                    const int e = static_cast<int>(expert);
+                    row[expert] = qwen_expert_role_scale(runtime, layer.expert_gate_scale, e);
+                    row[experts + expert] =
+                        qwen_expert_role_scale(runtime, layer.expert_up_scale, e) *
+                        qwen_expert_role_scale(runtime, layer.expert_down_scale, e);
+                }
+            }
+            const auto bytes = host.size() * sizeof(float);
+            if (flyweight_gpu_alloc(bytes, &bell.role_scales) != 0 ||
+                flyweight_gpu_upload(bell.role_scales, host.data(), bytes, runtime.stream) != 0)
+                throw std::runtime_error("native doorbell: role scale table upload failed");
+        }
+    }
     if (!bell.table || bell.table_entries != entries) {
         if (bell.table) flyweight_gpu_free(bell.table);
         bell.table = 0;
@@ -29623,7 +29673,6 @@ static void qwen_doorbell_layer(
     unsigned int target = ++bell.seq;
     const auto& gate_tensor = runtime.model->tensors[layer.expert_tensors[0]];
     const auto& up_tensor = runtime.model->tensors[layer.expert_tensors[1]];
-    const auto& down_tensor = runtime.model->tensors[layer.expert_tensors[2]];
     const std::uint64_t gate_bytes = gate_tensor.size / experts;
     const std::uint64_t up_bytes = up_tensor.size / experts;
     std::uint64_t table_row = bell.table +
@@ -29632,7 +29681,12 @@ static void qwen_doorbell_layer(
     std::uint64_t up_offset = gate_bytes, down_offset = gate_bytes + up_bytes;
     std::uint64_t gate_ptrs = bell.hits, up_ptrs = bell.hits + 512,
         down_ptrs = bell.hits + 1024, hit_weights = bell.hits + 1536,
-        hit_count = bell.hits + 1792;
+        hit_count = bell.hits + 1792, hit_gate_scales = bell.hits + 2048,
+        hit_up_scales = bell.hits + 2304;
+    const auto kernels = qwen_doorbell_kernels(runtime, layer, hidden, intermediate);
+    std::uint64_t role_scales = kernels.scaled && bell.role_scales
+        ? bell.role_scales + static_cast<std::uint64_t>(layer_number) * experts * 2 * sizeof(float)
+        : 0;
     std::uint64_t host_seq = bell.device, host_ids = bell.device + 128,
         host_weights = bell.device + 384, host_slots = bell.device + 640,
         host_input = bell.device + bell.input_offset;
@@ -29640,7 +29694,7 @@ static void qwen_doorbell_layer(
     void* publish_args[] = {&ids, &weights, &input, &table_row, &cache_base, &slot_bytes,
         &up_offset, &down_offset, &gate_ptrs, &up_ptrs, &down_ptrs, &hit_weights,
         &hit_count, &host_ids, &host_weights, &host_slots, &host_input, &host_seq,
-        &target, &top_k, &hidden, &experts};
+        &target, &top_k, &hidden, &experts, &role_scales, &hit_gate_scales, &hit_up_scales};
     launch("qwen_doorbell_publish", 1, 1, 256, publish_args);
     // The hits: the host split's Q8 grouped kernels, counted from the device.
     const auto& workspace = runtime.decode_workspace_layout;
@@ -29649,15 +29703,19 @@ static void qwen_doorbell_layer(
     int width = hidden;
     void* quant_args[] = {&input, &q8, &q8_scales, &width};
     launch("quantize_q8_blocks", static_cast<std::uint32_t>((hidden + 31) / 32), 1, 32, quant_args);
-    const char* swiglu = qwen_q8_grouped_swiglu_kernel(gate_tensor.type, up_tensor.type, hidden);
-    const char* down = qwen_q8_grouped_down_kernel(down_tensor.type, intermediate);
+    const char* swiglu = kernels.swiglu;
+    const char* down = kernels.down;
     if (!swiglu || !down)
         throw std::runtime_error("native doorbell: no counted Q8 grouped kernel for this layer");
     std::uint64_t activated_rows = activated;
     int input_size = hidden, output_size = intermediate, routes = top_k, one_row = 1,
         scale_stride = hidden / 32;
+    // The scaled kernels read the hit scales; with no table they are 1.
+    std::uint64_t gate_scales = role_scales ? hit_gate_scales : 0;
+    std::uint64_t up_scales = role_scales ? hit_up_scales : 0;
     void* swiglu_args[] = {&gate_ptrs, &up_ptrs, &q8, &q8_scales, &activated_rows,
-        &input_size, &output_size, &routes, &hit_count, &routes, &one_row, &scale_stride};
+        &input_size, &output_size, &routes, &hit_count, &routes, &one_row, &scale_stride,
+        &gate_scales, &up_scales};
     launch(swiglu, static_cast<std::uint32_t>(intermediate), static_cast<std::uint32_t>(top_k),
            qwen_q8_grouped_block(hidden), swiglu_args);
     std::uint64_t expert_q8 = workspace.expert_q8.address(runtime.workspace);
