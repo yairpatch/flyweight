@@ -79,6 +79,8 @@ FLYWEIGHT_API int flyweight_gpu_hip_probe(
 // 1 when the initialized device runs under Windows' WDDM driver model (per-
 // launch OS submission overhead); 0 on Linux, TCC, or the CPU backend.
 FLYWEIGHT_API int flyweight_gpu_wddm();
+// 1 when the GPU backend is HIP/ROCm rather than CUDA.
+FLYWEIGHT_API int flyweight_gpu_is_hip();
 FLYWEIGHT_API int flyweight_gpu_compile(
     const char* source,
     const char* const* options,
