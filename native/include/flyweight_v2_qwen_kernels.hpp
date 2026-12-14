@@ -1353,7 +1353,10 @@ R"FLYWEIGHT_CUDA(// The decode doorbell (FLYWEIGHT_DOORBELL=1): the GPU, not the
 // routing result and the per-rank decision (slot or -1) go to mapped host
 // memory beside the expert input, and `host_seq` is bumped to `target` last,
 // so a host thread polling it sees every byte the ring covers. The host then
-// computes exactly the ranks this kernel called misses. One block.
+// computes exactly the ranks this kernel called misses. `role_scales`, when
+// set, is the layer's per-expert scales, gate at [expert] and up * down at
+// [experts + expert]; each hit's pair goes to hit_gate_scales/hit_up_scales
+// beside its pointers, for the scaled grouped kernels (NVFP4). One block.
 extern "C" __global__
 void qwen_doorbell_publish(
     const int* ids,
@@ -1377,7 +1380,10 @@ void qwen_doorbell_publish(
     const unsigned int target,
     const int top_k,
     const int hidden,
-    const int experts
+    const int experts,
+    const float* role_scales,
+    float* hit_gate_scales,
+    float* hit_up_scales
 ) {
     if (threadIdx.x == 0) {
         int count = 0;
@@ -1394,6 +1400,10 @@ void qwen_doorbell_publish(
             up_ptrs[count] = base + up_offset;
             down_ptrs[count] = base + down_offset;
             hit_weights[count] = weights[rank];
+            if (role_scales) {
+                hit_gate_scales[count] = role_scales[expert];
+                hit_up_scales[count] = role_scales[experts + expert];
+            }
             ++count;
         }
         *hit_count = count;
