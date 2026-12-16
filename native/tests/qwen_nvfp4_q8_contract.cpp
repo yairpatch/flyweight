@@ -1,5 +1,5 @@
 // NVFP4 expert kernels on the decode step's Q8 path: nvfp4_q8_grouped_swiglu
-// and nvfp4_q8_grouped_down against a reference decoded here in double.
+// and nvfp4_q8_grouped_down_tile against a reference decoded here in double.
 //
 // The Q8 kernels decode a 32-value group to int8 (twice an E2M1 code, with
 // half the block's UE4M3 scale) and take dp4a against an int8-quantized
@@ -213,14 +213,25 @@ int check(int hidden, int intermediate, int experts, std::uint32_t seed) {
         const int* counts = nullptr;
         int in = intermediate, on = hidden, tk = 0, ex = experts, scale_stride = stride;
         void* args[] = {&d, &v, &vs, &out, &w, &counts, &in, &on, &tk, &ex, &scale_stride};
-        const std::uint32_t down_block = static_cast<std::uint32_t>(
-            std::min(128, std::max(32, (intermediate / 32 + 31) / 32 * 32)));
-        flyweight_cpu_launch_named("nvfp4_q8_grouped_down", hidden, 1, down_block, 0, 0, args);
-        double worst = 0;
-        for (int r = 0; r < hidden; ++r)
-            worst = std::fmax(worst, std::fabs(output[r] - ref_out[r]) / std::fmax(1.0, out_bound[r]));
-        std::snprintf(label, sizeof label, "nvfp4_q8_grouped_down %dx%d", intermediate, hidden);
-        failures += report(label, worst, 1e-2);
+        // Blocks that cover every (expert, group) item, and one that walks
+        // them; then the doorbell's form, with the count read from memory.
+        const int device_count = experts;
+        for (const std::uint32_t down_block : {128u, 64u, 32u}) {
+            for (const bool counted : {false, true}) {
+                std::fill(output.begin(), output.end(), 0.0f);
+                counts = counted ? &device_count : nullptr;
+                tk = counted ? experts + 1 : 0;
+                ex = counted ? 0 : experts;
+                flyweight_cpu_launch_named("nvfp4_q8_grouped_down_tile", hidden / 4, 1,
+                                           down_block, 0, 0, args);
+                double worst = 0;
+                for (int r = 0; r < hidden; ++r)
+                    worst = std::fmax(worst, std::fabs(output[r] - ref_out[r]) / std::fmax(1.0, out_bound[r]));
+                std::snprintf(label, sizeof label, "nvfp4_q8_grouped_down_tile %dx%d b%u%s",
+                              intermediate, hidden, down_block, counted ? " counted" : "");
+                failures += report(label, worst, 1e-2);
+            }
+        }
     }
     return failures;
 }

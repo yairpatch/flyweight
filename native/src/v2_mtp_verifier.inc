@@ -4745,7 +4745,11 @@ void qwen_prefill_rows(
     const QwenPrefillLend lend(runtime,
         lend_rows||(runtime.prefill_stream_lent&&runtime.stream_lend_small_slots),
         !lend_rows?QwenLendKind::stream
-        :runtime.wide_chunk_slots&&rows>static_cast<int>(runtime.prefill_stream_scratch_rows)
+        // A chunk the ordinary stream scratch cannot hold is wide whatever the
+        // minimum: a checkpoint target may have cut it below that.
+        :runtime.wide_chunk_slots&&
+            (rows>=static_cast<int>(runtime.wide_chunk_min_rows)||
+             rows>static_cast<int>(runtime.prefill_stream_scratch_rows))
             ?QwenLendKind::wide:QwenLendKind::rows);
     qwen_forward_rows(runtime,tokens,rows,nullptr,nullptr);
     if(runtime.options.mtp_drafts){
