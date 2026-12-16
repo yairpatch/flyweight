@@ -1377,7 +1377,7 @@ void qwen_doorbell_publish(
     int* host_slots,
     float* host_input,
     unsigned int* host_seq,
-    const unsigned int target,
+    unsigned int* seq,
     const int top_k,
     const int hidden,
     const int experts,
@@ -1385,39 +1385,87 @@ void qwen_doorbell_publish(
     float* hit_gate_scales,
     float* hit_up_scales
 ) {
-    if (threadIdx.x == 0) {
-        int count = 0;
-        for (int rank = 0; rank < top_k; ++rank) {
-            const int expert = ids[rank];
-            const int slot = expert >= 0 && expert < experts ? table[expert] : -1;
-            host_ids[rank] = expert;
-            host_weights[rank] = weights[rank];
-            host_slots[rank] = slot;
-            if (slot < 0) continue;
-            const unsigned long long base =
-                cache_base + (unsigned long long)slot * slot_bytes;
-            gate_ptrs[count] = base;
-            up_ptrs[count] = base + up_offset;
-            down_ptrs[count] = base + down_offset;
-            hit_weights[count] = weights[rank];
-            if (role_scales) {
-                hit_gate_scales[count] = role_scales[expert];
-                hit_up_scales[count] = role_scales[experts + expert];
-            }
-            ++count;
-        }
-        *hit_count = count;
-    }
+    // The input copy first: its stores drain over the bus during the lookups.
     for (int index = threadIdx.x; index < hidden; index += blockDim.x)
         host_input[index] = input[index];
+    // One thread per route. A single thread walking them paid each lookup's
+    // latency in turn, which was most of this kernel's 11 us.
+    __shared__ int route_slots[64];
+    const int rank = threadIdx.x;
+    const bool routed = rank < top_k;
+    const unsigned int target = threadIdx.x == 0 ? *seq + 1 : 0;
+    int slot = -1;
+    float weight = 0.0f, gate_scale = 1.0f, up_scale = 1.0f;
+    if (routed) {
+        const int expert = ids[rank];
+        const bool valid = expert >= 0 && expert < experts;
+        weight = weights[rank];
+        slot = valid ? table[expert] : -1;
+        if (role_scales && valid) {
+            gate_scale = role_scales[expert];
+            up_scale = role_scales[experts + expert];
+        }
+        host_ids[rank] = expert;
+        host_weights[rank] = weight;
+        host_slots[rank] = slot;
+        route_slots[rank] = slot;
+    }
     // Every thread's stores reach host memory before the ring that covers
     // them: fence, then meet, then one thread rings.
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
+        *seq = target;
         *(volatile unsigned int*)host_seq = target;
         __threadfence_system();
     }
+    // The hits, compacted in rank order.
+    if (routed) {
+        int before = 0, count = 0;
+        for (int other = 0; other < top_k; ++other) {
+            if (route_slots[other] < 0) continue;
+            ++count;
+            if (other < rank) ++before;
+        }
+        if (slot >= 0) {
+            const unsigned long long base =
+                cache_base + (unsigned long long)slot * slot_bytes;
+            gate_ptrs[before] = base;
+            up_ptrs[before] = base + up_offset;
+            down_ptrs[before] = base + down_offset;
+            hit_weights[before] = weight;
+            if (role_scales) {
+                hit_gate_scales[before] = gate_scale;
+                hit_up_scales[before] = up_scale;
+            }
+        }
+        if (rank == 0) *hit_count = count;
+    }
+}
+
+// qwen_flag_wait_add for the doorbell: waits for the flag to reach the GPU's
+// own sequence count, which qwen_doorbell_publish advanced for this layer.
+extern "C" __global__
+void qwen_doorbell_wait_add(
+    const unsigned int* flag,
+    const unsigned int* seq,
+    const float* values,
+    float* out,
+    const int count
+) {
+    if (threadIdx.x == 0) {
+        const unsigned int target = *seq;
+        while ((int)(*(volatile const unsigned int*)flag - target) < 0) {
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    for (int index = threadIdx.x; index < count; index += blockDim.x)
+#if defined(__CUDA_ARCH__)
+        out[index] += __ldcv(values + index);
+#else
+        out[index] += *(volatile const float*)(values + index);
+#endif
 }
 
 // Writes (index, value) pairs into the device residency table. The host
@@ -11627,7 +11675,66 @@ R"FLYWEIGHT_CUDA(
 // 36-byte blocks per 256 values, and q8_weight_row's 32-value tail is half a
 // block, 18 bytes. weight_scale_2 rides in the swiglu's role-scale tables.
 FLYWEIGHT_Q8_GROUPED_SWIGLU_SCALED(nvfp4_q8_grouped_swiglu, nvfp4_q8_decode, 144)
-FLYWEIGHT_Q8_GROUPED_DOWN(nvfp4_q8_grouped_down, nvfp4_q8_decode, 144)
+
+// The down projection, four output rows to a block. FLYWEIGHT_Q8_GROUPED_DOWN
+// runs a 32-thread block per row: 2048 blocks of which half the threads sit
+// idle, each reloading the same activations. Here a thread takes one (expert,
+// group) item, loads its activation once and runs it against the block's four
+// rows. Qwen4-35B-A3B's 512x2048 down with 7 experts on an RTX 5070 Ti laptop:
+// 15 -> 9 us. The gate/up kernel and Q6_K's down gained under 2 us from the
+// same layout, so they keep theirs. Same arguments as the macro's kernels;
+// grid.x = output_size / 4, which must divide, and blocks of at most 128.
+extern "C" __global__
+void nvfp4_q8_grouped_down_tile(
+    const unsigned long long* down_ptrs, const signed char* vectors,
+    const __half* vector_scales, float* output, const float* weights,
+    const int* counts, const int input_size, const int output_size,
+    const int top_k, const int experts, const int scale_stride
+) {
+    const int first = blockIdx.x * 4;
+    const int token = blockIdx.y;
+    if (first >= output_size) return;
+    const int base = counts ? token * top_k : 0;
+    const int count = counts ? counts[token] : experts;
+    const int groups = input_size >> 5;
+    const int items = groups * count;
+    float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int item = threadIdx.x; item < items; item += blockDim.x) {
+        const int rank = item / groups;
+        const int g = item - rank * groups;
+        const int entry = base + rank;
+        const int4* av = (const int4*)(vectors
+            + (long long)entry * input_size + (long long)g * 32);
+        const int4 lo = av[0], hi = av[1];
+        const int acts[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        const float scale = weights[entry]
+            * __half2float(vector_scales[(long long)entry * scale_stride + g]);
+        const unsigned char* expert = (const unsigned char*)down_ptrs[entry];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float s_lo, s_hi;
+            int words[8];
+            nvfp4_q8_decode(q8_weight_row(expert, first + r, input_size, 144),
+                            g, words, &s_lo, &s_hi);
+            partial[r] += scale * q8_group_dot_sym(words, acts, s_lo, s_hi);
+        }
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    __shared__ float down_sums[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        for (int offset = 16; offset > 0; offset >>= 1)
+            partial[r] += __shfl_down_sync(0xffffffffu, partial[r], offset);
+        if (lane == 0) down_sums[warp][r] = partial[r];
+    }
+    __syncthreads();
+    if (threadIdx.x >= 4) return;
+    float total = 0.0f;
+    for (int w = 0; w < (int)(blockDim.x >> 5); ++w)
+        total += down_sums[w][threadIdx.x];
+    output[(long long)(counts ? token : 0) * output_size + first + threadIdx.x] += total;
+}
 
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(

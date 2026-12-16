@@ -87,12 +87,13 @@ class _DoorbellCases:
         cls._dir.cleanup()
 
     def _run(self, doorbell: bool, budget_mib: int, seed: int,
-             path: Path | None = None) -> list[int]:
+             path: Path | None = None, graphs: bool = True) -> list[int]:
         # The budget covers the runtime's base allocations (some 40 MiB here,
         # with the prefill expert stream off) before any expert slot. IQ
         # experts reach the GPU cache only behind a seed.
         env = dict(os.environ, FLYWEIGHT_DOORBELL="1" if doorbell else "0",
-                   FLYWEIGHT_DOORBELL_TRACE="1", FLYWEIGHT_PREFILL_EXPERT_STREAM_MIB="0")
+                   FLYWEIGHT_DOORBELL_TRACE="1", FLYWEIGHT_PREFILL_EXPERT_STREAM_MIB="0",
+                   FLYWEIGHT_DOORBELL_GRAPH="1" if graphs else "0")
         done = subprocess.run(
             [sys.executable, "-c", _CHILD, str(path or self.path), json.dumps(PROMPT),
              str(CONTINUATION), str(budget_mib), str(seed)],
@@ -112,6 +113,12 @@ class _DoorbellCases:
         for _ in range(3):
             self.assertEqual(self._run(True, 45, 4), first)
 
+    def test_layer_graphs_match_separate_launches(self) -> None:
+        # The same kernels in the same order, replayed as one graph a layer.
+        for budget_mib, seed in ((80, 16), (45, 4)):
+            with self.subTest(budget_mib=budget_mib):
+                self.assertEqual(self._run(True, budget_mib, seed),
+                                 self._run(True, budget_mib, seed, graphs=False))
 
 
 @unittest.skipUnless(_gpu_present(), "needs a GPU")

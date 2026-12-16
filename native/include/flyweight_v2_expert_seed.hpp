@@ -13,23 +13,28 @@ constexpr std::uint64_t kAutoLongRequestTokenThreshold = 256;
 // Upload budget for the automatic seed, in bytes rather than time. A
 // wall-clock bound here made the pinned set depend on that run's upload speed
 // (cold NVMe pages, PCIe contention, clock drift), which fed straight into
-// expert placement and made greedy output vary across identical runs. 2 GiB
-// preserves the old bound's intent -- it capped seeding at ~1 s, and 2 GiB is
-// one second at a conservative cold-page-to-VRAM rate -- while making the
-// stop point a pure function of the selection list. On slower disks the seed
-// may now take longer than a second; that trade is deliberate, reproducibility
-// over a hard latency cap.
-constexpr std::uint64_t kAutoMaxUploadBytes = 2ull * 1024 * 1024 * 1024;
+// expert placement and made greedy output vary across identical runs. Bytes make the
+// stop point a pure function of the selection list. 4 GiB holds the whole
+// long-request seed of Qwen4-35B-A3B NVFP4 (48 experts on each of 40 layers,
+// 3.2 GiB) after a wide prompt chunk has emptied most of the cache; at 2 GiB
+// it stopped near 1,200 of the 1,920. On slower disks a cold seed may take
+// longer than a second; that trade is deliberate, reproducibility over a hard
+// latency cap.
+constexpr std::uint64_t kAutoMaxUploadBytes = 4ull * 1024 * 1024 * 1024;
 constexpr std::uint32_t kPromptWeight = 8;
 constexpr std::uint32_t kMinimumPromptTokens = 32;
 constexpr std::uint32_t kUsefulHistoryFrequency = 8;
 
+// `cache_emptied`: the prompt ran a wide chunk, which takes most of the cache
+// for its workspace. A short request then needs the long seed too -- with 4
+// experts a layer its decode ran ~2 ms a token slower, more than the wide
+// chunk had saved on a 1-2K-token prompt.
 constexpr std::size_t auto_experts_per_layer(
         std::size_t cache_slots, std::size_t cache_layers,
-        std::uint64_t requested_generation_tokens) {
+        std::uint64_t requested_generation_tokens, bool cache_emptied = false) {
     if (!cache_layers) return 0;
     const auto capacity = cache_slots / cache_layers;
-    const auto requested = requested_generation_tokens >=
+    const auto requested = cache_emptied || requested_generation_tokens >=
             kAutoLongRequestTokenThreshold
         ? kAutoLongExpertsPerLayer
         : kAutoShortExpertsPerLayer;
