@@ -220,6 +220,9 @@ struct QwenRowsWorkspaceLayout {
     Region qsa_keys;
     Region qsa_block_scores;
     Region qsa_slots;
+    // The union QSA attention's per-tile (block, row mask) lists, their
+    // lengths, and the build's kQsaUnionBuilders block masks.
+    Region qsa_union;
     // Chunk-wide hand-off of the shared expert's output from the core phase
     // to the combine, when the core runs in sub-spans (core_rows < rows) and
     // `third` is sub-span scratch. Zero-sized otherwise.
@@ -244,6 +247,19 @@ constexpr bool use_chunked_delta(
 
 // Rows the batched QSA prefill scores and selects per pass (see qwen_rows).
 inline constexpr std::uint64_t kQsaRowsBatch = 128;
+// Thread blocks of qsa_union_build, each with its own full-context mask.
+inline constexpr std::uint64_t kQsaUnionBuilders = 32;
+
+// Words of one tile's union list (pairs of ints): a row selects at most
+// budget/ratio blocks plus its tail, and no tile sees more blocks than the
+// context holds.
+constexpr std::uint64_t qsa_union_entries(
+    std::uint64_t context, std::uint64_t budget, std::uint64_t ratio
+) {
+    return ratio ? (16 * (budget / ratio + 1) < context / ratio + 1
+                        ? 16 * (budget / ratio + 1) : context / ratio + 1)
+                 : 0;
+}
 
 constexpr QwenRowsWorkspaceLayout qwen_rows(
     std::uint64_t rows, std::uint64_t hidden, std::uint64_t scratch,
@@ -362,16 +378,25 @@ constexpr QwenRowsWorkspaceLayout qwen_rows(
     // projection still wrote a whole chunk into it.
     layout.qsa_keys =
         builder.add(core * (qsa_ratio ? 1 : 0) * qsa_key_len * sizeof(float));
-    // The batched QSA path scores and selects kQsaRowsBatch rows at a time:
-    // one block-score row and one slot list per row, then the batch's list
-    // lengths after the lists. The per-row loop uses the first row of each.
+    // The batched QSA path scores and selects kQsaRowsBatch rows at a time
+    // (one block-score row each). Slot lists are kept for the whole sub-span,
+    // which the union attention reads in one launch: one list per row, then
+    // the lengths after the lists. The per-row loop uses the first row of each.
     const std::uint64_t qsa_batch =
         qsa_ratio ? (core < kQsaRowsBatch ? core : kQsaRowsBatch) : 0;
     layout.qsa_block_scores = builder.add(
         qsa_batch * (qsa_ratio ? context / qsa_ratio + 1 : 0) * sizeof(float));
     layout.qsa_slots = builder.add(
-        qsa_batch * ((qsa_ratio ? qsa_budget + qsa_ratio - 1 : 0) + 1)
+        (qsa_ratio ? core : 0) * ((qsa_ratio ? qsa_budget + qsa_ratio - 1 : 0) + 1)
         * sizeof(std::int32_t));
+    {
+        const std::uint64_t tiles = qsa_ratio ? (core + 15) / 16 : 0;
+        const std::uint64_t entries = qsa_union_entries(context, qsa_budget, qsa_ratio);
+        layout.qsa_union = builder.add(
+            (tiles * (2 * entries + 1)
+             + (qsa_ratio ? kQsaUnionBuilders * (context / qsa_ratio + 1) : 0))
+            * sizeof(std::int32_t));
+    }
     layout.shexp_out = builder.add((split ? rows * hidden : 0) * sizeof(float));
     layout.bytes = builder.bytes();
     return layout;

@@ -18954,6 +18954,277 @@ void qsa_select_rows(
 }
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
+// QSA prefill attention over the union of a 16-row tile's selections. One
+// launch for a whole span, after per-batch selection has filled every row's
+// slot list (rows are span-relative here).
+//
+// qsa_union_build: for each 16-row tile, OR every row's selected blocks (and
+// the block holding its tail) into a per-block row mask, then compact the
+// non-empty blocks, ascending, into (block, mask) pairs. Neighbouring rows
+// pick mostly the same blocks, so the union is ~1.6x one row's list while the
+// attention below reads it once for all 16 rows. A fixed grid of blocks walks
+// the tiles, each owning one `mask_stride`-word mask (cleared per tile up to
+// the tile's last block), so the scratch does not grow with the span.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+extern "C" __global__ __launch_bounds__(256) void qsa_union_build(
+    const int* slots, const int slot_stride, const int* counts, const int rows,
+    const int base, const int ratio, unsigned int* masks, const int mask_stride,
+    int* union_blocks, const int union_stride, int* union_counts
+) {
+    __shared__ int buffer[32];
+    unsigned int* mask = masks + (long long)blockIdx.x * mask_stride;
+    const int tiles = (rows + 15) / 16;
+    for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+        const int first = tile * 16, last = min(first + 16, rows) - 1;
+        const int block_end = (base + last) / ratio + 1;
+        for (int b = threadIdx.x; b < block_end; b += blockDim.x) mask[b] = 0u;
+        __syncthreads();
+        for (int r = first; r <= last; ++r) {
+            const int* list = slots + (long long)r * slot_stride;
+            const int count = counts[r];
+            const unsigned int bit = 1u << (r - first);
+            // Lists are ascending: set the bit once, at a block's first entry.
+            for (int i = threadIdx.x; i < count; i += blockDim.x) {
+                const int block = list[i] / ratio;
+                if (i == 0 || list[i - 1] / ratio != block) atomicOr(&mask[block], bit);
+            }
+        }
+        __syncthreads();
+        int* out = union_blocks + (long long)tile * union_stride * 2;
+        int written = 0;
+        for (int chunk = 0; chunk < block_end; chunk += blockDim.x) {
+            const int b = chunk + threadIdx.x;
+            const unsigned int m = b < block_end ? mask[b] : 0u;
+            int total = 0;
+            const int at = written + qsa_block_exclusive(m != 0u, &total, buffer);
+            if (m) { out[2 * at] = b; out[2 * at + 1] = (int)m; }
+            written += total;
+        }
+        if (threadIdx.x == 0) union_counts[tile] = written;
+        __syncthreads();
+    }
+}
+
+// qsa_union_attention: qwen_attention_prefill_mma_impl's tile -- 16 rows by
+// the 8 query heads of one KV head, f16 tensor cores, running-max softmax,
+// the sigmoid output gate -- walking a tile's union blocks instead of the
+// whole prefix. A key counts for a row only if the row's bit is set on its
+// block and it is not past the row's position (the tail block is shared with
+// later rows). Each row then attends exactly its slot list; the only change
+// from qsa_attention_rows_gqa_q8_256 is summation order and the f16
+// probabilities the mma takes. When every row is still inside the budget the
+// union is the dense prefix in the dense kernel's order.
+template<typename Operand, int head_dim, bool GATE, typename Cache = Operand>
+__device__ __forceinline__ void qsa_union_attention_impl(
+    const float* queries, const float* gates, const Cache* keys,
+    const Cache* values, float* output, const int heads, const int kv_heads,
+    const int rows, const int capacity, const int base_position,
+    const float scale, const int ratio, const int* union_blocks,
+    const int* union_counts, const int union_stride
+) {
+    constexpr int staged_keys = 8192 / head_dim;
+    constexpr int dim_steps = head_dim / 16;
+    constexpr int dim_groups = head_dim / 8;
+    constexpr int stride = head_dim + 8;
+    __shared__ __align__(16) Operand shared_keys[staged_keys * stride];
+    __shared__ __align__(16) Operand shared_values[staged_keys * stride];
+    __shared__ int key_position[staged_keys];
+    __shared__ unsigned int key_mask[staged_keys];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int quad = lane >> 2, slot = lane & 3;
+    const int tile = blockIdx.x, tile_start = tile * 16, kv_head = blockIdx.y;
+    if (kv_head >= kv_heads || heads != kv_heads * 8 || tile_start >= rows ||
+        ratio <= 0 || staged_keys % ratio != 0)
+        return;
+    const int staged_blocks = staged_keys / ratio;
+    const int head = kv_head * 8 + warp;
+    const int row_low = min(tile_start + quad, rows - 1);
+    const int row_high = min(tile_start + quad + 8, rows - 1);
+    const unsigned int bit_low = 1u << (row_low - tile_start);
+    const unsigned int bit_high = 1u << (row_high - tile_start);
+    unsigned int query_operand[dim_steps][4];
+    {
+        const float* low = queries + ((long long)row_low * heads + head) * head_dim;
+        const float* high = queries + ((long long)row_high * heads + head) * head_dim;
+        #pragma unroll
+        for (int step = 0; step < dim_steps; ++step) {
+            const int at = step * 16 + 2 * slot;
+            const float2 a = *reinterpret_cast<const float2*>(low + at);
+            const float2 b = *reinterpret_cast<const float2*>(high + at);
+            const float2 c = *reinterpret_cast<const float2*>(low + at + 8);
+            const float2 e = *reinterpret_cast<const float2*>(high + at + 8);
+            query_operand[step][0] = kv_mma_pack<Operand>(a.x, a.y);
+            query_operand[step][1] = kv_mma_pack<Operand>(b.x, b.y);
+            query_operand[step][2] = kv_mma_pack<Operand>(c.x, c.y);
+            query_operand[step][3] = kv_mma_pack<Operand>(e.x, e.y);
+        }
+    }
+    float sum[dim_groups][4];
+    #pragma unroll
+    for (int t = 0; t < dim_groups; ++t) sum[t][0] = sum[t][1] = sum[t][2] = sum[t][3] = 0.0f;
+    const float masked_score = -__int_as_float(0x7f800000);
+    float maximum_low = masked_score, maximum_high = masked_score;
+    float denominator_low = 0.0f, denominator_high = 0.0f;
+    const int last_low = base_position + row_low;
+    const int last_high = base_position + row_high;
+    const long long head_row = (long long)kv_head * capacity;
+    const int* list = union_blocks + (long long)tile * union_stride * 2;
+    const int block_count = union_counts[tile];
+    for (int block_base = 0; block_base < block_count; block_base += staged_blocks) {
+        const int live_blocks = min(staged_blocks, block_count - block_base);
+        if (threadIdx.x < staged_keys) {
+            const int b = threadIdx.x / ratio;
+            if (b < live_blocks) {
+                key_position[threadIdx.x] =
+                    list[2 * (block_base + b)] * ratio + (threadIdx.x - b * ratio);
+                key_mask[threadIdx.x] = (unsigned int)list[2 * (block_base + b) + 1];
+            } else {
+                key_position[threadIdx.x] = 0x7fffffff;
+                key_mask[threadIdx.x] = 0u;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int index = threadIdx.x; index < staged_keys * dim_groups; index += 256) {
+            const int key = index / dim_groups;
+            const int column = (index - key * dim_groups) * 8;
+            Operand* key_out = shared_keys + key * stride + column;
+            Operand* value_out = shared_values + key * stride + column;
+            const int position = key_position[key];
+            // Past the span's last row only in the newest block, whose
+            // positions there are masked for every row: stage zeros rather
+            // than read cache rows nothing has written.
+            if (position < base_position + rows) {
+                kv_mma_load8(keys, head_row + position, column, head_dim, key_out);
+                kv_mma_load8(values, head_row + position, column, head_dim, value_out);
+            } else {
+                const uint4 zero = {0u, 0u, 0u, 0u};
+                *reinterpret_cast<uint4*>(key_out) = zero;
+                *reinterpret_cast<uint4*>(value_out) = zero;
+            }
+        }
+        __syncthreads();
+        const int steps = (live_blocks * ratio + 15) >> 4;
+        for (int step = 0; step < steps; ++step) {
+            float near[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float far[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const Operand* key_at = shared_keys
+                + (step * 16 + (lane & 7) + ((lane >> 4) << 3)) * stride
+                + ((lane >> 3) & 1) * 8;
+            #pragma unroll
+            for (int dims = 0; dims < dim_steps; ++dims) {
+                unsigned int operand[4];
+                kv_prefill_ldmatrix_x4(operand, key_at + dims * 16);
+                kv_mma_m16n8k16(near, query_operand[dims], operand, (const Operand*)0);
+                kv_mma_m16n8k16(far, query_operand[dims], operand + 2, (const Operand*)0);
+            }
+            float score[8] = {
+                near[0] * scale, near[1] * scale, far[0] * scale, far[1] * scale,
+                near[2] * scale, near[3] * scale, far[2] * scale, far[3] * scale};
+            {
+                const int k = step * 16 + 2 * slot;
+                const int which[4] = {k, k + 1, k + 8, k + 9};
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int position = key_position[which[e]];
+                    const unsigned int m = key_mask[which[e]];
+                    if (!(m & bit_low) || position > last_low) score[e] = masked_score;
+                    if (!(m & bit_high) || position > last_high) score[4 + e] = masked_score;
+                }
+            }
+            float step_low = fmaxf(fmaxf(score[0], score[1]), fmaxf(score[2], score[3]));
+            float step_high = fmaxf(fmaxf(score[4], score[5]), fmaxf(score[6], score[7]));
+            step_low = fmaxf(step_low, __shfl_xor_sync(0xffffffffu, step_low, 1));
+            step_high = fmaxf(step_high, __shfl_xor_sync(0xffffffffu, step_high, 1));
+            step_low = fmaxf(step_low, __shfl_xor_sync(0xffffffffu, step_low, 2));
+            step_high = fmaxf(step_high, __shfl_xor_sync(0xffffffffu, step_high, 2));
+            if (step_low > maximum_low || step_high > maximum_high) {
+                const float next_low = fmaxf(maximum_low, step_low);
+                const float next_high = fmaxf(maximum_high, step_high);
+                // A row that has seen nothing has nothing to rescale (and
+                // -inf - -inf would be NaN).
+                const float factor_low =
+                    maximum_low == masked_score ? 0.0f : __expf(maximum_low - next_low);
+                const float factor_high =
+                    maximum_high == masked_score ? 0.0f : __expf(maximum_high - next_high);
+                maximum_low = next_low;
+                maximum_high = next_high;
+                denominator_low *= factor_low;
+                denominator_high *= factor_high;
+                #pragma unroll
+                for (int t = 0; t < dim_groups; ++t) {
+                    sum[t][0] *= factor_low; sum[t][1] *= factor_low;
+                    sum[t][2] *= factor_high; sum[t][3] *= factor_high;
+                }
+            }
+            // Unlike the dense prefix, a row's first union blocks may all be
+            // masked for it: against a still-empty row every score is -inf
+            // and exp gives 0 with any finite reference.
+            const float reference_low = maximum_low == masked_score ? 0.0f : maximum_low;
+            const float reference_high = maximum_high == masked_score ? 0.0f : maximum_high;
+            #pragma unroll
+            for (int index = 0; index < 4; ++index) {
+                score[index] = __expf(score[index] - reference_low);
+                score[4 + index] = __expf(score[4 + index] - reference_high);
+            }
+            denominator_low += (score[0] + score[1]) + (score[2] + score[3]);
+            denominator_high += (score[4] + score[5]) + (score[6] + score[7]);
+            const unsigned int probability[4] = {
+                kv_mma_pack<Operand>(score[0], score[1]),
+                kv_mma_pack<Operand>(score[4], score[5]),
+                kv_mma_pack<Operand>(score[2], score[3]),
+                kv_mma_pack<Operand>(score[6], score[7])};
+            const Operand* value_at = shared_values
+                + (step * 16 + (lane & 7) + (((lane >> 3) & 1) << 3)) * stride
+                + (lane >> 4) * 8;
+            #pragma unroll
+            for (int dims = 0; dims < dim_steps; ++dims) {
+                unsigned int operand[4];
+                kv_prefill_ldmatrix_x4_transposed(operand, value_at + dims * 16);
+                kv_mma_m16n8k16(sum[2 * dims], probability, operand, (const Operand*)0);
+                kv_mma_m16n8k16(sum[2 * dims + 1], probability, operand + 2, (const Operand*)0);
+            }
+        }
+        __syncthreads();
+    }
+    denominator_low += __shfl_xor_sync(0xffffffffu, denominator_low, 1);
+    denominator_high += __shfl_xor_sync(0xffffffffu, denominator_high, 1);
+    denominator_low += __shfl_xor_sync(0xffffffffu, denominator_low, 2);
+    denominator_high += __shfl_xor_sync(0xffffffffu, denominator_high, 2);
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int row = tile_start + quad + half * 8;
+        if (row >= rows) continue;
+        const float denominator = half ? denominator_high : denominator_low;
+        const long long at = ((long long)row * heads + head) * head_dim + 2 * slot;
+        #pragma unroll
+        for (int t = 0; t < dim_groups; ++t) {
+            float2 value = make_float2(sum[t][half * 2] / denominator,
+                                       sum[t][half * 2 + 1] / denominator);
+            if constexpr (GATE) {
+                const float2 gate = *reinterpret_cast<const float2*>(gates + at + t * 8);
+                value.x = value.x / (1.0f + expf(-fminf(fmaxf(gate.x, -80.0f), 80.0f)));
+                value.y = value.y / (1.0f + expf(-fminf(fmaxf(gate.y, -80.0f), 80.0f)));
+            }
+            *reinterpret_cast<float2*>(output + at + t * 8) = value;
+        }
+    }
+}
+#define QSA_UNION_ATTENTION(name, OPERAND, CACHE) \
+extern "C" __global__ __launch_bounds__(256, 1) void name( \
+    const float* queries, const float* gates, const CACHE* keys, \
+    const CACHE* values, float* output, const int heads, const int kv_heads, \
+    const int rows, const int capacity, const int base_position, \
+    const float scale, const int ratio, const int* union_blocks, \
+    const int* union_counts, const int union_stride) { \
+    qsa_union_attention_impl<OPERAND, 256, true, CACHE>(queries, gates, keys, \
+        values, output, heads, kv_heads, rows, capacity, base_position, scale, \
+        ratio, union_blocks, union_counts, union_stride); }
+QSA_UNION_ATTENTION(qsa_union_attention_gate_q8_256, __half, unsigned char)
+QSA_UNION_ATTENTION(qsa_union_attention_gate_f16_256, __half, __half)
+#endif
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // Sparse attention for a batch of rows over their QSA slot lists: q8_0 cache,
 // 256-dim heads, one thread block per (row, kv head) and one warp per query
 // head of the group (heads / kv_heads <= 8, blockDim 256). Each 32-slot K and

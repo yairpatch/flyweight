@@ -29,6 +29,7 @@ from tests.qwen4exp_gguf_fixture import Qwen4ExpSpec, build_qwen4exp_gguf
 PROMPT = [(7 * i + 3) % 88 + 6 for i in range(52)]
 CONTINUATION = 8
 TRACE = "[qsa] batched prefill"
+UNION_TRACE = "[qsa] union attention"
 SHAPES = {
     "group2": dict(head_dim=256, rotary_dim=64, indexer_top_k=8),
     "group8": dict(head_dim=256, rotary_dim=64, indexer_top_k=8,
@@ -59,7 +60,8 @@ class Qwen4ExpQsaBatchedTest(unittest.TestCase):
              batched: bool = True,
              host_select: bool = False,
              cache_type: str = "q8_0",
-             qsa: str | None = "1") -> tuple[list[int], str]:
+             qsa: str | None = "1",
+             union: bool = True) -> tuple[list[int], str]:
         """`generate`: chunked rows prefill, then decode. `decode`: the whole
         prompt token by token, then the same continuation."""
         script = f"""
@@ -84,6 +86,7 @@ print(json.dumps(out))
             os.environ, FLYWEIGHT_QSA_TRACE="1",
             FLYWEIGHT_PREFILL_ROWS="16",
             FLYWEIGHT_QSA_BATCHED="1" if batched else "0",
+            FLYWEIGHT_QSA_UNION="1" if union else "0",
             FLYWEIGHT_QSA_HOST_SELECT="1" if host_select else "0")
         environment.pop("FLYWEIGHT_QSA", None)
         if qsa is not None:
@@ -110,6 +113,29 @@ print(json.dumps(out))
                     self.assertEqual(len(batched), CONTINUATION)
                     self.assertEqual(batched, looped)
                     self.assertEqual(batched, decoded)
+
+    def test_union_attention_matches_the_row_loop(self) -> None:
+        """On the GPU, groups of exactly 8 attend a whole span at once over
+        the union of each 16-row tile's selections (qsa_union_attention_*),
+        on a q8_0 cache and on f16, which the per-batch kernels do not
+        cover. Each row still attends exactly its own slot list."""
+        if "cuda" not in self.backends:
+            self.skipTest("the union attention runs on the GPU only")
+        path = self.paths["group8"]
+        for cache_type in ("q8_0", "f16"):
+            with self.subTest(cache=cache_type):
+                union, trace = self._run(path, "cuda", "generate", cache_type=cache_type)
+                self.assertIn(UNION_TRACE, trace)
+                looped, _ = self._run(path, "cuda", "generate", batched=False,
+                                      cache_type=cache_type)
+                self.assertEqual(len(union), CONTINUATION)
+                self.assertEqual(union, looped)
+                if cache_type == "q8_0":
+                    per_batch, batch_trace = self._run(
+                        path, "cuda", "generate", union=False)
+                    self.assertIn(TRACE, batch_trace)
+                    self.assertNotIn(UNION_TRACE, batch_trace)
+                    self.assertEqual(union, per_batch)
 
     def test_device_selection_in_decode_matches_the_host(self) -> None:
         """Decode selects on the device (qsa_select_rows for one row, no
