@@ -306,14 +306,16 @@ class Qwen4ExpQsaParityTest(Qwen4ExpForwardParityTest):
 
     @classmethod
     def setUpClass(cls) -> None:
-        # QSA is opt-in (it costs 7-10% decode and a per-slot block-key arena),
-        # so these tests must ask for it explicitly.
-        cls._qsa_previous = os.environ.get("FLYWEIGHT_QSA")
-        os.environ["FLYWEIGHT_QSA"] = "1"
+        # Before the environment: a class skipped here never reaches
+        # tearDownClass, and QSA would stay on for every test after it.
         cls.modeling = _load_transformers()
         if cls.modeling is None:
             raise unittest.SkipTest(
                 "torch and a qwen4_exp-capable transformers are needed")
+        # QSA is opt-in (it costs 7-10% decode and a per-slot block-key arena),
+        # so these tests must ask for it explicitly.
+        cls._qsa_previous = os.environ.get("FLYWEIGHT_QSA")
+        os.environ["FLYWEIGHT_QSA"] = "1"
         cls._directory = tempfile.TemporaryDirectory()
         cls.path = Path(cls._directory.name) / "qwen4exp_qsa.gguf"
         cls.spec = build_qwen4exp_gguf(
