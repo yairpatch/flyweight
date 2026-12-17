@@ -1,0 +1,1267 @@
+// Mistral 5 ("NemoChonk") on the device. Included by v2_mistral5.inc.
+//
+// Everything but the routed experts lives in device memory: the dense weights
+// (BF16 checkpoints are stored as Q8_0, except the routers), the sequences'
+// recurrent state and attention caches, and the activations of one chunk. What
+// is left over is a cache of routed experts.
+//
+// An expert a chunk needs is then in one of three places:
+//   resident   its slot runs on the device straight away;
+//   streamed   enough of the chunk's tokens chose it that copying it over costs
+//              less than computing it here: it goes through a ring of staging
+//              buffers and spare slots, and may stay;
+//   host       HostExperts computes it, and only the sum crosses the bus.
+// Which one is a function of the routes alone, never of timing, so the same
+// requests give the same tokens.
+//
+// The router reads the residual lanes from before the block's mixer, so its
+// answer is on its way to the host while the device is still busy with the
+// mixer and the shared expert.
+
+namespace flyweight::v2::mistral5 {
+
+class DeviceForward {
+public:
+    static std::unique_ptr<DeviceForward> create(
+        const Weights& weights, const FlyweightV2Mistral5Options& options,
+        std::uint32_t capacity, std::uint32_t slots, std::string& reason) {
+        // Emulating the kernels is a test of them, not a way to run a model.
+        if (flyweight_backend_is_cpu() && options.device_mode != FLYWEIGHT_V2_MISTRAL5_DEVICE)
+            return nullptr;
+        reason = unsupported(weights);
+        if (!reason.empty()) return nullptr;
+        if (!flyweight_gpu_available() || flyweight_gpu_init(options.device) != 0) {
+            reason = "no usable GPU";
+            return nullptr;
+        }
+        std::unique_ptr<DeviceForward> device(new DeviceForward(weights, capacity));
+        try {
+            device->prepare(options, slots);
+        } catch (const std::exception& error) {
+            reason = error.what();
+            return nullptr;
+        }
+        return device;
+    }
+
+    ~DeviceForward() {
+        if (stream_) flyweight_gpu_stream_sync(stream_);
+        if (copy_stream_) flyweight_gpu_stream_sync(copy_stream_);
+        for (const auto event : events_) flyweight_gpu_event_destroy(event);
+        for (const auto pointer : device_memory_) flyweight_gpu_free(pointer);
+        for (auto* pointer : host_memory_) flyweight_gpu_host_free(pointer);
+        if (stream_) flyweight_gpu_stream_destroy(stream_);
+        if (copy_stream_) flyweight_gpu_stream_destroy(copy_stream_);
+    }
+    DeviceForward(const DeviceForward&) = delete;
+    DeviceForward& operator=(const DeviceForward&) = delete;
+
+    std::uint32_t position(std::uint32_t slot) const { return sequences_[slot].position; }
+
+    void reset(std::uint32_t slot) {
+        auto& sequence = sequences_[slot];
+        sequence.position = 0;
+        if (recurrent_bytes_)  // the driver refuses to clear nothing
+            check(flyweight_gpu_memset(sequence.recurrent, 0, recurrent_bytes_, stream_), "clear state");
+    }
+
+    void run(std::uint32_t slot, const std::uint32_t* tokens, int count, float* logits) {
+        for (int at = 0; at < count; at += chunk_) {
+            const int take = std::min(chunk_, count - at);
+            forward(sequences_[slot], tokens + at, take, at + take == count ? logits : nullptr);
+        }
+    }
+
+    // position | recurrent state | each attention block's filled rows.
+    std::uint64_t state_size(std::uint32_t slot) const {
+        return state_bytes(sequences_[slot].position);
+    }
+    void save_state(std::uint32_t slot, std::uint8_t* out) {
+        const auto& sequence = sequences_[slot];
+        const std::uint64_t position = sequence.position;
+        std::memcpy(out, &position, 8);
+        out += 8;
+        each_region(sequence, sequence.position, [&](std::uint64_t pointer, std::uint64_t bytes) {
+            if (bytes) check(flyweight_gpu_download(out, pointer, bytes, stream_), "save state");
+            out += bytes;
+        });
+        check(flyweight_gpu_stream_sync(stream_), "save state");
+    }
+    void load_state(std::uint32_t slot, const std::uint8_t* in, std::uint64_t bytes) {
+        auto& sequence = sequences_[slot];
+        std::uint64_t position = 0;
+        std::memcpy(&position, in, 8);
+        if (bytes != state_bytes(position))
+            throw std::runtime_error("mistral5 state is truncated or does not match this model");
+        in += 8;
+        each_region(sequence, position, [&](std::uint64_t pointer, std::uint64_t size) {
+            if (size) check(flyweight_gpu_upload(pointer, in, size, stream_), "restore state");
+            in += size;
+        });
+        check(flyweight_gpu_stream_sync(stream_), "restore state");
+        sequence.position = static_cast<std::uint32_t>(position);
+    }
+
+    void stats(FlyweightV2Mistral5Stats& out) const {
+        out.uses_gpu = 1;
+        out.chunk_tokens = static_cast<std::uint32_t>(chunk_);
+        out.expert_slots = cache_slots_;
+        out.expert_total = static_cast<std::uint32_t>(slot_of_.size());
+        out.dense_bytes = dense_bytes_;
+        out.sequence_bytes = sequence_bytes_;
+        out.expert_cache_bytes = static_cast<std::uint64_t>(cache_slots_) * slot_bytes_;
+        out.expert_hits = hits_;
+        out.expert_misses = misses_;
+        out.expert_uploads = uploads_;
+    }
+
+private:
+    // Rows of one type and width, back to back: every projection of a block
+    // that reads the same vector is one matrix, so it costs one launch.
+    struct Stack {
+        std::uint32_t type = 0;
+        std::uint64_t data = 0;
+        int inputs = 0, outputs = 0;
+    };
+    struct Piece { Matrix matrix; std::size_t rows; };
+    struct Lanes { std::uint64_t read = 0, keep = 0, add = 0; };
+
+    struct DeviceBlock {
+        Lanes mixer_lanes, feed_lanes;
+        std::uint64_t mixer_norm = 0, feed_norm = 0;
+        Stack mixer_in, mixer_out;
+        std::uint64_t taps = 0, rates = 0, gain = 0;                  // delta
+        Stack index_query;                                           // attention
+        std::uint64_t index_q_norm = 0, index_q_bias = 0, index_k_norm = 0, index_k_bias = 0;
+        Stack up, down;
+        std::uint64_t shortcut_read = 0, shortcut_norm = 0, router_bias = 0, latent_norm = 0;
+        Stack router, latent_down, latent_up;
+        int expert_layer = -1;
+    };
+    struct BlockCache {
+        std::uint64_t delta = 0, history = 0, keys = 0, values = 0, index_keys = 0;
+    };
+    struct Sequence {
+        std::uint32_t position = 0;
+        std::uint64_t recurrent = 0;
+        std::vector<BlockCache> blocks;
+    };
+    // A staging buffer and the spare expert slot it uploads into.
+    struct RingEntry {
+        std::uint8_t* stage = nullptr;
+        std::uint64_t uploaded = 0, drained = 0;
+        int slot = -1;
+        bool upload_recorded = false, drain_recorded = false;
+    };
+    // The routes of one expert: `begin`, `count` index route_order_.
+    struct Work { int expert, begin, count; };
+
+    const Weights& w_;
+    const std::uint32_t capacity_;
+    int chunk_ = 0, micro_ = 0, query_rows_ = 0;
+    int max_inputs_ = 0, raw_width_ = 0;
+    bool tensor_cores_ = false;
+    std::uint64_t stream_ = 0, copy_stream_ = 0, routed_event_ = 0;
+    std::vector<std::uint64_t> device_memory_, events_;
+    std::vector<void*> host_memory_;
+    std::vector<DeviceBlock> blocks_;
+    std::vector<const ExpertLayer*> expert_layers_;
+    std::vector<Sequence> sequences_;
+    Stack output_;
+    std::uint64_t readout_ = 0, output_norm_ = 0;
+    std::uint64_t dense_bytes_ = 0, sequence_bytes_ = 0, recurrent_bytes_ = 0;
+
+    // Device scratch, sized for a chunk of T tokens or a micro-batch of M.
+    std::uint64_t lanes_ = 0;                                    // T
+    std::uint64_t input_ = 0, update_ = 0, second_ = 0;          // M x hidden
+    std::uint64_t raw_ = 0, convolved_ = 0, mixed_ = 0, hidden_ = 0;   // M
+    std::uint64_t q8_ = 0, q8_scales_ = 0;                       // M
+    std::uint64_t index_queries_ = 0, scores_ = 0, selected_ = 0, attention_logits_ = 0;
+    std::uint64_t router_logits_ = 0, sums_ = 0;                 // M
+    std::uint64_t ids_ = 0, weights_ = 0, latents_ = 0, partial_ = 0;   // T
+    std::uint64_t expert_hidden_ = 0, host_sums_ = 0, mask_ = 0, tables_ = 0;
+    std::uint64_t logits_ = 0;
+    // Their pinned counterparts on the host.
+    float* stage_embedding_ = nullptr;
+    std::int32_t* stage_ids_ = nullptr;
+    float* stage_weights_ = nullptr;
+    float* stage_latents_ = nullptr;
+    float* stage_sums_ = nullptr;
+    float* stage_logits_ = nullptr;
+    std::uint8_t* stage_mask_ = nullptr;
+    std::uint8_t* stage_tables_ = nullptr;
+    std::uint64_t table_bytes_ = 0, table_used_ = 0;
+
+    // Routed experts.
+    bool device_experts_ = false;
+    int batch_routes_ = 0, host_routes_ = 16;
+    std::uint64_t arena_ = 0, slot_bytes_ = 0, down_offset_ = 0;
+    std::uint32_t cache_slots_ = 0;
+    std::vector<int> slot_of_;             // expert key -> slot, or -1
+    std::vector<int> resident_;            // the keys that have one
+    std::vector<int> resident_at_;         // key -> its place in resident_
+    std::vector<int> free_slots_;
+    std::vector<std::uint64_t> pending_;   // slot -> upload to wait for, or 0
+    std::vector<double> score_;
+    double tick_ = 1.0;
+    std::vector<RingEntry> ring_;
+    std::size_t ring_next_ = 0;
+    HostExperts host_experts_;
+    std::vector<int> route_count_, route_order_;
+    std::vector<Work> resident_work_, stream_work_, host_work_;
+    std::uint64_t hits_ = 0, misses_ = 0, uploads_ = 0;
+
+    static constexpr int kMicro = 512;
+    static constexpr int kRing = 32, kRingBatch = 8;
+    // Tokens after which an expert's past use counts half.
+    static constexpr double kHalfLife = 1024.0;
+    // Copying an expert over costs about as much host memory traffic as
+    // computing it for a few tokens: a newcomer has to be ahead by that many.
+    static constexpr double kAdmitMargin = 4.0;
+    static constexpr int kAdmitPerChunk = 8;
+
+    DeviceForward(const Weights& weights, std::uint32_t capacity)
+        : w_(weights), capacity_(capacity) {}
+
+    static void check(int status, const char* what) {
+        if (status != 0)
+            throw std::runtime_error(std::string("mistral5 GPU error: ") + what + " (" +
+                                     std::to_string(status) + ")");
+    }
+
+    static std::string unsupported(const Weights& weights) {
+        const auto& g = weights.geometry;
+        if (g.delta.key_dim > 128 || g.delta.key_dim % 4 || g.delta.value_dim > 64 ||
+            g.delta.updates > 4)
+            return "its recurrent heads are wider than the GPU kernels allow";
+        if (g.heads && (!g.index_heads || g.index_heads > 4 || !g.index_top_k ||
+                        g.heads % g.kv_heads))
+            return "its attention layout has no GPU kernel";
+        for (const auto& block : weights.blocks)
+            if (block.layout.feed == Feed::experts &&
+                (block.experts.count > 1024 || block.experts.used > 64))
+                return "it has more experts than the GPU router handles";
+        return "";
+    }
+
+    // --- Memory ---------------------------------------------------------------
+
+    std::uint64_t alloc(std::uint64_t bytes) {
+        std::uint64_t pointer = 0;
+        if (flyweight_gpu_alloc(std::max<std::uint64_t>(bytes, 16), &pointer) != 0 || !pointer)
+            throw std::runtime_error("the GPU is out of memory (" +
+                                     std::to_string(bytes >> 20) + " MiB more needed)");
+        device_memory_.push_back(pointer);
+        return pointer;
+    }
+    template <typename T> T* alloc_host(std::uint64_t count) {
+        void* pointer = nullptr;
+        if (flyweight_gpu_host_alloc(std::max<std::uint64_t>(count * sizeof(T), 16), &pointer) != 0 ||
+            !pointer)
+            throw std::runtime_error("cannot allocate pinned host memory");
+        host_memory_.push_back(pointer);
+        return static_cast<T*>(pointer);
+    }
+    std::uint64_t create_event() {
+        std::uint64_t event = 0;
+        check(flyweight_gpu_event_create(&event), "create event");
+        events_.push_back(event);
+        return event;
+    }
+    static std::uint64_t align(std::uint64_t bytes) { return (bytes + 255) & ~std::uint64_t{255}; }
+
+    // What a stack is stored as. Q8_0 halves a BF16 matrix for an error well
+    // under the one its own rounding already carries; `exact` opts out.
+    static std::uint32_t stored_type(const std::vector<Piece>& pieces, int inputs, bool exact) {
+        const auto type = pieces.front().matrix.type;
+        for (const auto& piece : pieces)
+            if (piece.matrix.type != type) return inputs % 32 == 0 ? 8u : 0u;
+        if (type == 30 && !exact && inputs % 32 == 0 && !keep_float()) return 8;
+        if (type == 0 || type == 1 || type == 30 || flyweight::v2::qwen_format(type)) return type;
+        return inputs % 32 == 0 ? 8u : 0u;
+    }
+    static bool keep_float() {
+        const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_DENSE_FLOAT");
+        return setting && setting[0] == '1';
+    }
+    static std::uint64_t stack_bytes(const std::vector<Piece>& pieces, int inputs, bool exact) {
+        std::uint64_t rows = 0;
+        for (const auto& piece : pieces) rows += piece.rows;
+        return rows * row_bytes(stored_type(pieces, inputs, exact), inputs);
+    }
+
+    // Every weight matrix of the model in one place, so that measuring what it
+    // needs and uploading it cannot disagree.
+    template <typename F> void each_stack(F&& visit) {
+        const auto& g = w_.geometry;
+        const auto& d = g.delta;
+        const int n = static_cast<int>(g.hidden);
+        for (std::size_t b = 0; b < w_.blocks.size(); ++b) {
+            const auto& in = w_.blocks[b];
+            auto& out = blocks_[b];
+            const auto& m = in.mixer;
+            if (in.layout.mixer == Mixer::delta) {
+                visit(out.mixer_in, {{m.q, d.query_size()}, {m.k, d.key_size()},
+                                     {m.v, d.value_size()}, {m.gate, d.output_size()},
+                                     {m.beta, static_cast<std::size_t>(d.heads) * d.updates},
+                                     {m.decay, d.heads}}, n, false);
+                visit(out.mixer_out, {{m.out, g.hidden}}, static_cast<int>(d.output_size()), false);
+            } else if (in.layout.mixer == Mixer::attention) {
+                visit(out.mixer_in, {{m.q, g.query_size()}, {m.k, g.kv_size()}, {m.v, g.kv_size()},
+                                     {m.index_k, g.index_dim}, {m.index_weights, g.index_heads}},
+                      n, false);
+                visit(out.index_query,
+                      {{m.index_q, static_cast<std::size_t>(g.index_heads) * g.index_dim}}, n, false);
+                visit(out.mixer_out, {{m.out, g.hidden}}, static_cast<int>(g.query_size()), false);
+            }
+            if (in.layout.feed == Feed::none) continue;
+            visit(out.up, {{in.up, in.feed_hidden}}, n, false);
+            visit(out.down, {{in.down, g.hidden}}, static_cast<int>(in.feed_hidden), false);
+            if (in.layout.feed != Feed::experts) continue;
+            // A routing decision is a comparison, so its logits keep the
+            // precision the checkpoint gives them.
+            visit(out.router, {{in.router, in.experts.count}}, n, true);
+            visit(out.latent_down, {{in.latent_down, in.experts.latent}}, n, false);
+            visit(out.latent_up, {{in.latent_up, g.hidden}}, static_cast<int>(in.experts.latent), false);
+        }
+        visit(output_, {{w_.output, g.vocab}}, n, false);
+    }
+
+    void upload_stack(Stack& stack, const std::vector<Piece>& pieces, int inputs, bool exact,
+                      std::uint8_t* stage, std::uint64_t stage_bytes) {
+        stack.type = stored_type(pieces, inputs, exact);
+        stack.inputs = inputs;
+        const auto bytes = stack_bytes(pieces, inputs, exact);
+        stack.data = alloc(bytes);
+        dense_bytes_ += bytes;
+        const auto stride = row_bytes(stack.type, inputs);
+        const auto batch = static_cast<std::int64_t>(stage_bytes / stride);
+        if (!batch) throw std::runtime_error("mistral5 weight rows are too long to stage");
+        std::uint64_t at = stack.data;
+        for (const auto& piece : pieces) {
+            stack.outputs += static_cast<int>(piece.rows);
+            const auto* source = static_cast<const std::uint8_t*>(piece.matrix.data);
+            const auto from = row_bytes(piece.matrix.type, inputs);
+            const auto total = static_cast<std::int64_t>(piece.rows);
+            for (std::int64_t first = 0; first < total; first += batch) {
+                const auto rows = std::min(batch, total - first);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(matvec_threads())
+#endif
+                {
+                    std::vector<float> values(inputs);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                    for (std::int64_t r = 0; r < rows; ++r) {
+                        const auto* row = source + (first + r) * from;
+                        auto* out = stage + r * stride;
+                        if (piece.matrix.type == stack.type) {
+                            std::memcpy(out, row, stride);
+                            continue;
+                        }
+                        row_decode(row, piece.matrix.type, inputs, values.data());
+                        hf::pack_to(stack.type == 8 ? hf::Target::Q8_0 : hf::Target::F32,
+                                    values.data(), inputs, out);
+                    }
+                }
+                check(flyweight_gpu_upload_sync(at, stage, rows * stride), "upload weights");
+                at += rows * stride;
+            }
+        }
+    }
+
+    // --- Setup ------------------------------------------------------------------
+
+    void compile(std::int32_t device) {
+        std::vector<std::string> storage;
+#if !defined(_WIN32)
+        for (const char* path : {"/opt/cuda/include", "/usr/local/cuda/include", "/usr/include"}) {
+            if (access((std::string(path) + "/cuda_fp16.h").c_str(), R_OK) != 0) continue;
+            storage.push_back(std::string("-I") + path);
+            if (access((std::string(path) + "/cccl/cub/config.cuh").c_str(), R_OK) == 0)
+                storage.push_back(std::string("-I") + path + "/cccl");
+        }
+#endif
+        std::vector<const char*> options;
+        for (const auto& option : storage) options.push_back(option.c_str());
+        std::array<char, 16384> log{};
+        const std::string source = qwen_cuda_corpus() + mistral5_cuda_source;
+        if (flyweight_gpu_compile(source.c_str(), options.data(),
+                                  static_cast<std::int32_t>(options.size()), device, log.data(),
+                                  static_cast<std::int32_t>(log.size())) != 0)
+            throw std::runtime_error(std::string("kernel compilation failed: ") + log.data());
+        // Resolve every kernel while this module is the current one: opening
+        // another model later makes its own module current.
+        for (const char* name : {
+                 "mistral5_lane_init", "mistral5_lane_read", "mistral5_lane_write",
+                 "mistral5_activate", "mistral5_layer_norm", "mistral5_delta_convolve",
+                 "mistral5_delta_chunk",
+                 "mistral5_attention_append", "mistral5_index_scores", "mistral5_index_select",
+                 "mistral5_attention_scores", "mistral5_attention_values", "mistral5_route",
+                 "mistral5_expert_rows", "mistral5_expert_tile", "mistral5_expert_combine",
+                 "f32_matmul_tiled64", "bf16_matmul_tiled64", "qwen_f16_matmul_rows",
+                 "q8_matmul_tiled", "quantize_q8_blocks_rows"})
+            if (!flyweight_gpu_kernel_available(name))
+                throw std::runtime_error(std::string("kernel ") + name + " is missing");
+    }
+
+    std::uint64_t state_bytes(std::uint64_t position) const {
+        const auto& g = w_.geometry;
+        std::uint64_t total = 8 + recurrent_bytes_;
+        for (const auto& block : w_.blocks)
+            if (block.layout.mixer == Mixer::attention)
+                total += position * (2 * g.kv_size() + g.index_dim) * 2;
+        return total;
+    }
+    template <typename F>
+    void each_region(const Sequence& sequence, std::uint64_t position, F&& visit) const {
+        const auto& g = w_.geometry;
+        visit(sequence.recurrent, recurrent_bytes_);
+        for (std::size_t b = 0; b < w_.blocks.size(); ++b) {
+            if (w_.blocks[b].layout.mixer != Mixer::attention) continue;
+            const auto& cache = sequence.blocks[b];
+            visit(cache.keys, position * g.kv_size() * 2);
+            visit(cache.values, position * g.kv_size() * 2);
+            visit(cache.index_keys, position * g.index_dim * 2);
+        }
+    }
+
+    std::uint64_t delta_bytes() const { return w_.geometry.delta.state_size() * sizeof(float); }
+    std::uint64_t history_bytes() const {
+        const auto& g = w_.geometry;
+        return (g.delta.query_size() + g.delta.key_size() + g.delta.value_size()) *
+               g.conv_history() * sizeof(float);
+    }
+
+    // The scratch a chunk of `chunk` tokens needs. Assigns the pointers when
+    // `commit` is set; only adds the sizes up otherwise.
+    std::uint64_t workspace(int chunk, bool commit) {
+        const auto& g = w_.geometry;
+        const auto& d = g.delta;
+        const std::uint64_t T = chunk, M = std::min(chunk, kMicro), n = g.hidden, F = sizeof(float);
+        std::uint64_t total = 0;
+        const auto take = [&](std::uint64_t& pointer, std::uint64_t bytes) {
+            bytes = align(std::max<std::uint64_t>(bytes, 256));
+            total += bytes;
+            if (commit) pointer = alloc(bytes);
+        };
+        std::uint64_t raw = 0, convolved = 0, mixed = 0, wide = 0, inputs = n, experts = 0, used = 0, latent = 0, hidden = 0;
+        bool attends = false;
+        for (const auto& block : w_.blocks) {
+            if (block.layout.mixer == Mixer::delta) {
+                raw = std::max<std::uint64_t>(raw, d.query_size() + d.key_size() + d.value_size() +
+                                              d.output_size() + d.heads * (d.updates + 1ull));
+                convolved = d.query_size() + d.key_size() + d.value_size();
+                mixed = std::max<std::uint64_t>(mixed, d.output_size());
+            } else if (block.layout.mixer == Mixer::attention) {
+                attends = true;
+                raw = std::max<std::uint64_t>(raw, g.query_size() + 2 * g.kv_size() +
+                                              g.index_dim + g.index_heads);
+                mixed = std::max<std::uint64_t>(mixed, g.query_size());
+            }
+            wide = std::max<std::uint64_t>(wide, block.feed_hidden);
+            if (block.layout.feed != Feed::experts) continue;
+            experts = std::max<std::uint64_t>(experts, block.experts.count);
+            used = std::max<std::uint64_t>(used, block.experts.used);
+            latent = std::max<std::uint64_t>(latent, block.experts.latent);
+            hidden = std::max<std::uint64_t>(hidden, block.experts.hidden);
+        }
+        inputs = std::max({inputs, mixed, wide, latent});
+        take(lanes_, T * n * g.lanes * F);
+        take(input_, M * n * F);
+        take(update_, M * n * F);
+        take(second_, M * n * F);
+        take(raw_, M * raw * F);
+        take(convolved_, M * convolved * F);
+        take(mixed_, M * mixed * F);
+        take(hidden_, M * wide * F);
+        take(q8_, M * inputs);
+        take(q8_scales_, M * (inputs / 32 + 2) * F);
+        if (attends) {
+            const std::uint64_t per_row =
+                (static_cast<std::uint64_t>(capacity_) + g.index_top_k * (g.heads + 1ull)) * F;
+            const int rows = static_cast<int>(std::clamp<std::uint64_t>(
+                (64ull << 20) / per_row / 16 * 16, 16, 64));
+            if (commit) query_rows_ = rows;
+            take(index_queries_, static_cast<std::uint64_t>(rows) * g.index_heads * g.index_dim * F);
+            take(scores_, static_cast<std::uint64_t>(rows) * capacity_ * F);
+            take(selected_, static_cast<std::uint64_t>(rows) * g.index_top_k * 4);
+            take(attention_logits_, static_cast<std::uint64_t>(rows) * g.heads * g.index_top_k * F);
+        }
+        const int batch = std::max(chunk, 256);
+        if (experts) {
+            take(router_logits_, M * experts * F);
+            take(sums_, M * latent * F);
+            take(ids_, T * used * 4);
+            take(weights_, T * used * F);
+            take(latents_, T * latent * F);
+            take(expert_hidden_, batch * hidden * F);
+            take(host_sums_, T * latent * F);
+            take(mask_, T * used);
+        }
+        // Also where the chunk's embeddings land before the first block.
+        take(partial_, std::max(T * used * latent, T * n) * F);
+        // Two addresses, two rows and a begin and count for every route is more
+        // than any batch split needs; 256 more per batch covers its alignment.
+        const std::uint64_t tables = experts ? T * used * 32 + (experts + 64) * 1024 : 0;
+        take(tables_, tables);
+        take(logits_, static_cast<std::uint64_t>(g.vocab) * F);
+        if (commit) {
+            chunk_ = chunk;
+            micro_ = static_cast<int>(M);
+            raw_width_ = static_cast<int>(raw);
+            max_inputs_ = static_cast<int>(inputs);
+            batch_routes_ = batch;
+            table_bytes_ = tables;
+            stage_embedding_ = alloc_host<float>(T * n);
+            stage_logits_ = alloc_host<float>(g.vocab);
+            if (experts) {
+                stage_ids_ = alloc_host<std::int32_t>(T * used);
+                stage_weights_ = alloc_host<float>(T * used);
+                stage_latents_ = alloc_host<float>(T * latent);
+                stage_sums_ = alloc_host<float>(T * latent);
+                stage_mask_ = alloc_host<std::uint8_t>(T * used);
+                stage_tables_ = alloc_host<std::uint8_t>(tables);
+            }
+        }
+        return total;
+    }
+
+    void prepare(const FlyweightV2Mistral5Options& options, std::uint32_t slots) {
+        const auto& g = w_.geometry;
+        compile(options.device);
+        check(flyweight_gpu_stream_create(&stream_), "create stream");
+        check(flyweight_gpu_stream_create(&copy_stream_), "create stream");
+        routed_event_ = create_event();
+        FlyweightV2GpuInfo info{};
+        gpu_probe(info, options.device);
+        std::uint64_t free = info.free_memory;
+        if (flyweight_backend_is_cpu()) free = 8ull << 30;
+        tensor_cores_ = !flyweight_backend_is_cpu() &&
+            info.compute_major * 10 + info.compute_minor >= 80 &&
+            flyweight_gpu_kernel_available("q80_q8_mmq");
+        if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_HOST_ROUTES"))
+            host_routes_ = std::max(0, std::atoi(setting));
+
+        blocks_.resize(w_.blocks.size());
+        for (const auto& block : w_.blocks)
+            if (block.layout.feed == Feed::experts) {
+                blocks_[&block - w_.blocks.data()].expert_layer = static_cast<int>(expert_layers_.size());
+                expert_layers_.push_back(&block.experts);
+            }
+        // One slot size serves them all, so every expert layer has to agree.
+        device_experts_ = !expert_layers_.empty();
+        for (const auto* layer : expert_layers_)
+            device_experts_ &= layer->up_type == kMxfp4Type && layer->down_type == kMxfp4Type &&
+                layer->latent == expert_layers_[0]->latent && layer->hidden == expert_layers_[0]->hidden &&
+                layer->count == expert_layers_[0]->count;
+        if (device_experts_) {
+            const std::uint64_t weights =
+                static_cast<std::uint64_t>(expert_layers_[0]->latent) * expert_layers_[0]->hidden;
+            down_offset_ = align(weights / 2 + weights / 32);
+            slot_bytes_ = 2 * down_offset_;
+        }
+
+        // Fit: weights, sequences and a minimal expert ring are fixed; the
+        // chunk gives way before anything else does.
+        std::uint64_t dense = 0;
+        each_stack([&](Stack&, const std::vector<Piece>& pieces, int inputs, bool exact) {
+            dense += align(stack_bytes(pieces, inputs, exact));
+        });
+        std::uint64_t per_sequence = 0;
+        for (const auto& block : w_.blocks) {
+            if (block.layout.mixer == Mixer::delta)
+                recurrent_bytes_ += align(delta_bytes()) + align(history_bytes());
+            else if (block.layout.mixer == Mixer::attention)
+                per_sequence += 2 * align(static_cast<std::uint64_t>(capacity_) * g.kv_size() * 2) +
+                                align(static_cast<std::uint64_t>(capacity_) * g.index_dim * 2);
+        }
+        per_sequence += recurrent_bytes_;
+        sequence_bytes_ = per_sequence * slots;
+        const std::uint64_t margin = info.total_memory >= (2ull << 30) ? (384ull << 20) : 0;
+        const std::uint64_t ring = device_experts_ ? kRing * slot_bytes_ : 0;
+        const std::uint64_t fixed = dense + sequence_bytes_ + ring + margin;
+        // A chunk of any size needs most of the experts, so a prompt is faster
+        // the fewer chunks it takes.
+        int chunk = options.chunk_tokens ? static_cast<int>(std::min(options.chunk_tokens, 8192u)) : 8192;
+        chunk = std::max(1, std::min(chunk, static_cast<int>(capacity_)));
+        const int floor = std::min(chunk, 256);
+        // An automatic chunk may take at most a fifth of what could hold experts.
+        while (chunk > floor &&
+               (fixed + workspace(chunk, false) > free ||
+                (!options.chunk_tokens && workspace(chunk, false) > (free - std::min(free, fixed)) / 5)))
+            chunk = std::max(floor, chunk / 2);
+        const auto scratch = workspace(chunk, false);
+        if (fixed + scratch > free)
+            throw std::runtime_error(
+                "it needs " + std::to_string((fixed + scratch) >> 20) + " MiB of free GPU memory for " +
+                std::to_string(slots) + " x " + std::to_string(capacity_) + " tokens, and " +
+                std::to_string(free >> 20) + " MiB is free");
+
+        workspace(chunk, true);
+        load_weights();
+        load_sequences(slots);
+        if (device_experts_) load_cache(options, free - fixed - scratch);
+        std::fprintf(stderr,
+                     "[flyweight] mistral5: GPU ready (dense %.1f GiB, %u sequence(s) %.1f GiB, "
+                     "room for %u of %zu experts, %.1f GiB, chunk %d)\n",
+                     static_cast<double>(dense_bytes_) / (1ull << 30), slots,
+                     static_cast<double>(sequence_bytes_) / (1ull << 30), cache_slots_,
+                     slot_of_.size(), static_cast<double>(cache_slots_ * slot_bytes_) / (1ull << 30),
+                     chunk_);
+    }
+
+    void load_weights() {
+        {
+            constexpr std::uint64_t kStage = 64ull << 20;
+            void* stage = nullptr;
+            check(flyweight_gpu_host_alloc(kStage, &stage), "pinned staging");
+            struct Release { void* p; ~Release() { flyweight_gpu_host_free(p); } } release{stage};
+            each_stack([&](Stack& stack, const std::vector<Piece>& pieces, int inputs, bool exact) {
+                upload_stack(stack, pieces, inputs, exact, static_cast<std::uint8_t*>(stage), kStage);
+            });
+        }
+        // The small float tensors share one allocation; the first pass below
+        // records where each goes, the second turns offsets into addresses.
+        std::vector<float> pool;
+        std::vector<std::uint64_t*> places;
+        const auto add = [&](std::uint64_t& place, const std::vector<float>& values) {
+            place = pool.size() * sizeof(float);
+            places.push_back(&place);
+            pool.insert(pool.end(), values.begin(), values.end());
+            pool.resize((pool.size() + 63) & ~std::size_t{63});
+        };
+        const auto add_lanes = [&](Lanes& lanes, const LaneGains& gains) {
+            add(lanes.read, gains.read);
+            add(lanes.keep, gains.keep);
+            add(lanes.add, gains.add);
+        };
+        add(readout_, w_.readout);
+        add(output_norm_, w_.output_norm);
+        for (std::size_t b = 0; b < w_.blocks.size(); ++b) {
+            const auto& in = w_.blocks[b];
+            auto& out = blocks_[b];
+            const auto& m = in.mixer;
+            if (in.layout.mixer != Mixer::none) {
+                add_lanes(out.mixer_lanes, in.mixer_lanes);
+                add(out.mixer_norm, in.mixer_norm);
+            }
+            if (in.layout.mixer == Mixer::delta) {
+                std::vector<float> taps(m.q_conv);
+                taps.insert(taps.end(), m.k_conv.begin(), m.k_conv.end());
+                taps.insert(taps.end(), m.v_conv.begin(), m.v_conv.end());
+                add(out.taps, taps);
+                std::vector<float> rates;
+                for (std::size_t h = 0; h < m.a_log.size(); ++h) {
+                    rates.push_back(std::exp(m.a_log[h]));
+                    rates.push_back(m.dt_bias[h]);
+                }
+                add(out.rates, rates);
+                add(out.gain, m.out_norm);
+            } else if (in.layout.mixer == Mixer::attention) {
+                add(out.index_q_norm, m.index_q_norm);
+                add(out.index_q_bias, m.index_q_bias);
+                add(out.index_k_norm, m.index_k_norm);
+                add(out.index_k_bias, m.index_k_bias);
+            }
+            if (in.layout.feed == Feed::none) continue;
+            add_lanes(out.feed_lanes, in.feed_lanes);
+            add(out.feed_norm, in.feed_norm);
+            if (in.layout.feed != Feed::experts) continue;
+            add(out.shortcut_read, in.shortcut_read);
+            add(out.shortcut_norm, in.shortcut_norm);
+            add(out.router_bias, in.router_bias);
+            add(out.latent_norm, in.latent_norm);
+        }
+        const auto base = alloc(pool.size() * sizeof(float));
+        check(flyweight_gpu_upload_sync(base, pool.data(), pool.size() * sizeof(float)), "upload norms");
+        for (auto* place : places) *place += base;
+    }
+
+    void load_sequences(std::uint32_t slots) {
+        const auto& g = w_.geometry;
+        sequences_.resize(slots);
+        for (std::uint32_t s = 0; s < slots; ++s) {
+            auto& sequence = sequences_[s];
+            sequence.recurrent = alloc(recurrent_bytes_);
+            sequence.blocks.resize(w_.blocks.size());
+            std::uint64_t at = sequence.recurrent;
+            for (std::size_t b = 0; b < w_.blocks.size(); ++b) {
+                auto& cache = sequence.blocks[b];
+                if (w_.blocks[b].layout.mixer == Mixer::delta) {
+                    cache.delta = at;
+                    cache.history = at + align(delta_bytes());
+                    at = cache.history + align(history_bytes());
+                } else if (w_.blocks[b].layout.mixer == Mixer::attention) {
+                    cache.keys = alloc(align(static_cast<std::uint64_t>(capacity_) * g.kv_size() * 2));
+                    cache.values = alloc(align(static_cast<std::uint64_t>(capacity_) * g.kv_size() * 2));
+                    cache.index_keys = alloc(align(static_cast<std::uint64_t>(capacity_) * g.index_dim * 2));
+                }
+            }
+            reset(s);
+        }
+    }
+
+    void load_cache(const FlyweightV2Mistral5Options& options, std::uint64_t spare) {
+        const std::size_t total = expert_layers_.size() * expert_layers_[0]->count;
+        std::uint64_t room = spare;
+        if (options.expert_cache_bytes) room = std::min(room, options.expert_cache_bytes);
+        cache_slots_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(total, room / slot_bytes_));
+        // What the probe calls free is not always one piece.
+        for (;; cache_slots_ = cache_slots_ / 8 * 7) {
+            std::uint64_t pointer = 0;
+            if (flyweight_gpu_alloc((cache_slots_ + kRing) * slot_bytes_, &pointer) == 0 && pointer) {
+                device_memory_.push_back(pointer);
+                arena_ = pointer;
+                break;
+            }
+            if (!cache_slots_) throw std::runtime_error("the GPU is out of memory for routed experts");
+        }
+        slot_of_.assign(total, -1);
+        resident_at_.assign(total, -1);
+        score_.assign(total, 0.0);
+        pending_.assign(cache_slots_ + kRing, 0);
+        for (int s = static_cast<int>(cache_slots_) - 1; s >= 0; --s) free_slots_.push_back(s);
+        auto* stage = alloc_host<std::uint8_t>(kRing * slot_bytes_);
+        ring_.resize(kRing);
+        for (int r = 0; r < kRing; ++r) {
+            ring_[r].stage = stage + r * slot_bytes_;
+            ring_[r].slot = static_cast<int>(cache_slots_) + r;
+            ring_[r].uploaded = create_event();
+            ring_[r].drained = create_event();
+        }
+    }
+
+    // --- Launching ----------------------------------------------------------------
+
+    template <typename... Args>
+    void launch(const char* name, std::int64_t grid_x, std::int64_t grid_y, int block,
+                std::uint32_t shared, Args... args) const {
+        void* pointers[] = {static_cast<void*>(&args)...};
+        const int status = flyweight_gpu_launch_named(
+            name, static_cast<std::uint32_t>(grid_x), static_cast<std::uint32_t>(grid_y),
+            static_cast<std::uint32_t>(block), shared, stream_, pointers);
+        if (status != 0) check(status, name);
+    }
+    static std::int64_t tiles(std::int64_t count, std::int64_t size) { return (count + size - 1) / size; }
+
+    // output[rows][stack.outputs] = input[rows][stack.inputs] * stack^T
+    void project(const Stack& stack, std::uint64_t input, std::uint64_t output, int rows) const {
+        const int inputs = stack.inputs, outputs = stack.outputs;
+        const std::uint64_t matrix = stack.data;
+        if (rows == 1) {
+            check(qwen_gpu_matvec_by_type(stack.type, matrix, input, output, inputs, outputs, stream_),
+                  "matrix-vector product");
+            return;
+        }
+        if (stack.type == 0 || stack.type == 30) {
+            launch(stack.type == 0 ? "f32_matmul_tiled64" : "bf16_matmul_tiled64",
+                   tiles(outputs, 64), tiles(rows, 64), 256, 0, matrix, input, output, inputs,
+                   outputs, rows);
+            return;
+        }
+        const auto* format = flyweight::v2::qwen_format(stack.type);
+        if (format && format->matmul_q8_mmq && tensor_cores_ && inputs % 256 == 0 && rows >= 8) {
+            const int scale_stride = inputs / 32 * 2;
+            launch("quantize_q8_blocks_rows", tiles(inputs, 256), rows, 256, 0, input, q8_,
+                   q8_scales_, inputs, scale_stride);
+            const auto shape = qwen_mmq_shape();
+            const int tile_rows = format->mmq_min ? kQ8MmqMinRows : shape.rows();
+            const int tile_tokens = format->mmq_min ? kQ8MmqMinTokens : shape.tokens();
+            const int threads = format->mmq_min ? kQ8MmqMinThreads : shape.threads();
+            const std::uint32_t shared = format->mmq_dynamic_shared && !format->mmq_min
+                ? qwen_mmq_dynamic_shared(shape) : 0u;
+            for (int first = 0; first < rows; first += tile_tokens) {
+                const int count = std::min(tile_tokens, rows - first);
+                launch(format->matmul_q8_mmq, tiles(outputs, tile_rows), 1, threads, shared, matrix,
+                       q8_ + static_cast<std::uint64_t>(first) * inputs,
+                       q8_scales_ + static_cast<std::uint64_t>(first) * scale_stride * 2,
+                       output + static_cast<std::uint64_t>(first) * outputs * sizeof(float),
+                       inputs, outputs, count, scale_stride);
+            }
+            return;
+        }
+        if (format && format->matmul_rows) {
+            const auto grid = format->matmul_rows_grid;
+            const bool tiled = grid == flyweight::v2::RowsMatmulGrid::tiled32;
+            const bool quad = grid == flyweight::v2::RowsMatmulGrid::quad_pack;
+            launch(format->matmul_rows, tiled ? tiles(outputs, 32) : outputs,
+                   tiled ? tiles(rows, 32) : quad ? tiles(rows, 4) : rows, 256, 0, matrix, input,
+                   output, inputs, outputs, rows);
+            return;
+        }
+        for (int r = 0; r < rows; ++r)
+            check(qwen_gpu_matvec_by_type(
+                      stack.type, matrix,
+                      input + static_cast<std::uint64_t>(r) * inputs * sizeof(float),
+                      output + static_cast<std::uint64_t>(r) * outputs * sizeof(float), inputs,
+                      outputs, stream_), "matrix-vector product");
+    }
+
+    std::uint64_t lanes_at(int row) const {
+        const auto& g = w_.geometry;
+        return lanes_ + static_cast<std::uint64_t>(row) * g.hidden * g.lanes * sizeof(float);
+    }
+    void read(int row, int rows, std::uint64_t gains, std::uint64_t norm, std::uint64_t out) const {
+        const auto& g = w_.geometry;
+        launch("mistral5_lane_read", rows, 1, 256, 0, lanes_at(row), gains, norm, out,
+               static_cast<int>(g.hidden), static_cast<int>(g.lanes), g.norm_epsilon);
+    }
+    void write(int row, int rows, const Lanes& lanes, std::uint64_t second) const {
+        const auto& g = w_.geometry;
+        launch("mistral5_lane_write", tiles(g.hidden, 256), rows, 256, 0, lanes_at(row), lanes.keep,
+               lanes.add, update_, second, static_cast<int>(g.hidden), static_cast<int>(g.lanes));
+    }
+    template <typename F> void each_micro(int count, F&& body) const {
+        for (int at = 0; at < count; at += micro_) body(at, std::min(micro_, count - at));
+    }
+
+    // --- The forward ---------------------------------------------------------------
+
+    void forward(Sequence& sequence, const std::uint32_t* tokens, int count, float* logits) {
+        const auto& g = w_.geometry;
+        const int n = static_cast<int>(g.hidden);
+        // The staging buffers below may still be feeding the previous chunk.
+        check(flyweight_gpu_stream_sync(stream_), "finish the previous chunk");
+        const auto stride = row_bytes(w_.embedding.type, n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(matvec_threads()) if (count >= 32)
+#endif
+        for (int t = 0; t < count; ++t)
+            row_decode(static_cast<const std::uint8_t*>(w_.embedding.data) + tokens[t] * stride,
+                       w_.embedding.type, n, stage_embedding_ + static_cast<std::size_t>(t) * n);
+        check(flyweight_gpu_upload(partial_, stage_embedding_,
+                                   static_cast<std::uint64_t>(count) * n * sizeof(float), stream_),
+              "upload embeddings");
+        launch("mistral5_lane_init", tiles(n, 256), count, 256, 0, partial_, lanes_, n,
+               static_cast<int>(g.lanes));
+        // Uses are counted in ever larger units rather than by decaying every
+        // score; start the units over before they run out of range.
+        tick_ *= std::exp2(count / kHalfLife);
+        if (tick_ > 1e100) {
+            for (auto& score : score_) score /= tick_;
+            tick_ = 1.0;
+        }
+        int admissions = kAdmitPerChunk;
+
+        for (std::size_t b = 0; b < blocks_.size(); ++b) {
+            const auto& layout = w_.blocks[b].layout;
+            const auto& block = blocks_[b];
+            if (layout.feed == Feed::experts) start_routing(b, count);
+            if (layout.mixer == Mixer::delta) {
+                each_micro(count, [&](int at, int rows) {
+                    read(at, rows, block.mixer_lanes.read, block.mixer_norm, input_);
+                    delta(block, sequence.blocks[b], rows);
+                    write(at, rows, block.mixer_lanes, 0);
+                });
+            } else if (layout.mixer == Mixer::attention) {
+                each_micro(count, [&](int at, int rows) {
+                    read(at, rows, block.mixer_lanes.read, block.mixer_norm, input_);
+                    attention(block, sequence.blocks[b], static_cast<int>(sequence.position) + at, rows);
+                    write(at, rows, block.mixer_lanes, 0);
+                });
+            }
+            if (layout.feed == Feed::dense) {
+                each_micro(count, [&](int at, int rows) {
+                    feed_forward(b, at, rows);
+                    write(at, rows, block.feed_lanes, 0);
+                });
+            } else if (layout.feed == Feed::experts) {
+                // With a single micro-batch the shared expert can run while the
+                // host is still looking at the routes.
+                const bool early = count <= micro_;
+                if (early) feed_forward(b, 0, count);
+                const std::uint64_t host = run_experts(b, count, admissions);
+                each_micro(count, [&](int at, int rows) {
+                    if (!early) feed_forward(b, at, rows);
+                    combine(b, at, rows, host);
+                    write(at, rows, block.feed_lanes, second_);
+                });
+            }
+        }
+        sequence.position += static_cast<std::uint32_t>(count);
+        if (!logits) {
+            // Push the tail of the chunk to the device (WDDM batches commands).
+            flyweight_gpu_stream_query(stream_);
+            return;
+        }
+        read(count - 1, 1, readout_, output_norm_, input_);
+        project(output_, input_, logits_, 1);
+        const std::uint64_t bytes = static_cast<std::uint64_t>(g.vocab) * sizeof(float);
+        check(flyweight_gpu_download(stage_logits_, logits_, bytes, stream_), "download logits");
+        check(flyweight_gpu_stream_sync(stream_), "finish the forward");
+        std::memcpy(logits, stage_logits_, bytes);
+    }
+
+    void delta(const DeviceBlock& block, const BlockCache& cache, int rows) const {
+        const auto& g = w_.geometry;
+        const auto& d = g.delta;
+        project(block.mixer_in, input_, raw_, rows);
+        const int channels = static_cast<int>(d.query_size() + d.key_size() + d.value_size());
+        launch("mistral5_delta_convolve", tiles(channels, 256), rows, 256, 0, raw_, cache.history,
+               block.taps, convolved_, block.mixer_in.outputs, channels, static_cast<int>(g.conv));
+        launch("mistral5_delta_chunk", d.heads, 1, 256, 0, raw_, convolved_, cache.history, cache.delta,
+               block.rates, block.gain, mixed_, rows, block.mixer_in.outputs,
+               static_cast<int>(d.heads), static_cast<int>(d.key_dim), static_cast<int>(d.value_dim),
+               static_cast<int>(d.updates), static_cast<int>(g.conv), g.decay_lower_bound,
+               g.norm_epsilon);
+        project(block.mixer_out, mixed_, update_, rows);
+    }
+
+    void attention(const DeviceBlock& block, const BlockCache& cache, int position, int rows) const {
+        const auto& g = w_.geometry;
+        const int stride = block.mixer_in.outputs, n = static_cast<int>(g.hidden);
+        const int heads = static_cast<int>(g.heads), kv_heads = static_cast<int>(g.kv_heads);
+        const int head_dim = static_cast<int>(g.head_dim), top_k = static_cast<int>(g.index_top_k);
+        const int query_size = static_cast<int>(g.query_size()), kv_size = static_cast<int>(g.kv_size());
+        const int index_heads = static_cast<int>(g.index_heads), index_dim = static_cast<int>(g.index_dim);
+        const int score_stride = static_cast<int>(capacity_);
+        project(block.mixer_in, input_, raw_, rows);
+        launch("mistral5_attention_append", rows, 1, 128, 0, raw_, block.index_k_norm,
+               block.index_k_bias, cache.keys, cache.values, cache.index_keys, stride, query_size,
+               kv_size, index_dim, position, g.index_epsilon);
+        const int per_kv = heads / kv_heads;
+        for (int at = 0; at < rows; at += query_rows_) {
+            const int queries = std::min(query_rows_, rows - at);
+            const int first = position + at + 1;
+            const std::uint64_t raw = raw_ + static_cast<std::uint64_t>(at) * stride * sizeof(float);
+            // While every query of the batch still sees at most `top_k`
+            // positions there is nothing to rank.
+            std::uint64_t selected = 0;
+            if (first + queries - 1 > top_k) {
+                launch("mistral5_layer_norm", queries, 1, 256, 0,
+                       input_ + static_cast<std::uint64_t>(at) * n * sizeof(float), block.index_q_norm,
+                       block.index_q_bias, second_, n, n, g.index_epsilon);
+                project(block.index_query, second_, index_queries_, queries);
+                const std::uint64_t mixes =
+                    raw + static_cast<std::uint64_t>(query_size + 2 * kv_size + index_dim) * sizeof(float);
+                launch("mistral5_index_scores", tiles(first + queries - 1, 64), tiles(queries, 16), 256,
+                       0, index_queries_, mixes, cache.index_keys, scores_, queries, stride,
+                       index_heads, index_dim, first, score_stride);
+                launch("mistral5_index_select", queries, 1, 256, 0, scores_, selected_, first,
+                       score_stride, top_k);
+                selected = selected_;
+            }
+            const int position_tiles = static_cast<int>(tiles(std::min(first + queries - 1, top_k), 64));
+            launch("mistral5_attention_scores", position_tiles * kv_heads * tiles(per_kv, 16), queries,
+                   256, 0, raw, cache.keys, selected, attention_logits_, stride, heads, kv_heads,
+                   head_dim, first, top_k, position_tiles);
+            launch("mistral5_attention_values", kv_heads * tiles(per_kv, 4), queries, 256,
+                   static_cast<std::uint32_t>(4 * top_k * sizeof(float)), attention_logits_,
+                   cache.values, selected,
+                   mixed_ + static_cast<std::uint64_t>(at) * query_size * sizeof(float), heads,
+                   kv_heads, head_dim, first, top_k);
+        }
+        project(block.mixer_out, mixed_, update_, rows);
+    }
+
+    // The dense feed-forward or the shared expert, into update_.
+    void feed_forward(std::size_t b, int at, int rows) const {
+        const auto& block = blocks_[b];
+        read(at, rows, block.feed_lanes.read, block.feed_norm, input_);
+        project(block.up, input_, hidden_, rows);
+        const int count = rows * block.up.outputs;
+        launch("mistral5_activate", tiles(count, 256), 1, 256, 0, hidden_, count, w_.geometry.clamp);
+        project(block.down, hidden_, update_, rows);
+    }
+
+    // --- Routed experts --------------------------------------------------------------
+
+    void start_routing(std::size_t b, int count) const {
+        const auto& block = blocks_[b];
+        const auto& layer = w_.blocks[b].experts;
+        const std::uint64_t used = layer.used, latent = layer.latent;
+        each_micro(count, [&](int at, int rows) {
+            read(at, rows, block.shortcut_read, block.shortcut_norm, input_);
+            project(block.router, input_, router_logits_, rows);
+            launch("mistral5_route", rows, 1, 256, 0, router_logits_, block.router_bias,
+                   ids_ + at * used * 4, weights_ + at * used * sizeof(float),
+                   static_cast<int>(layer.count), static_cast<int>(layer.used), layer.scale);
+            project(block.latent_down, input_, latents_ + at * latent * sizeof(float), rows);
+        });
+        const std::uint64_t routes = count * used;
+        check(flyweight_gpu_download(stage_ids_, ids_, routes * 4, stream_), "download routes");
+        check(flyweight_gpu_download(stage_weights_, weights_, routes * sizeof(float), stream_),
+              "download routes");
+        check(flyweight_gpu_download(stage_latents_, latents_, count * latent * sizeof(float), stream_),
+              "download routes");
+        check(flyweight_gpu_event_record(routed_event_, stream_), "record event");
+    }
+
+    void combine(std::size_t b, int at, int rows, std::uint64_t host) const {
+        const auto& layer = w_.blocks[b].experts;
+        const std::uint64_t used = layer.used, latent = layer.latent, F = sizeof(float);
+        const std::uint64_t first = static_cast<std::uint64_t>(at);
+        launch("mistral5_expert_combine", rows, 1, 256, 0, partial_ + first * used * latent * F,
+               host ? host + first * latent * F : 0, mask_ + first * used,
+               weights_ + first * used * F, blocks_[b].latent_norm, sums_,
+               static_cast<int>(layer.used), static_cast<int>(layer.latent), w_.geometry.norm_epsilon);
+        project(blocks_[b].latent_up, sums_, second_, rows);
+    }
+
+    // Room in the layer's table buffers: the host copy and where it will be.
+    std::uint8_t* table(std::uint64_t bytes, std::uint64_t& device) {
+        const auto at = table_used_;
+        table_used_ = align(at + bytes);
+        if (table_used_ > table_bytes_) throw std::runtime_error("mistral5 expert tables overflowed");
+        device = tables_ + at;
+        return stage_tables_ + at;
+    }
+
+    // Run a batch of at most batch_routes_ routes whose experts are in
+    // `slots`, into their places in partial_.
+    void launch_experts(const ExpertLayer& layer, const Work* work, const int* slots, int experts) {
+        int routes = 0, tile_count = 0;
+        for (int i = 0; i < experts; ++i) {
+            routes += work[i].count;
+            tile_count += (work[i].count + 63) / 64;
+            auto& event = pending_[slots[i]];
+            if (event) check(flyweight_gpu_stream_wait_event(stream_, event), "wait for an expert");
+            event = 0;
+        }
+        const int used = static_cast<int>(layer.used);
+        const int L = static_cast<int>(layer.latent), F = static_cast<int>(layer.hidden);
+        // A 64-route tile that is nearly empty wastes the block it runs on.
+        const bool tiled = routes >= 4 * tile_count;
+        const std::uint64_t units = tiled ? tile_count : routes;
+        std::uint64_t base = 0;
+        const std::uint64_t bytes = units * 24 + static_cast<std::uint64_t>(routes) * 8;
+        auto* host = table(bytes, base);
+        auto* ups = reinterpret_cast<std::uint64_t*>(host);
+        auto* downs = ups + units;
+        auto* begins = reinterpret_cast<std::int32_t*>(downs + units);
+        auto* counts = begins + units;
+        auto* tokens = counts + units;
+        auto* places = tokens + routes;
+        int route = 0;
+        std::uint64_t unit = 0;
+        for (int i = 0; i < experts; ++i) {
+            const std::uint64_t address = arena_ + static_cast<std::uint64_t>(slots[i]) * slot_bytes_;
+            const int step = tiled ? 64 : 1;
+            for (int at = 0; at < work[i].count; at += step, ++unit) {
+                ups[unit] = address;
+                downs[unit] = address + down_offset_;
+                begins[unit] = route + at;
+                counts[unit] = std::min(step, work[i].count - at);
+            }
+            for (int at = 0; at < work[i].count; ++at, ++route) {
+                const int place = route_order_[work[i].begin + at];
+                tokens[route] = place / used;
+                places[route] = place;
+            }
+        }
+        check(flyweight_gpu_upload(base, host, bytes, stream_), "upload expert tables");
+        const std::uint64_t d_downs = base + units * 8, d_begins = d_downs + units * 8;
+        const std::uint64_t d_counts = d_begins + units * 4, d_tokens = d_counts + units * 4;
+        const std::uint64_t d_places = d_tokens + static_cast<std::uint64_t>(routes) * 4, none = 0;
+        if (tiled) {
+            launch("mistral5_expert_tile", tiles(F, 64), tile_count, 256, 0, base, d_begins, d_counts,
+                   d_tokens, none, latents_, expert_hidden_, L, F, 1, layer.clamp);
+            launch("mistral5_expert_tile", tiles(L, 64), tile_count, 256, 0, d_downs, d_begins, d_counts,
+                   none, d_places, expert_hidden_, partial_, F, L, 0, 0.0f);
+        } else {
+            launch("mistral5_expert_rows", tiles(F, 8), routes, 256, 0, base, d_tokens, none, latents_,
+                   expert_hidden_, L, F, 1, layer.clamp);
+            launch("mistral5_expert_rows", tiles(L, 8), routes, 256, 0, d_downs, none, d_places,
+                   expert_hidden_, partial_, F, L, 0, 0.0f);
+        }
+    }
+
+    // One part in `parts` of an expert, in the device's layout: both planes,
+    // neighbouring lanes sharing a byte.
+    void stage_expert(const ExpertLayer& layer, int expert, std::uint8_t* out, int part, int parts) const {
+        const std::size_t blocks = static_cast<std::size_t>(layer.latent) * layer.hidden / 32;
+        const std::size_t begin = blocks * part / parts, end = blocks * (part + 1) / parts;
+        const auto& weights = layer.experts[expert];
+        const auto plane = [&](const std::uint8_t* codes, const std::uint8_t* scales, std::uint8_t* to) {
+            auto* to_scales = to + blocks * 16;
+            if (layer.planar) {
+                std::memcpy(to + begin * 16, codes + begin * 16, (end - begin) * 16);
+                std::memcpy(to_scales + begin, scales + begin, end - begin);
+                return;
+            }
+            for (std::size_t i = begin; i < end; ++i) {
+                const auto* from = codes + i * 17;
+                auto* pair = to + i * 16;
+                to_scales[i] = scales[i * 17];
+                // Byte j holds lanes j and j + 16; pair up j and j + 1 instead.
+                for (int j = 0; j < 8; ++j) {
+                    pair[j] = static_cast<std::uint8_t>((from[2 * j] & 15) | ((from[2 * j + 1] & 15) << 4));
+                    pair[8 + j] = static_cast<std::uint8_t>((from[2 * j] >> 4) | (from[2 * j + 1] & 0xF0));
+                }
+            }
+        };
+        plane(weights.up, weights.up_scales, out);
+        plane(weights.down, weights.down_scales, out + down_offset_);
+    }
+
+    // Copy `count` experts into the ring's next entries and start the uploads.
+    void upload_experts(const ExpertLayer& layer, const int* experts, int count, RingEntry** entries) {
+        for (int i = 0; i < count; ++i) {
+            entries[i] = &ring_[ring_next_];
+            ring_next_ = (ring_next_ + 1) % ring_.size();
+            if (entries[i]->upload_recorded)
+                check(flyweight_gpu_event_sync(entries[i]->uploaded), "wait for staging");
+        }
+        constexpr int kParts = 8;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(matvec_threads())
+#endif
+        for (int task = 0; task < count * kParts; ++task)
+            stage_expert(layer, experts[task / kParts], entries[task / kParts]->stage, task % kParts, kParts);
+        for (int i = 0; i < count; ++i) {
+            auto& entry = *entries[i];
+            // The slot may have been a resident one that queued work still reads.
+            if (entry.drain_recorded)
+                check(flyweight_gpu_stream_wait_event(copy_stream_, entry.drained), "wait for a slot");
+            check(flyweight_gpu_upload(arena_ + static_cast<std::uint64_t>(entry.slot) * slot_bytes_,
+                                       entry.stage, slot_bytes_, copy_stream_), "upload an expert");
+            check(flyweight_gpu_event_record(entry.uploaded, copy_stream_), "record event");
+            entry.upload_recorded = true;
+            pending_[entry.slot] = entry.uploaded;
+        }
+        flyweight_gpu_stream_query(copy_stream_);
+        uploads_ += count;
+    }
+
+    // Keep the expert an entry just uploaded, if it has earned a place: the
+    // entry takes over the slot that frees up. Returns whether it stayed.
+    bool admit(int key, RingEntry& entry, double margin) {
+        int slot = -1;
+        if (!free_slots_.empty()) {
+            slot = free_slots_.back();
+            free_slots_.pop_back();
+        } else {
+            const int victim = weakest();
+            if (victim < 0 || score_[key] <= score_[victim] + margin * tick_) return false;
+            slot = slot_of_[victim];
+            slot_of_[victim] = -1;
+            const int at = resident_at_[victim];
+            resident_[at] = resident_.back();
+            resident_at_[resident_[at]] = at;
+            resident_.pop_back();
+            resident_at_[victim] = -1;
+        }
+        slot_of_[key] = entry.slot;
+        resident_at_[key] = static_cast<int>(resident_.size());
+        resident_.push_back(key);
+        entry.slot = slot;
+        return true;
+    }
+    int weakest() const {
+        int victim = -1;
+        double least = std::numeric_limits<double>::infinity();
+        for (const int key : resident_)
+            if (score_[key] < least) { least = score_[key]; victim = key; }
+        return victim;
+    }
+    void drained(RingEntry* const* entries, int count) {
+        for (int i = 0; i < count; ++i) {
+            check(flyweight_gpu_event_record(entries[i]->drained, stream_), "record event");
+            entries[i]->drain_recorded = true;
+        }
+    }
+
+    // Everything the chunk's routes need, left in partial_ and, for what the
+    // host computed, in the returned buffer (0 when that is nothing).
+    std::uint64_t run_experts(std::size_t b, int count, int& admissions) {
+        const auto& layer = w_.blocks[b].experts;
+        const int used = static_cast<int>(layer.used), experts = static_cast<int>(layer.count);
+        const int routes = count * used;
+        const int base = blocks_[b].expert_layer * experts;
+        check(flyweight_gpu_event_sync(routed_event_), "wait for routes");
+        // Whatever the last layer uploaded from here went out before the event.
+        table_used_ = 0;
+
+        route_count_.assign(experts + 1, 0);
+        for (int r = 0; r < routes; ++r) {
+            if (stage_ids_[r] < 0 || stage_ids_[r] >= experts)
+                throw std::runtime_error("mistral5 router returned an invalid expert");
+            ++route_count_[stage_ids_[r]];
+        }
+        resident_work_.clear();
+        stream_work_.clear();
+        host_work_.clear();
+        int begin = 0;
+        for (int e = 0; e < experts; ++e) {
+            const int uses = route_count_[e];
+            route_count_[e] = begin;
+            if (!uses) continue;
+            const Work work{e, begin, uses};
+            begin += uses;
+            if (!device_experts_) { host_work_.push_back(work); continue; }
+            score_[base + e] += uses * tick_;
+            if (slot_of_[base + e] >= 0) resident_work_.push_back(work);
+            else if (uses > host_routes_) stream_work_.push_back(work);
+            else host_work_.push_back(work);
+        }
+        hits_ += resident_work_.size();
+        misses_ += stream_work_.size() + host_work_.size();
+        route_order_.resize(routes);
+        for (int r = 0; r < routes; ++r) route_order_[route_count_[stage_ids_[r]]++] = r;
+        std::fill(stage_mask_, stage_mask_ + routes, std::uint8_t{1});
+        for (const auto& work : host_work_)
+            for (int i = 0; i < work.count; ++i) stage_mask_[route_order_[work.begin + i]] = 0;
+        check(flyweight_gpu_upload(mask_, stage_mask_, routes, stream_), "upload routes");
+
+        int slots[1024];
+        for (std::size_t at = 0; at < resident_work_.size();) {
+            int taken = 0, sum = 0;
+            while (at + taken < resident_work_.size() &&
+                   sum + resident_work_[at + taken].count <= batch_routes_) {
+                slots[taken] = slot_of_[base + resident_work_[at + taken].expert];
+                sum += resident_work_[at + taken++].count;
+            }
+            launch_experts(layer, &resident_work_[at], slots, taken);
+            at += taken;
+        }
+        if (!resident_work_.empty()) flyweight_gpu_stream_query(stream_);
+
+        for (std::size_t at = 0; at < stream_work_.size();) {
+            int taken = 0, sum = 0, ids[kRingBatch];
+            RingEntry* entries[kRingBatch];
+            while (taken < kRingBatch && at + taken < stream_work_.size() &&
+                   sum + stream_work_[at + taken].count <= batch_routes_) {
+                ids[taken] = stream_work_[at + taken].expert;
+                sum += stream_work_[at + taken++].count;
+            }
+            upload_experts(layer, ids, taken, entries);
+            for (int i = 0; i < taken; ++i) slots[i] = entries[i]->slot;
+            launch_experts(layer, &stream_work_[at], slots, taken);
+            // It is already here, so keeping it costs nothing.
+            for (int i = 0; i < taken; ++i) admit(base + ids[i], *entries[i], 0.0);
+            drained(entries, taken);
+            flyweight_gpu_stream_query(stream_);
+            at += taken;
+        }
+
+        if (host_work_.empty()) return 0;
+        host_experts_.run(layer, count, stage_ids_, stage_weights_, stage_mask_, stage_latents_,
+                          stage_sums_);
+        check(flyweight_gpu_upload(host_sums_, stage_sums_,
+                                   static_cast<std::uint64_t>(count) * layer.latent * sizeof(float),
+                                   stream_), "upload expert sums");
+        if (device_experts_ && cache_slots_) admit_from_host(layer, base, admissions);
+        return host_sums_;
+    }
+
+    // Move experts the host keeps computing over to the device, a few a chunk:
+    // they are used from the next one on.
+    void admit_from_host(const ExpertLayer& layer, int base, int& admissions) {
+        int chosen[kRingBatch], count = 0;
+        const double floor = free_slots_.empty() ? score_[weakest()] + kAdmitMargin * tick_ : 0.0;
+        for (const auto& work : host_work_) {
+            if (count == std::min(admissions, kRingBatch)) break;
+            if (score_[base + work.expert] > floor) chosen[count++] = work.expert;
+        }
+        if (!count) return;
+        RingEntry* entries[kRingBatch];
+        upload_experts(layer, chosen, count, entries);
+        for (int i = 0; i < count; ++i) admit(base + chosen[i], *entries[i], kAdmitMargin);
+        drained(entries, count);
+        admissions -= count;
+    }
+};
+
+}  // namespace flyweight::v2::mistral5

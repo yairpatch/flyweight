@@ -3,6 +3,30 @@
 #include <string>
 #include <vector>
 namespace flyweight::v2 {
+// Mistral 5 ("NemoChonk"). Everything the architecture does not share with the
+// transformer keys above lives here, so no other family can read a half-filled
+// field by accident. `layer_pattern` is the checkpoint's own string -- one
+// character per sublayer, `M` a gated delta product, `*` a sparse attention,
+// `E` a mixture of experts, `-` a dense feed-forward -- and is the only thing
+// that says what a block contains.
+struct Mistral5Config {
+    std::string layer_pattern;
+    std::uint32_t residual_lanes=0;             // wide_residual.count
+    float max_forget=0.0f;                      // wide_residual.max_forget
+    std::uint32_t gdp_heads=0, gdp_key_dim=0, gdp_value_dim=0;
+    std::uint32_t gdp_conv_kernel=0, gdp_householder=0;
+    float gdp_decay_lower_bound=0.0f;           // 0 = unbounded
+    std::uint32_t latent_size=0;                // routed experts' width
+    float expert_scale=1.0f;
+    float relu_clamp=0.0f;                      // 0 = plain squared ReLU
+    std::uint32_t indexer_heads=0, indexer_dim=0, indexer_top_k=0;
+    float indexer_epsilon=1e-6f;                // its layer norms; no GGUF key
+    std::uint32_t mtp_layers=0;
+    // The tokenizer reserves its first ids for control tokens; the merge rank
+    // of every other token is its id less this.
+    std::uint32_t special_tokens=0;
+};
+
 struct ModelConfig {
     std::string architecture;
     std::uint32_t hidden_size=0, layer_count=0, attention_heads=0,
@@ -177,5 +201,6 @@ struct ModelConfig {
     float qk_clip=0.0f, relative_clip=0.0f, log_scale_alpha=0.0f;
     // The embedding/output rows are padded past the tokenizer's vocabulary.
     std::uint32_t vocab_size_unpadded=0;
+    Mistral5Config mistral5;
 };
 }

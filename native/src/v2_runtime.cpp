@@ -24,6 +24,10 @@
 #include "flyweight_v2_diffusion_kernels.hpp"
 #include "flyweight_v2_bailing.hpp"
 #include "flyweight_v2_raon.hpp"
+#include "flyweight_v2_mistral5.hpp"
+#include "flyweight_v2_mistral5_kernels.hpp"
+#include "flyweight_v2_mistral5_checkpoint.hpp"
+#include "mistral5_cpu.h"
 #include "flyweight_v2_hf_quantize.hpp"
 #include "flyweight_v2_hf_cache.hpp"
 #include "flyweight_v2_mtp_gate.hpp"
@@ -37,6 +41,7 @@
 #include "qwen_kquant_pack_api.hpp"
 #include "turboquant.h"
 #include "unicode_categories.h"
+#include "unicode_case.h"
 #include "flyweight_v2_deepseek4.hpp"
 #include "flyweight_cpu_topology.hpp"
 
@@ -3117,8 +3122,58 @@ void build_tokenizer_tables(FlyweightV2Model& m) {
         });
 }
 
+// What a Mistral 5 config must hold before a runtime may trust it, whichever
+// of the two containers it came out of, plus the shared fields other code reads
+// for reporting.
+void finish_mistral5_config(FlyweightV2Model& m) {
+    auto& own=m.config.mistral5;
+    const auto require=[](bool present,const char* what){
+        if(!present)throw std::runtime_error(std::string("mistral5 checkpoint is missing ")+what);
+    };
+    require(!own.layer_pattern.empty(),"its hybrid layer pattern");
+    require(own.residual_lanes>0,"the wide residual's lane count");
+    const auto blocks=flyweight::v2::mistral5::parse_pattern(own.layer_pattern);
+    if(m.config.layer_count&&m.config.layer_count!=blocks.size())
+        throw std::runtime_error("mistral5 layer pattern describes "+
+            std::to_string(blocks.size())+" blocks, but block_count is "+
+            std::to_string(m.config.layer_count));
+    m.config.layer_count=static_cast<std::uint32_t>(blocks.size());
+    bool delta=false,attention=false,experts=false;
+    for(const auto& block:blocks){
+        delta|=block.mixer==flyweight::v2::mistral5::Mixer::delta;
+        attention|=block.mixer==flyweight::v2::mistral5::Mixer::attention;
+        experts|=block.feed==flyweight::v2::mistral5::Feed::experts;
+    }
+    require(m.config.hidden_size>0,"embedding_length");
+    if(delta)require(own.gdp_heads&&own.gdp_key_dim&&own.gdp_value_dim&&
+                     own.gdp_householder&&own.gdp_conv_kernel>1,"its gdp.* geometry");
+    if(attention){
+        require(m.config.attention_heads&&m.config.key_length,"its attention geometry");
+        if(!m.config.attention_kv_heads)m.config.attention_kv_heads=1;
+        if(m.config.attention_heads%m.config.attention_kv_heads)
+            throw std::runtime_error("mistral5 head_count is not a multiple of head_count_kv");
+        if(own.indexer_heads)
+            require(own.indexer_dim&&own.indexer_top_k,"its dsa.* geometry");
+    }
+    if(experts){
+        require(m.config.expert_count&&m.config.expert_used_count&&
+                m.config.expert_intermediate_size&&own.latent_size,"its expert geometry");
+        if(m.config.expert_used_count>m.config.expert_count)
+            throw std::runtime_error("mistral5 routes to more experts than it has");
+    }
+    if(!m.config.rms_norm_epsilon)m.config.rms_norm_epsilon=1e-5f;
+    m.config.attention_head_dim=m.config.key_length;
+    m.config.conv_kernel=own.gdp_conv_kernel;
+    m.config.moe_latent_size=own.latent_size;
+    m.config.expert_weights_scale=own.expert_scale;
+    m.config.indexer_head_count=own.indexer_heads;
+    m.config.indexer_key_length=own.indexer_dim;
+    m.config.indexer_top_k=own.indexer_top_k;
+}
+
 int parse(FlyweightV2Model& m) {
     if (m.size < 24 || std::memcmp(m.data,"GGUF",4)!=0) throw std::runtime_error("not a GGUF file");
+    std::uint32_t mistral5_value_heads=0; std::string mistral5_bias_space;
     Reader r{m.data+4,m.data+m.size}; m.version=r.get<uint32_t>(); if (m.version<2 || m.version>3) throw std::runtime_error("unsupported GGUF version");
     uint64_t count=r.get<uint64_t>(); m.metadata=r.get<uint64_t>();
     auto read_uint = [&](uint32_t type)->uint64_t { if(type==4)return r.get<uint32_t>(); if(type==10)return r.get<uint64_t>(); throw std::runtime_error("GGUF architecture value is not an integer"); };
@@ -3190,6 +3245,46 @@ int parse(FlyweightV2Model& m) {
         for(std::uint64_t i=0;i<count;++i)
             values.push_back(element_type==6?r.get<float>():static_cast<float>(r.get<double>()));
         return values;
+    };
+    // Mistral 5's own keys (the naming antirez's ds4 converter established).
+    // Matched whole and ahead of the suffix tables below, which know several
+    // of these tails under another family's meaning. The keys the family
+    // shares with everyone (`block_count`, `attention.head_count`, ...) fall
+    // through to those tables.
+    auto mistral5_config = [&](const std::string& key, uint32_t type)->bool {
+        constexpr const char* prefix="mistral5.";
+        if(key.rfind(prefix,0)!=0)return false;
+        const auto name=key.substr(std::strlen(prefix));
+        auto& own=m.config.mistral5;
+        const std::pair<const char*,std::uint32_t*> integers[]={
+            {"wide_residual.count",&own.residual_lanes},
+            {"gdp.qk_head_count",&own.gdp_heads},
+            {"gdp.qk_head_dim",&own.gdp_key_dim},
+            {"gdp.v_head_dim",&own.gdp_value_dim},
+            {"gdp.conv_kernel",&own.gdp_conv_kernel},
+            {"gdp.num_householder",&own.gdp_householder},
+            {"expert_latent_dim",&own.latent_size},
+            {"dsa.head_count",&own.indexer_heads},
+            {"dsa.head_dim",&own.indexer_dim},
+            {"dsa.top_k",&own.indexer_top_k},
+            {"nextn_predict_layers",&own.mtp_layers}};
+        const std::pair<const char*,float*> reals[]={
+            {"wide_residual.max_forget",&own.max_forget},
+            {"gdp.decay_lower_bound",&own.gdp_decay_lower_bound},
+            {"expert_weight_scale",&own.expert_scale},
+            {"squared_relu_tanh_clamp_scale",&own.relu_clamp}};
+        if(type==4||type==10)
+            for(const auto& [tail,target]:integers)
+                if(name==tail){*target=static_cast<std::uint32_t>(read_uint(type));return true;}
+        if(type==6||type==12)
+            for(const auto& [tail,target]:reals)
+                if(name==tail){*target=read_float(type);return true;}
+        if(name=="gdp.v_head_count"&&(type==4||type==10)){
+            mistral5_value_heads=static_cast<std::uint32_t>(read_uint(type));return true;
+        }
+        if(type==8&&name=="hybrid_layer_pattern"){own.layer_pattern=r.str();return true;}
+        if(type==8&&name=="router_bias_space"){mistral5_bias_space=r.str();return true;}
+        return false;
     };
     auto set_config = [&](const std::string& key, uint32_t type)->bool {
         if(type!=4 && type!=10)return false;
@@ -3285,6 +3380,8 @@ int parse(FlyweightV2Model& m) {
         else if (key=="tokenizer.chat_template" && type==8) m.chat_template=r.str();
         else if (key=="tokenizer.ggml.tokens" && type==9) {uint32_t element_type=r.get<uint32_t>();uint64_t count_tokens=r.get<uint64_t>();m.config.vocabulary_size=static_cast<uint32_t>(count_tokens);m.vocabulary.reserve(r.plausible(count_tokens,8));for(uint64_t token_index=0;token_index<count_tokens;token_index++){if(element_type==8)m.vocabulary.push_back(r.str());else r.value(element_type);}}
         else if (key=="tokenizer.ggml.pre" && type==8) m.tokenizer_pre=r.str();
+        else if (key=="tokenizer.ggml.tekken_special_count" && (type==4||type==10)) m.config.mistral5.special_tokens=static_cast<uint32_t>(read_uint(type));
+        else if (mistral5_config(key,type)) {}
         // mmproj (`general.architecture = clip`) vision tower geometry.
         else if (key=="clip.has_vision_encoder" && type==7) m.vision.present=r.get<uint8_t>()!=0;
         else if (key=="clip.projector_type" && type==8) m.vision.projector_type=r.str();
@@ -3601,6 +3698,27 @@ int parse(FlyweightV2Model& m) {
             m.config.attention_heads=*std::max_element(
                 m.config.attention_heads_by_layer.begin(),
                 m.config.attention_heads_by_layer.end());
+    }
+    if(m.architecture=="mistral5"&&!m.tensors_only){
+        if(mistral5_value_heads&&mistral5_value_heads!=m.config.mistral5.gdp_heads)
+            throw std::runtime_error(
+                "mistral5 GGUF has different key and value head counts, which no "
+                "published checkpoint does and this runtime does not implement");
+        if(!mistral5_bias_space.empty()&&mistral5_bias_space!="score")
+            throw std::runtime_error(
+                "mistral5 GGUF adds its router bias in \""+mistral5_bias_space+
+                "\" space; only \"score\" is supported");
+        finish_mistral5_config(m);
+        // The converter writes no token types: the ids below the special count
+        // are control tokens by construction.
+        if(m.token_types.empty()){
+            m.token_types.assign(m.vocabulary.size(),1);
+            for(std::size_t id=0;id<m.vocabulary.size()&&id<m.config.mistral5.special_tokens;++id)
+                m.token_types[id]=3;
+        }
+        // "tekken" in a GGUF names the v3 split, which emits every digit
+        // alone. This family's tekken.json carries the v15 pattern.
+        if(m.tokenizer_pre=="tekken")m.tokenizer_pre="tekken-v15";
     }
     if(m.architecture=="qwen_image"||m.architecture=="qwenimage21-dit"){
         m.architecture="qwenimage21-dit";
@@ -11290,6 +11408,67 @@ void load_hf(const char* path, FlyweightV2Model& m) {
         cached.empty()?"":"; cached to ",cached.c_str());
 }
 
+// Mistral's own layout (flyweight_v2_mistral5_checkpoint.hpp). Other families
+// also ship a params.json, beside a config.json or alone, so the layer pattern
+// in it is what decides.
+bool is_mistral5_directory(const char* path) {
+    struct stat st{};
+    if(stat(path,&st)!=0||!S_ISDIR(st.st_mode))return false;
+    return read_text_file(std::string(path)+"/params.json").find("\"hybrid_layer_pattern\"")
+        !=std::string::npos;
+}
+
+// Every tensor stays where it is in its mapped shard.
+void load_mistral5_directory(const char* path, FlyweightV2Model& m) {
+    namespace mistral5=flyweight::v2::mistral5;
+    const std::string directory=path;
+    m.path=path;
+    m.format_name="safetensors";
+    m.config=mistral5::config_from_params(
+        flyweight::v2::json::parse(read_text_file(directory+"/params.json")));
+    m.architecture=m.config.architecture;
+    const auto slash=last_path_separator(directory);
+    m.name=slash==std::string::npos?directory:directory.substr(slash+1);
+    finish_mistral5_config(m);
+    {
+        const auto text=read_text_file(directory+"/tekken.json");
+        if(text.empty())throw std::runtime_error("cannot read tekken.json in "+directory);
+        auto tokenizer=mistral5::tokenizer_from_tekken(
+            flyweight::v2::json::parse(text),m.config.vocabulary_size);
+        m.vocabulary=std::move(tokenizer.vocabulary);
+        m.token_types=std::move(tokenizer.token_types);
+        m.config.mistral5.special_tokens=tokenizer.special_tokens;
+    }
+    m.tokenizer_pre="tekken-v15";
+    m.config.bos_token_id=1;
+    m.config.eos_token_id=2;
+    build_tokenizer_tables(m);
+
+    const mistral5::TensorNames names(m.config.mistral5.layer_pattern);
+    for(const auto& file:hf_shard_files(directory)){
+        const auto cut=last_path_separator(file);
+        // A directory may also hold the same model under Hugging Face names.
+        if(file.compare(cut+1,12,"consolidated")!=0)continue;
+        auto shard=std::make_unique<FlyweightV2Model>();
+        map_file(file.c_str(),*shard);
+        const auto header=flyweight::v2::safetensors::parse_header(shard->data,shard->size,true);
+        for(const auto& entry:header.entries){
+            Tensor tensor;
+            tensor.name=names.translate(entry.name);
+            if(tensor.name.empty())continue;
+            tensor.shape=entry.shape;
+            tensor.type=entry.type;
+            tensor.offset=entry.offset;
+            tensor.size=entry.size;
+            tensor.source=shard->data;
+            m.tensors.push_back(std::move(tensor));
+        }
+        m.shards.push_back(std::move(shard));
+    }
+    if(m.shards.empty())
+        throw std::runtime_error("no consolidated*.safetensors files in "+directory);
+}
+
 
 // ---------------------------------------------------------------------------
 // BailingMoE3 GPU decode
@@ -16847,7 +17026,10 @@ int flyweight_v2_model_open_ple(const char* path, const char* ple_path, Flyweigh
     if(!path||!out) throw std::runtime_error("path and output are required");
     const bool ple=ple_path&&ple_path[0];
     auto m=std::make_unique<FlyweightV2Model>();
-    if(is_hf_directory(path)){
+    if(is_mistral5_directory(path)){
+        if(ple)throw std::runtime_error("--ple pairs an n-gram table with a GGUF, not with a checkpoint directory");
+        load_mistral5_directory(path,*m);
+    }else if(is_hf_directory(path)){
         if(ple)throw std::runtime_error("--ple pairs an n-gram table with a GGUF, not with a checkpoint directory");
         load_hf(path,*m);
     }else{
@@ -20505,12 +20687,26 @@ std::vector<std::string> deepseek4_pretokenize(const std::string& text) {
 }
 
 // BPE over one pre-tokenized piece, appending its ids to `result`.
+//
+// A Tekken vocabulary ships no merge list: as in tiktoken, a pair merges when
+// its concatenation is itself a token, and the token's position in the
+// vocabulary is the rank. Control tokens sit below those ids and never take
+// part.
 void gguf_bpe_piece(const FlyweightV2Model& m, const std::string& piece,
                     std::vector<uint32_t>& result) {
-    const std::string encoded=gguf_byte_encode(piece.c_str());
+    const std::string encoded=flyweight::v2::alphabet::encode(piece);
     auto symbols=gguf_utf8_symbols(encoded);
     if(symbols.empty())return;
-    const auto&ranks=m.merge_ranks;
+    const bool ranked_by_id=m.tokenizer_pre=="tekken-v15";
+    const auto merge_rank=[&](const std::string& left,const std::string& right)->int{
+        if(ranked_by_id){
+            const auto it=m.vocabulary_ids.find(left+right);
+            return it==m.vocabulary_ids.end()||it->second<m.config.mistral5.special_tokens
+                ?-1:static_cast<int>(it->second);
+        }
+        const auto it=m.merge_ranks.find(left+" "+right);
+        return it==m.merge_ranks.end()?-1:it->second;
+    };
     struct Candidate{int rank;int left;int right;};
     struct Later{bool operator()(const Candidate&a,const Candidate&b)const{return a.rank!=b.rank?a.rank>b.rank:a.left>b.left;}};
     std::vector<int> next(symbols.size()),previous(symbols.size());
@@ -20522,16 +20718,15 @@ void gguf_bpe_piece(const FlyweightV2Model& m, const std::string& piece,
         if(left<0)return;
         const int right=next[left];
         if(right<0)return;
-        const auto it=ranks.find(symbols[left]+" "+symbols[right]);
-        if(it!=ranks.end())queue.push({it->second,left,right});
+        const int rank=merge_rank(symbols[left],symbols[right]);
+        if(rank>=0)queue.push({rank,left,right});
     };
     for(size_t i=0;i+1<symbols.size();i++)propose(static_cast<int>(i));
     while(!queue.empty()){
         const auto candidate=queue.top();queue.pop();
         const int left=candidate.left,right=candidate.right;
         if(!alive[left]||!alive[right]||next[left]!=right)continue;
-        const auto it=ranks.find(symbols[left]+" "+symbols[right]);
-        if(it==ranks.end()||it->second!=candidate.rank)continue;
+        if(merge_rank(symbols[left],symbols[right])!=candidate.rank)continue;
         symbols[left]+=symbols[right];
         alive[right]=false;
         next[left]=next[right];
@@ -20673,6 +20868,95 @@ std::vector<std::string> raon_pretokenize(const std::string& text) {
     return pieces;
 }
 
+// Tekken v15, the pattern in Mistral 5's tekken.json:
+//
+//   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+// | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+// | \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
+// |  ?[^\s\p{L}\p{N}]+[\r\n/]*
+// | \s*[\r\n]+ | \s+(?!\S) | \s+
+//
+// Two things separate it from the splitters above. A word breaks where an
+// upper-case letter follows a lower-case one, by real Unicode case and with
+// the uncased letters and marks belonging to both sides. And digits group in
+// threes from the RIGHT of their run, the way thousands are read: "12345" is
+// "12", "345".
+std::vector<std::string> tekken_v15_pretokenize(const std::string& text) {
+    const auto decoded=gguf_utf8_decode(text);
+    const std::size_t count=decoded.code.size();
+    std::vector<std::string> pieces;
+    const auto& code=decoded.code;
+    const auto is_space=[](std::uint32_t c){return gguf_codepoint_is_space(c);};
+    const auto is_letter=[](std::uint32_t c){return joyai_is_letter(c);};
+    const auto is_number=[](std::uint32_t c){return joyai_is_number(c);};
+    const auto is_mark=[](std::uint32_t c){return joyai_is_accent_mark(c);};
+    // \p{Lm}, \p{Lo} and \p{M} sit in both classes, so each one is "not the
+    // other case". An unpaired letter is whatever the case tables leave.
+    const auto upper_side=[&](std::uint32_t c){
+        return is_mark(c)||(is_letter(c)&&!flyweight::unicode::is_lowercase(c));
+    };
+    const auto lower_side=[&](std::uint32_t c){
+        return is_mark(c)||(is_letter(c)&&!flyweight::unicode::is_uppercase(c));
+    };
+    // Length of the word at `start`, or 0. The first alternative takes the
+    // upper-side run greedily and gives characters back until a lower-side one
+    // can follow; the second needs no lower-side tail.
+    const auto word=[&](std::size_t start)->std::size_t{
+        std::size_t upper=start;
+        while(upper<count&&upper_side(code[upper]))++upper;
+        for(std::size_t split=upper;;--split){
+            std::size_t end=split;
+            while(end<count&&lower_side(code[end]))++end;
+            if(end>split)return end-start;
+            if(split==start)break;
+        }
+        return upper-start;
+    };
+    for(std::size_t at=0;at<count;){
+        const auto take=[&](std::size_t end){
+            pieces.push_back(text.substr(decoded.offset[at],decoded.offset[end]-decoded.offset[at]));
+            at=end;
+        };
+        const auto first=code[at];
+        const bool may_lead=first!='\r'&&first!='\n'&&!is_letter(first)&&!is_number(first);
+        // Both alternatives spend the optional leading character before they
+        // try without it.
+        if(may_lead&&at+1<count){
+            if(const auto length=word(at+1)){take(at+1+length);continue;}
+        }
+        if(const auto length=word(at)){take(at+length);continue;}
+        if(is_number(first)){
+            std::size_t run=0;
+            while(at+run<count&&is_number(code[at+run]))++run;
+            take(at+(run%3?run%3:3));
+            continue;
+        }
+        {
+            const auto plain=[&](std::size_t index){
+                const auto c=code[index];
+                return !is_space(c)&&!is_letter(c)&&!is_number(c);
+            };
+            std::size_t end=at;
+            if(first==' '&&at+1<count&&plain(at+1))++end;
+            if(plain(end)){
+                while(end<count&&plain(end))++end;
+                while(end<count&&(code[end]=='\r'||code[end]=='\n'||code[end]=='/'))++end;
+                take(end);
+                continue;
+            }
+        }
+        std::size_t end=at,after_break=at;
+        while(end<count&&is_space(code[end])){
+            if(code[end]=='\r'||code[end]=='\n')after_break=end+1;
+            ++end;
+        }
+        if(after_break>at){take(after_break);continue;}
+        if(end<count&&end>at+1)--end;
+        take(std::max(end,at+1));
+    }
+    return pieces;
+}
+
 // The pre-tokenizer a checkpoint asks for by name. Anything unlisted gets no
 // pre-tokenization at all -- the whole text is one piece, which is exactly
 // what flyweight_v2_tokenize does for it, so the diagnostic split and the
@@ -20681,6 +20965,7 @@ std::vector<std::string> raon_pretokenize(const std::string& text) {
 std::vector<std::string> gguf_pretokenize(const FlyweightV2Model& m,
                                           const std::string& text) {
     if(m.tokenizer_pre=="raon")return raon_pretokenize(text);
+    if(m.tokenizer_pre=="tekken-v15")return tekken_v15_pretokenize(text);
     // llama.cpp gives `qwen4` the Qwen3.5 regex plus ignore_merges (below).
     if(m.tokenizer_pre=="qwen35"||m.tokenizer_pre=="qwen4")return qwen35_pretokenize(text);
     if(m.tokenizer_pre=="k2-horizon")return k2_horizon_pretokenize(text);
@@ -20718,6 +21003,25 @@ int flyweight_v2_pretokenize(const FlyweightV2Model*m,const char*text,uint64_t*o
     offsets[index]=at;
     return 0;});}
 
+// Text that is data rather than markup: a control token spelled out in it is
+// ordinary characters. Only for a tokenizer with a pre-tokenizer of its own.
+int flyweight_v2_tokenize_data(const FlyweightV2Model*m,const char*text,uint64_t length,uint32_t*tokens,uint64_t capacity,uint64_t*count){return guarded([&]{
+    if(!m||(!text&&length)||!count)throw std::runtime_error("invalid tokenize arguments");
+    if(m->tokenizer_pre!="tekken-v15")
+        throw std::runtime_error("tokenizing text as data is not supported for tokenizer "+m->tokenizer_pre);
+    std::vector<uint32_t> result;
+    for(const auto& piece:gguf_pretokenize(*m,std::string(text,length))){
+        const auto whole=m->vocabulary_ids.find(flyweight::v2::alphabet::encode(piece));
+        // A control token's name is in the same table, spelled literally.
+        if(whole!=m->vocabulary_ids.end()&&whole->second>=m->config.mistral5.special_tokens)
+            result.push_back(whole->second);
+        else gguf_bpe_piece(*m,piece,result);
+    }
+    *count=result.size();
+    if(capacity<result.size()||!tokens)throw std::runtime_error("token output buffer is too small");
+    std::copy(result.begin(),result.end(),tokens);
+    return 0;});}
+
 int flyweight_v2_tokenize(const FlyweightV2Model*m,const char*text,uint32_t*tokens,uint64_t capacity,uint64_t*count){return guarded([&]{
     if(!m||!text||!count)throw std::runtime_error("invalid tokenize arguments");
     // Muse Glimmer's chat format is built entirely out of control tokens
@@ -20730,7 +21034,7 @@ int flyweight_v2_tokenize(const FlyweightV2Model*m,const char*text,uint32_t*toke
        m->tokenizer_pre=="qwen2"||m->tokenizer_pre=="bailingmoe2"||
        m->tokenizer_pre=="bailingmoe3"||m->tokenizer_pre=="lfm2"||
        m->tokenizer_pre=="pixtral"||m->tokenizer_pre=="raon"||
-        m->tokenizer_pre=="inkling2"){
+        m->tokenizer_pre=="inkling2"||m->tokenizer_pre=="tekken-v15"){
         // Control tokens are split out by exact match first: they are ordinary
         // text to BPE, and Laguna spells them with characters whose merges would
         // never reassemble the single reserved id.
@@ -20743,7 +21047,7 @@ int flyweight_v2_tokenize(const FlyweightV2Model*m,const char*text,uint32_t*toke
         // table alone does not guarantee. Qwen4's tokenizer is
         // tiktoken-encoded and sets it too.
         const bool ignore_merges=m->tokenizer_pre=="lfm2"||m->tokenizer_pre=="pixtral"||
-            m->tokenizer_pre=="qwen4";
+            m->tokenizer_pre=="qwen4"||m->tokenizer_pre=="tekken-v15";
         auto flush=[&](size_t end){
             if(end<=plain)return;
             const auto segment=input.substr(plain,end-plain);
@@ -37397,3 +37701,4 @@ int flyweight_v2_qwen_engine_idle_maintenance(FlyweightV2QwenRuntime*runtime){re
 }
 
 #include "v2_inkling2.inc"
+#include "v2_mistral5.inc"

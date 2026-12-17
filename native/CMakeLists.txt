@@ -48,12 +48,14 @@ add_custom_command(
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_qwen_kernels.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_native_kernels.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_diffusion_kernels.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_mistral5_kernels.hpp
         --preprocessor "${CMAKE_CXX_COMPILER}"
     DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_cpu_kernels.py
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_qwen_kernels.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_native_kernels.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_diffusion_kernels.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_mistral5_kernels.hpp
     COMMENT "Generating host kernel corpus for the CPU backend"
     VERBATIM
 )
@@ -613,6 +615,21 @@ if(BUILD_TESTING)
     set_tests_properties(flyweight_nvfp4_q8_contract PROPERTIES TIMEOUT 3600)
 endif()
 
+# Mistral 5's MXFP4 expert kernels: every ISA path against a double reference.
+add_executable(
+    flyweight_mistral5_cpu_contract
+    tests/mistral5_cpu_contract.cpp
+    src/mistral5_cpu.cpp
+    src/mistral5_cpu_avx2.cpp
+    src/mistral5_cpu_avx512.cpp
+)
+target_compile_features(flyweight_mistral5_cpu_contract PRIVATE cxx_std_20)
+target_compile_definitions(flyweight_mistral5_cpu_contract PRIVATE FLYWEIGHT_V2_STATIC)
+target_include_directories(flyweight_mistral5_cpu_contract PRIVATE include src)
+if(BUILD_TESTING)
+    add_test(NAME flyweight_mistral5_cpu_contract COMMAND flyweight_mistral5_cpu_contract)
+endif()
+
 add_executable(flyweight_turboquant_bench tools/bench_turboquant.cpp)
 target_compile_features(flyweight_turboquant_bench PRIVATE cxx_std_20)
 target_include_directories(flyweight_turboquant_bench PRIVATE src)
@@ -640,6 +657,9 @@ add_library(
     src/qwen_cpu_iq1s_vnni512.cpp
     src/qwen_kquant_pack.cpp
     src/qwen_kquant_pack_avx2.cpp
+    src/mistral5_cpu.cpp
+    src/mistral5_cpu_avx2.cpp
+    src/mistral5_cpu_avx512.cpp
     ${FLYWEIGHT_CPU_KERNEL_BODY}
     ${FLYWEIGHT_CPU_KERNEL_TABLE}
 )
@@ -695,6 +715,8 @@ if(NOT WIN32)
     set_source_files_properties(src/qwen_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/qwen_cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mfma;-mf16c")
     set_source_files_properties(src/cpu_q8_dot_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(src/mistral5_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    set_source_files_properties(src/mistral5_cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma")
     set_source_files_properties(src/cpu_q8_dot_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mfma;-mf16c")
 endif()
 
@@ -708,6 +730,8 @@ if(MSVC)
     set_source_files_properties(src/qwen_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/qwen_cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/cpu_q8_dot_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/mistral5_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/mistral5_cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/cpu_q8_dot_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/qwen_kquant_pack_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     # Native kernels contain hot loops (dot_f32, rms_norm, route_topk) that

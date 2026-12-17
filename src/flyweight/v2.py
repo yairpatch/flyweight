@@ -1108,6 +1108,15 @@ def _library() -> ctypes.CDLL:
                     ctypes.POINTER(ctypes.c_uint64),
                 ]
                 lib.flyweight_v2_tokenize.restype = ctypes.c_int
+                lib.flyweight_v2_tokenize_data.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_uint64,
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.c_uint64,
+                    ctypes.POINTER(ctypes.c_uint64),
+                ]
+                lib.flyweight_v2_tokenize_data.restype = ctypes.c_int
                 lib.flyweight_v2_tensor_read.argtypes = [
                     ctypes.c_void_p,
                     ctypes.c_uint64,
@@ -1947,6 +1956,174 @@ _RAON_PROGRESS = ctypes.CFUNCTYPE(
 # ones: the quantized KV types grade keys and values separately and have not
 # been measured on a shared latent. `auto` is f16, llama.cpp's default cache
 # type for this model.
+class _Mistral5Options(ctypes.Structure):
+    _fields_ = [
+        ("context_limit", ctypes.c_uint32),
+        ("slots", ctypes.c_uint32),
+        ("device", ctypes.c_int32),
+        ("device_mode", ctypes.c_int32),
+        ("chunk_tokens", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("expert_cache_bytes", ctypes.c_uint64),
+    ]
+
+
+class _Mistral5Stats(ctypes.Structure):
+    _fields_ = [
+        ("vocabulary", ctypes.c_uint32),
+        ("uses_gpu", ctypes.c_uint32),
+        ("chunk_tokens", ctypes.c_uint32),
+        ("expert_slots", ctypes.c_uint32),
+        ("expert_total", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("dense_bytes", ctypes.c_uint64),
+        ("sequence_bytes", ctypes.c_uint64),
+        ("expert_cache_bytes", ctypes.c_uint64),
+        ("expert_hits", ctypes.c_uint64),
+        ("expert_misses", ctypes.c_uint64),
+        ("expert_uploads", ctypes.c_uint64),
+    ]
+
+
+class Mistral5Runtime:
+    """Execution for Mistral 5 ("NemoChonk") checkpoints.
+
+    Holds ``slots`` independent sequences. The recurrent state, the attention
+    caches and the routed-expert cache are native; a sequence can be saved and
+    restored whole, which is what prefix reuse needs on a model whose state
+    cannot be rewound. The interface mirrors ``BailingRuntime`` so the shared
+    streaming engine can drive it.
+    """
+
+    _DEVICE_MODES = {"auto": 0, "cpu": 1, "gpu": 2}
+
+    def __init__(
+        self, model: "V2Model", capacity: int = 4096, slots: int = 1, *,
+        device: int = 0, mode: str = "auto", chunk_tokens: int = 0,
+        expert_cache_bytes: int = 0,
+    ):
+        if mode not in self._DEVICE_MODES:
+            raise ValueError(f"mode must be one of {sorted(self._DEVICE_MODES)}")
+        self._model = model
+        self._lib = lib = model._lib
+        self._handle = ctypes.c_void_p()
+        u32, u64, handle = ctypes.c_uint32, ctypes.c_uint64, ctypes.c_void_p
+        signatures: tuple[tuple[Any, list[Any]], ...] = (
+            (lib.flyweight_v2_mistral5_create, [
+                handle, ctypes.POINTER(_Mistral5Options), ctypes.POINTER(handle)]),
+            (lib.flyweight_v2_mistral5_reset, [handle, u32]),
+            (lib.flyweight_v2_mistral5_position, [handle, u32, ctypes.POINTER(u32)]),
+            (lib.flyweight_v2_mistral5_eval, [
+                handle, u32, ctypes.POINTER(u32), u32, ctypes.POINTER(ctypes.c_float)]),
+            (lib.flyweight_v2_mistral5_state_size, [handle, u32, ctypes.POINTER(u64)]),
+            (lib.flyweight_v2_mistral5_state_save, [handle, u32, ctypes.c_void_p, u64]),
+            (lib.flyweight_v2_mistral5_state_load, [handle, u32, ctypes.c_char_p, u64]),
+            (lib.flyweight_v2_mistral5_stats, [handle, ctypes.POINTER(_Mistral5Stats)]),
+        )
+        for function, arguments in signatures:
+            function.argtypes = arguments
+            function.restype = ctypes.c_int
+        self._lib.flyweight_v2_mistral5_destroy.argtypes = [handle]
+        self._lib.flyweight_v2_mistral5_destroy.restype = None
+        options = _Mistral5Options(
+            context_limit=int(capacity), slots=max(1, int(slots)), device=int(device),
+            device_mode=self._DEVICE_MODES[mode], chunk_tokens=int(chunk_tokens),
+            expert_cache_bytes=int(expert_cache_bytes),
+        )
+        self._check(self._lib.flyweight_v2_mistral5_create(
+            model._handle, ctypes.byref(options), ctypes.byref(self._handle)))
+        stats = self.stats
+        self._vocabulary = int(stats["vocabulary"])
+        self._chunk = int(stats["chunk_tokens"])
+        self._logits = (ctypes.c_float * self._vocabulary)()
+        self._generator: Any = None
+        self._progress: Any = None
+        self.slot_count = max(1, int(slots))
+
+    def _check(self, status: int) -> None:
+        if status:
+            message = self._lib.flyweight_v2_last_error() or b"native mistral5 error"
+            raise V2Error(message.decode(errors="replace"))
+
+    @property
+    def stats(self) -> dict[str, int]:
+        out = _Mistral5Stats()
+        self._check(self._lib.flyweight_v2_mistral5_stats(self._handle, ctypes.byref(out)))
+        return {name: int(getattr(out, name)) for name, _ in out._fields_ if name != "reserved"}
+
+    @property
+    def uses_gpu(self) -> bool:
+        return bool(self._handle) and bool(self.stats["uses_gpu"])
+
+    def position(self, slot: int = 0) -> int:
+        out = ctypes.c_uint32()
+        self._check(self._lib.flyweight_v2_mistral5_position(
+            self._handle, slot, ctypes.byref(out)))
+        return int(out.value)
+
+    def set_progress(self, callback: Any) -> None:
+        self._progress = callback
+
+    def eval_into(self, tokens: Sequence[int], slot: int = 0) -> None:
+        if not tokens:
+            raise ValueError("eval needs at least one token")
+        total = len(tokens)
+        # One native call per chunk when someone is watching, so a long prompt
+        # reports as it goes and can be abandoned between chunks.
+        step = self._chunk if self._progress is not None and self._chunk else total
+        for offset in range(0, total, step):
+            piece = tokens[offset : offset + step]
+            end = offset + len(piece)
+            buffer = (ctypes.c_uint32 * len(piece))(*piece)
+            self._check(self._lib.flyweight_v2_mistral5_eval(
+                self._handle, slot, buffer, len(piece),
+                self._logits if end == total else None))
+            if self._progress is not None and self._progress(end, total) is False:
+                raise V2Error("prefill cancelled")
+
+    def eval(self, tokens: Sequence[int], slot: int = 0) -> Any:
+        self.eval_into(tokens, slot)
+        if _numpy is not None:
+            return _numpy.frombuffer(self._logits, dtype=_numpy.float32).copy()
+        return list(self._logits)
+
+    def sample(
+        self, config: Any = None, generated: Sequence[int] | None = None
+    ) -> int:
+        token, self._generator = _sample_from_logits_buffer(
+            self._logits, self._vocabulary, config,
+            generated=generated, generator=self._generator,
+        )
+        return token
+
+    def reset(self, slot: int = 0) -> None:
+        self._check(self._lib.flyweight_v2_mistral5_reset(self._handle, slot))
+
+    def save_state(self, slot: int = 0) -> bytes:
+        size = ctypes.c_uint64()
+        self._check(self._lib.flyweight_v2_mistral5_state_size(
+            self._handle, slot, ctypes.byref(size)))
+        buffer = ctypes.create_string_buffer(size.value)
+        self._check(self._lib.flyweight_v2_mistral5_state_save(
+            self._handle, slot, buffer, size.value))
+        return buffer.raw
+
+    def load_state(self, snapshot: bytes, slot: int = 0) -> None:
+        self._check(self._lib.flyweight_v2_mistral5_state_load(
+            self._handle, slot, snapshot, len(snapshot)))
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.flyweight_v2_mistral5_destroy(self._handle)
+            self._handle = ctypes.c_void_p()
+
+    def __enter__(self) -> "Mistral5Runtime":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
 RAON_CACHE_TYPES = ("f32", "f16", "bf16")
 
 
@@ -2870,6 +3047,18 @@ class V2Model:
         if plain_start < len(text):
             pieces.extend(self._tokenize_plain(text[plain_start:], capacity))
         return pieces
+
+    def tokenize_data(self, text: str) -> list[int]:
+        """Tokens of text that is data: a control token spelled out in it stays
+        ordinary text, so a message cannot end its own turn or open another."""
+        encoded = text.encode("utf-8", "replace")
+        # Every token covers at least one byte.
+        tokens = (ctypes.c_uint32 * max(1, len(encoded)))()
+        count = ctypes.c_uint64()
+        self._check(self._lib.flyweight_v2_tokenize_data(
+            self._handle, encoded, len(encoded), tokens, len(tokens),
+            ctypes.byref(count)))
+        return list(tokens[: count.value])
 
     def _tokenize_plain(self, text: str, capacity: int) -> list[int]:
         encoded = text.encode("utf-8")

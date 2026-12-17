@@ -110,3 +110,19 @@ def format_placement(plan: Mapping[str, int]) -> str:
         + (f", {plan['parallel_sequences']} slots" if plan["parallel_sequences"] > 1 else "")
     )
     return "\n".join(lines)
+
+
+def format_mistral5_placement(stats: Mapping[str, int]) -> str:
+    """The same report for Mistral 5, whose runtime keeps its own accounts."""
+    if not stats["uses_gpu"]:
+        return "GPU  not used: the whole model runs on the CPU"
+    slots, total = stats["expert_slots"], stats["expert_total"]
+    return "\n".join((
+        "GPU",
+        f"  {'weights':<26}{_mib(stats['dense_bytes'])}",
+        f"  {'KV + recurrent state':<26}{_mib(stats['sequence_bytes'])}",
+        f"  {'expert cache':<26}{_mib(stats['expert_cache_bytes'])}",
+        "Layers",
+        f"  experts: cache holds {slots:,} of {total:,} "
+        f"({slots / max(1, total):.0%}), misses on CPU",
+    ))

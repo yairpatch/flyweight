@@ -1652,6 +1652,20 @@ def _plan(args: argparse.Namespace) -> int:
                 placement = bailing.placement
             finally:
                 bailing.close()
+        elif str(model.config["architecture"]) == "mistral5":
+            from .placement import format_mistral5_placement
+            from .v2 import Mistral5Runtime
+
+            with Mistral5Runtime(
+                model, capacity=args.context_window,
+                slots=getattr(args, "parallel_sequences", 1),
+                device=getattr(args, "device", 0),
+                expert_cache_bytes=getattr(args, "gpu_cache_mib", 0) * 1024**2,
+            ) as mistral5:
+                stats = mistral5.stats
+            print(json.dumps(stats, indent=2) if args.json
+                  else format_mistral5_placement(stats))
+            return 0
         else:
             options = _runtime_options(args)
             options["context_limit"] = args.context_window
@@ -1703,6 +1717,30 @@ def _benchmark(args: argparse.Namespace) -> int:
             finally:
                 bailing.close()
             info: dict[str, object] = {"expert_mode": "bailing-gpu-or-host"}
+            request_counters = None
+        elif str(model.config["architecture"]) == "mistral5":
+            from .v2 import Mistral5Runtime
+
+            started = time.perf_counter()
+            mistral5 = Mistral5Runtime(
+                model, capacity=args.context, device=getattr(args, "device", 0),
+                expert_cache_bytes=getattr(args, "gpu_cache_mib", 0) * 1024**2,
+            )
+            prepare_seconds = time.perf_counter() - started
+            try:
+                sampling = SimpleNamespace(
+                    temperature=args.temperature, top_k=args.top_k,
+                    top_p=args.top_p, seed=None,
+                )
+                all_generated, arrivals, total_seconds = _benchmark_bailing_generate(
+                    mistral5, prompt, 1 + args.warmup + args.iterations, sampling,
+                )
+                info = {
+                    "expert_mode": "hybrid" if mistral5.uses_gpu else "cpu",
+                    **mistral5.stats,
+                }
+            finally:
+                mistral5.close()
             request_counters = None
         elif str(model.config["architecture"]) == "raon1":
             from .v2 import RaonRuntime
@@ -1850,7 +1888,9 @@ def _architecture(model_path: Path, ple: Path | None = None) -> str | None:
                 (model_path / "config.json").read_text(encoding="utf-8")
             )
         except (OSError, UnicodeError, json.JSONDecodeError):
-            return None
+            from .models import is_mistral5_folder
+
+            return "mistral5" if is_mistral5_folder(model_path) else None
         model_type = config.get("model_type")
         architectures = config.get("architectures") or ()
         if model_type in {"bailing_hybrid", "bailingmoe3", "bailing-hybrid"} or (

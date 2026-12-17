@@ -28,6 +28,7 @@ toolkit needed. **[Download it](#the-easy-way-download-the-app)**, or run
 | LFM2 / LFM2-MoE (LFM2.5) | GGUF | Gated short-conv + GQA hybrid; native pythonic tool calls; no speculative decoding |
 | Nemotron 3.5 Bolt (`nemotron_h_moe`) | GGUF | Mamba-2 + GQA + latent-MoE hybrid; routed experts on the CPU; no speculative decoding |
 | Inkling 2 Mini (`inkling2`) | GGUF | Loopable MoE transformer with SiTU experts, relative-position attention and short convolutions. Runs on its own CPU runtime; prefill is one token at a time |
+| Mistral 5 Nano "NemoChonk" (`mistral5`) | GGUF; Mistral's own checkpoint folder | Gated DeltaNet + sparse attention + latent-MoE hybrid on its own runtime, with a GPU cache for routed experts. Loads the published MXFP4 weights without converting them. Native reasoning and tool calls; no speculative decoding or image input yet |
 
 Image generation with [Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo)
 or [Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) (RGBA out)
@@ -593,7 +594,7 @@ which, listing sizes and marking cached ones; `--quant` or
 | DeepSeek-V4-Flash | `--mtp-model` pointing at the DSpark draft GGUF |
 | BailingMoE3 | draft block loads; the server does not drive it yet |
 | Qwen without a draft block | `FLYWEIGHT_LOOKUP_DRAFTS=N` (up to 7): prompt-lookup self-speculation, worth 10-15% on code, neutral on prose |
-| Gemma 4, Laguna, Muse Glimmer, K2-Horizon, LFM2, Nemotron H | none |
+| Gemma 4, Laguna, Muse Glimmer, K2-Horizon, LFM2, Nemotron H, Mistral 5 | none |
 
 Every verified token passes through the request's own sampler, so a
 drafting request answers as a non-drafting one would.
@@ -670,12 +671,15 @@ when serving.
 - Nemotron H runs its routed experts on the CPU (no GPU kernel for its gateless
   relu² experts yet), so `--expert-mode auto` keeps them there and `resident`
   is refused; its `--parallel` slots decode one after another.
+- Mistral 5 ignores `--expert-mode`, `-ngl`, `--cache-type-k/-v` and
+  `--cache-dir`; `--gpu-cache-mib` sizes its expert cache. Its `--parallel`
+  slots decode one after another.
 - Text is not NFC-normalized before tokenizing, so a decomposed accent can
   tokenize differently from the reference tokenizer.
 - Special-token spellings inside message content (`<|im_start|>`,
   `<tool_call>`, `<think>`) are tokenized as the control tokens, as the HF
   and llama.cpp tokenizers do. A client relaying untrusted text should strip
-  them.
+  them. Mistral 5 is the exception: message content there is always text.
 
 ## Development
 

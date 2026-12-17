@@ -215,6 +215,10 @@ def check_model(raw: str) -> ModelCheck:
                               "Safetensors model. It is converted on the first "
                               "start (this can take a while), then cached.",
                               _find_mmproj(path))
+        if models.is_mistral5_folder(path):
+            return ModelCheck(True, "safetensors", str(path),
+                              "Mistral 5 model. It loads as published, with no "
+                              "conversion.")
         ggufs = sorted(p for p in entries if p.is_file()
                        and p.suffix.lower() == ".gguf"
                        and not p.name.lower().startswith("mmproj"))

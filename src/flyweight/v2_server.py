@@ -31,11 +31,14 @@ from .server import (
     InferenceService,
     REASONING_EFFORTS,
     log_notice,
+    MISTRAL_THINK_CLOSE,
+    MISTRAL_THINK_OPEN,
     THINKING_CLOSE_TAGS,
     THINKING_OPEN_TAGS,
     _parse_tool_calls,
     _split_reasoning_content,
 )
+from . import mistral5_chat
 from .images import ImageGenerator
 from .vision import (
     IMAGE_PAD_TOKEN, IMAGE_PLACEHOLDER, ImageError, ImageInput, ImagePreprocessor,
@@ -52,6 +55,7 @@ from .v2 import (
     BailingRuntime,
     RaonRuntime,
     Inkling2Runtime,
+    Mistral5Runtime,
     raon_cache_type,
     V2Model,
     V2QwenRuntime,
@@ -460,6 +464,10 @@ class NativeV2Tokenizer:
         self._efforts_probed = False
         self._template_preserves = False
         self._preserve_probed = False
+        if self.architecture == "mistral5":
+            # Formatted here rather than by a template, so there is none to ask.
+            self._accepted_efforts = ("low", "high", "xhigh")
+            self._efforts_probed = True
         eos: list[int] = []
         # The GGUF's own terminator ids first. eot ends a chat turn where eos
         # ends generation, and a model that closes its turn with a dedicated
@@ -720,6 +728,8 @@ class NativeV2Tokenizer:
             # The embedded template closes each message (including an assistant
             # one) with <|end_message|> and runs the next role token straight on.
             return "<|end_message|>"
+        if self.architecture == "mistral5":
+            return "</s>"
         if self.architecture == "laguna":
             return "</assistant>\n"
         if self.architecture == "deepseek4":
@@ -756,7 +766,7 @@ class NativeV2Tokenizer:
         # BailingMoE3 is the same: its template emits <role>HUMAN</role>
         # immediately after <|role_end|>, with nothing between them.
         return "" if self.architecture in (
-            "deepseek4", "muse-glimmer", "bailingmoe3", "inkling2"
+            "deepseek4", "muse-glimmer", "bailingmoe3", "inkling2", "mistral5"
         ) else "\n"
 
     @property
@@ -829,6 +839,11 @@ class NativeV2Tokenizer:
         """
         if not messages:
             raise ValueError("messages must not be empty")
+        if self.architecture == "mistral5":
+            return "".join(text for text, _ in self._mistral5_spans(
+                messages, enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+                preserve_thinking=preserve_thinking))
         compiled_template = getattr(self, "_compiled_chat_template", None)
         if compiled_template is not None:
             # Withholding the text is the only way to enforce a `false` on a
@@ -1146,7 +1161,20 @@ class NativeV2Tokenizer:
         sections.append("<think>" if enable_thinking else "<think></think>")
         return "".join(sections)
 
-    def encode_messages(
+    def _mistral5_spans(
+        self, messages: Sequence[Mapping[str, Any]], *,
+        reasoning_effort: str | None, **options: Any,
+    ) -> list[mistral5_chat.Span]:
+        for index, message in enumerate(messages):
+            _check_content(message["role"], message["content"] or "", index)
+        return mistral5_chat.spans(
+            messages,
+            reasoning_effort=(
+                self._supported_reasoning_effort(reasoning_effort)
+                if reasoning_effort else None),
+            **options)
+
+    def encode_continuation(
         self,
         messages: Sequence[Mapping[str, object]],
         *,
@@ -1154,9 +1182,39 @@ class NativeV2Tokenizer:
         reasoning_effort: str | None = None,
         preserve_thinking: bool | None = None,
     ) -> list[int]:
+        """Tokens of messages that follow a conversation already encoded.
+
+        Most formats render a turn the same wherever it stands. Mistral's puts
+        the settings and the tools in the first user turn only.
+        """
+        return self.encode_messages(
+            messages, enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=preserve_thinking, continuation=True)
+
+    def encode_messages(
+        self,
+        messages: Sequence[Mapping[str, object]],
+        *,
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        preserve_thinking: bool | None = None,
+        continuation: bool = False,
+    ) -> list[int]:
         prepared = self.prepare_images(messages)
         if prepared:
             messages = _messages_with_failed_images_noted(messages, prepared)
+        if self.architecture == "mistral5":
+            tokens = []
+            for text, markup in self._mistral5_spans(
+                messages, enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+                preserve_thinking=preserve_thinking, continuation=continuation,
+            ):
+                tokens += (
+                    [self.model.token_id(text)] if markup
+                    else self.model.tokenize_data(text))
+            return tokens
         tokens = self.encode(
             self.format_messages(
                 cast(Sequence[Mapping[str, str]], messages),
@@ -1486,10 +1544,14 @@ class _ThinkingBudget:
 
     _OPEN = "<think>"
     _CLOSE = "</think>"
-    _OPEN_TAGS = THINKING_OPEN_TAGS
-    _CLOSE_TAGS = THINKING_CLOSE_TAGS
+    _OPEN_TAGS: tuple[str, ...] = THINKING_OPEN_TAGS
+    _CLOSE_TAGS: tuple[str, ...] = THINKING_CLOSE_TAGS
 
-    def __init__(self, budget: int, thinking_open: bool, open_tag: str | None = None):
+    def __init__(self, budget: int, thinking_open: bool, open_tag: str | None = None,
+                 architecture: str | None = None):
+        if architecture == "mistral5":
+            self._OPEN_TAGS = (MISTRAL_THINK_OPEN,)
+            self._CLOSE_TAGS = (MISTRAL_THINK_CLOSE,)
         self.budget = budget
         self.inside = thinking_open
         self.spent = 0
@@ -1819,7 +1881,9 @@ class ChatGenerator:
                 and messages[: len(previous)] == previous
                 and messages[len(previous)][0] == "assistant"
                 and self._assistant_continues_previous(
-                    messages[len(previous)][1], raw_text
+                    messages[len(previous)][1], raw_text,
+                    rendered[len(previous)].get("tool_calls"),
+                    rendered[0].get("tools"),
                 )
             ):
                 continue
@@ -1835,7 +1899,10 @@ class ChatGenerator:
                     else self.tokenizer.turn_separator
                 )
                 suffix_messages = rendered[len(previous) + 1:]
-                suffix = self.tokenizer.encode_messages(
+                suffix = getattr(
+                    self.tokenizer, "encode_continuation",
+                    self.tokenizer.encode_messages,
+                )(
                     suffix_messages, enable_thinking=thinking,
                     reasoning_effort=reasoning_effort,
                     preserve_thinking=preserve_thinking,
@@ -1862,7 +1929,8 @@ class ChatGenerator:
             preserve_thinking=preserve_thinking)
 
     def _assistant_continues_previous(
-        self, candidate: str, raw_text: str | None = None
+        self, candidate: str, raw_text: str | None = None,
+        tool_calls: object = None, tools: object = None,
     ) -> bool:
         """Recognize the API's structured round-trip of our last tool call.
 
@@ -1873,6 +1941,9 @@ class ChatGenerator:
         discarded the generated token IDs and forced a near-full conversation
         prefill.  Compare parsed calls instead; plain assistant text remains an
         exact-match check so edited/regenerated replies never reuse stale state.
+
+        Where the prompt format takes tool calls as structure, the client's
+        come in ``tool_calls`` and ``candidate`` is the text beside them.
         """
         raw = (self._chat_text if raw_text is None else raw_text).strip()
         if candidate == raw:
@@ -1883,10 +1954,17 @@ class ChatGenerator:
         # answer failed this check and the turn re-rendered cold. Compare
         # against the same visible reading the client received.
         visible = _split_reasoning_content(raw)[0].strip()
-        if candidate == visible:
+        if candidate == visible and not tool_calls:
             return True
-        raw_content, raw_calls = _parse_tool_calls(visible)
-        candidate_content, candidate_calls = _parse_tool_calls(candidate)
+        # With the declarations, so the arguments are typed the way they were
+        # when the client was sent them.
+        raw_content, raw_calls = _parse_tool_calls(
+            visible, tools=tools if isinstance(tools, (list, tuple)) else ())
+        if isinstance(tool_calls, (list, tuple)) and tool_calls:
+            candidate_content: str | None = candidate
+            candidate_calls = [dict(call) for call in tool_calls]
+        else:
+            candidate_content, candidate_calls = _parse_tool_calls(candidate)
         if not raw_calls or not candidate_calls or len(raw_calls) != len(candidate_calls):
             return False
         # A client may omit reasoning that preceded a structured tool call.
@@ -1899,8 +1977,9 @@ class ChatGenerator:
             assert isinstance(function, Mapping)
             name = function["name"]
             arguments = function["arguments"]
-            assert isinstance(name, str) and isinstance(arguments, str)
-            return name, json.loads(arguments)
+            assert isinstance(name, str)
+            return name, (
+                json.loads(arguments) if isinstance(arguments, str) else arguments)
 
         return [signature(call) for call in candidate_calls] == [
             signature(call) for call in raw_calls
@@ -1945,6 +2024,9 @@ class ChatGenerator:
                 "\n\nConsidering the limited time by the user, I have to give the "
                 "solution based on the thinking directly now.\n" + closer + "\n\n"
             )
+        elif getattr(self.tokenizer, "architecture", None) == "mistral5":
+            close_text = THINKING_BUDGET_CLOSE.replace(
+                "</think>\n\n", MISTRAL_THINK_CLOSE)
         else:
             close_text = THINKING_BUDGET_CLOSE
         cached = self._forced_close_ids
@@ -2038,6 +2120,7 @@ class ChatGenerator:
                 budget_tokens if budget_tokens is not None else sys.maxsize,
                 (prompt_tag is not None) if opens is None else bool(opens),
                 prompt_tag,
+                getattr(self.tokenizer, "architecture", None),
             )
         task_id, queue = self.engine.submit(
             prompt_ids,
@@ -2343,7 +2426,11 @@ class BailingEngine:
     # goes wrong for prompts that were cheap to begin with.
     _SNAPSHOT_PREFILL_THRESHOLD = 256
 
-    def __init__(self, runtime: "BailingRuntime", snapshot_budget_bytes: int | None = None):
+    def __init__(
+        self,
+        runtime: "BailingRuntime | RaonRuntime | Inkling2Runtime | Mistral5Runtime",
+        snapshot_budget_bytes: int | None = None,
+    ):
         self.runtime = runtime
         self._snapshot_budget = (
             self._DEFAULT_SNAPSHOT_BUDGET_BYTES
@@ -2821,6 +2908,20 @@ class RaonGenerator(ChatGenerator):
         return self.engine.cache_stats()
 
 
+class Mistral5Generator(ChatGenerator):
+    """Streaming generator backed by the Mistral 5 runtime."""
+
+    def __init__(self, model: V2Model, runtime: "Mistral5Runtime",
+                 tokenizer: NativeV2Tokenizer,
+                 snapshot_budget_bytes: int | None = None):
+        super().__init__(model, BailingEngine(runtime, snapshot_budget_bytes),
+                         tokenizer)
+        self.runtime = runtime
+
+    def prefix_cache_stats(self) -> dict[str, int]:
+        return self.engine.cache_stats()
+
+
 class Inkling2Generator(ChatGenerator):
     """Streaming generator backed by the Inkling 2 runtime."""
 
@@ -2960,7 +3061,58 @@ class NativeV2InferenceService(InferenceService):
         self.bailing_runtime: BailingRuntime | None = None
         self.raon_runtime: RaonRuntime | None = None
         self.inkling2_runtime: Inkling2Runtime | None = None
-        if self.architecture == "bailingmoe3":
+        self.mistral5_runtime: Mistral5Runtime | None = None
+        if self.architecture == "mistral5":
+            # What Mistral publishes for these models; nothing beside the
+            # checkpoint says so.
+            generation_defaults = {
+                "temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005,
+                **generation_defaults,
+            }
+            if generation_defaults_source == "engine":
+                generation_defaults_source = "engine(mistral5-defaults)"
+            ignored = [
+                option for option, given in (
+                    ("--expert-mode", (expert_mode or "auto") != "auto"),
+                    ("--n-gpu-layers", gpu_layers is not None),
+                    ("--cache-type-k/-v", {cache_type_k, cache_type_v} != {"f16"}),
+                    ("--mtp-drafts", mtp_drafts > 0),
+                    ("--cache-dir", prompt_cache_dir is not None),
+                ) if given
+            ]
+            if ignored:
+                log_notice(f"{', '.join(ignored)}: no effect on Mistral 5")
+            try:
+                self._init_mistral5(
+                    model_name=model_name or Path(model_path).stem,
+                    max_new_tokens=max_new_tokens,
+                    context_window=context_window,
+                    api_key=api_key,
+                    cors_origin=cors_origin,
+                    strict_model=strict_model,
+                    max_concurrent_requests=max_concurrent_requests,
+                    request_timeout_seconds=request_timeout_seconds,
+                    sse_keepalive_seconds=sse_keepalive_seconds,
+                    max_tool_call_tokens=max_tool_call_tokens,
+                    generation_defaults=generation_defaults,
+                    default_thinking_budget=default_thinking_budget,
+                    reasoning_effort=reasoning_effort,
+                    prompt_cache_mib=prompt_cache_mib,
+                    parallel_sequences=parallel_sequences,
+                    device=device,
+                    gpu_cache_mib=gpu_cache_mib,
+                )
+            except BaseException:
+                if self.mistral5_runtime is not None:
+                    self.mistral5_runtime.close()
+                    self.mistral5_runtime = None
+                self.v2_model.close()
+                raise
+            self.generation_defaults_source = generation_defaults_source
+            self.gpu_cache_mib = gpu_cache_mib
+            self.mtp_drafts = 0
+            return
+        elif self.architecture == "bailingmoe3":
             try:
                 self._init_bailing(
                     model_name=model_name or Path(model_path).stem,
@@ -3244,6 +3396,51 @@ class NativeV2InferenceService(InferenceService):
         self.moe_device = "gpu" if self.inkling2_runtime.uses_gpu else "cpu"
         self._serialize_generation = True
 
+    def _init_mistral5(self, *, model_name, max_new_tokens, context_window, api_key,
+                       cors_origin, strict_model, max_concurrent_requests,
+                       request_timeout_seconds, sse_keepalive_seconds,
+                       max_tool_call_tokens, generation_defaults,
+                       default_thinking_budget=None,
+                       reasoning_effort=None, prompt_cache_mib=0,
+                       parallel_sequences=1, device=0, gpu_cache_mib=0) -> None:
+        self.v2_runtime = None
+        tokenizer = NativeV2Tokenizer(
+            self.v2_model, image_max_tokens=self.image_max_tokens)
+        self.mistral5_runtime = Mistral5Runtime(
+            self.v2_model, capacity=context_window,
+            slots=max(1, int(parallel_sequences or 1)), device=device,
+            expert_cache_bytes=gpu_cache_mib * 1024**2,
+        )
+        snapshot_budget = (
+            None if prompt_cache_mib >= AUTO_PROMPT_CACHE_MIB
+            else prompt_cache_mib * 1024**2
+        )
+        super().__init__(
+            model_name,
+            Mistral5Generator(self.v2_model, self.mistral5_runtime, tokenizer,
+                              snapshot_budget),
+            max_new_tokens=max_new_tokens,
+            context_window=context_window,
+            api_key=api_key,
+            cors_origin=cors_origin,
+            strict_model=strict_model,
+            max_concurrent_requests=max_concurrent_requests,
+            request_timeout_seconds=request_timeout_seconds,
+            sse_keepalive_seconds=sse_keepalive_seconds,
+            max_tool_call_tokens=max_tool_call_tokens,
+            default_thinking_budget=default_thinking_budget,
+            reasoning_effort=reasoning_effort,
+            generation_defaults=generation_defaults,
+        )
+        # On a GPU the routed experts are cached there and the rest computed
+        # on the host, which is the one placement this runtime has.
+        self.requested_expert_mode = "auto"
+        self.expert_mode = "hybrid" if self.mistral5_runtime.uses_gpu else "cpu"
+        self.expert_fallback_reason = ""
+        self.moe_device = self.expert_mode
+        # The engine interleaves its slots on one thread.
+        self._serialize_generation = self.mistral5_runtime.slot_count == 1
+
     def _init_raon(self, *, model_name, max_new_tokens, context_window, api_key,
                    cors_origin, strict_model, max_concurrent_requests,
                    request_timeout_seconds, sse_keepalive_seconds,
@@ -3377,6 +3574,10 @@ class NativeV2InferenceService(InferenceService):
         if inkling2 is not None:
             inkling2.close()
             self.inkling2_runtime = None
+        mistral5 = getattr(self, "mistral5_runtime", None)
+        if mistral5 is not None:
+            mistral5.close()
+            self.mistral5_runtime = None
         if self.v2_runtime is not None:
             self.v2_runtime.close()
             self.v2_runtime = None
@@ -3428,6 +3629,18 @@ class NativeV2InferenceService(InferenceService):
                 "parallel_sequences": int(
                     getattr(inkling2, "slot_count", 1)
                 ),
+            }
+            return value
+        mistral5 = getattr(self, "mistral5_runtime", None)
+        if mistral5 is not None:
+            value = super().health()
+            value["execution"] = {
+                "backend": "native-v2-mistral5",
+                "architecture": self.architecture,
+                "device": "gpu" if mistral5.uses_gpu else "cpu",
+                "expert_mode": self.expert_mode,
+                "parallel_sequences": mistral5.slot_count,
+                **mistral5.stats,
             }
             return value
         if self.v2_runtime is None:

@@ -96,6 +96,7 @@ typedef struct FlyweightV2ModelConfig {
 typedef struct FlyweightV2BailingRuntime FlyweightV2BailingRuntime;
 typedef struct FlyweightV2RaonRuntime FlyweightV2RaonRuntime;
 typedef struct FlyweightV2Inkling2Runtime FlyweightV2Inkling2Runtime;
+typedef struct FlyweightV2Mistral5Runtime FlyweightV2Mistral5Runtime;
 
 /* Inkling 2: a looped MoE transformer. The runtime owns its recurrent
    convolution state and KV cache; eval processes the tokens in order and
@@ -106,6 +107,38 @@ FLYWEIGHT_V2_API int flyweight_v2_inkling2_reset(FlyweightV2Inkling2Runtime* run
 FLYWEIGHT_V2_API int flyweight_v2_inkling2_position(FlyweightV2Inkling2Runtime* runtime, uint32_t* out);
 FLYWEIGHT_V2_API int flyweight_v2_inkling2_eval(FlyweightV2Inkling2Runtime* runtime, const uint32_t* tokens, uint32_t count, float* logits);
 FLYWEIGHT_V2_API int flyweight_v2_inkling2_uses_gpu(const FlyweightV2Inkling2Runtime* runtime);
+
+/* Mistral 5 ("NemoChonk"): gated delta products, sparse attention and latent
+   experts over a residual stream several lanes wide. The runtime holds `slots`
+   independent sequences of up to `context_limit` tokens each. */
+enum {
+    FLYWEIGHT_V2_MISTRAL5_AUTO = 0,   /* the GPU when it can run the model */
+    FLYWEIGHT_V2_MISTRAL5_HOST = 1,
+    FLYWEIGHT_V2_MISTRAL5_DEVICE = 2  /* the GPU, or an error */
+};
+typedef struct FlyweightV2Mistral5Options {
+    uint32_t context_limit, slots;
+    int32_t device, device_mode;
+    uint32_t chunk_tokens;        /* prefill chunk on the GPU; 0 = automatic */
+    uint32_t reserved;
+    uint64_t expert_cache_bytes;  /* GPU expert cache; 0 = what is left over */
+} FlyweightV2Mistral5Options;
+typedef struct FlyweightV2Mistral5Stats {
+    uint32_t vocabulary, uses_gpu, chunk_tokens, expert_slots, expert_total, reserved;
+    uint64_t dense_bytes, sequence_bytes, expert_cache_bytes;
+    uint64_t expert_hits, expert_misses, expert_uploads;
+} FlyweightV2Mistral5Stats;
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_create(const FlyweightV2Model* model, const FlyweightV2Mistral5Options* options, FlyweightV2Mistral5Runtime** out);
+FLYWEIGHT_V2_API void flyweight_v2_mistral5_destroy(FlyweightV2Mistral5Runtime* runtime);
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_reset(FlyweightV2Mistral5Runtime* runtime, uint32_t slot);
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_position(const FlyweightV2Mistral5Runtime* runtime, uint32_t slot, uint32_t* out);
+/* Append `count` tokens to a sequence; `logits` (one float per vocabulary
+   entry, or null) receives the last token's. */
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_eval(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, const uint32_t* tokens, uint32_t count, float* logits);
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_state_size(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, uint64_t* bytes);
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_state_save(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, void* buffer, uint64_t bytes);
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_state_load(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, const void* buffer, uint64_t bytes);
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_stats(const FlyweightV2Mistral5Runtime* runtime, FlyweightV2Mistral5Stats* out);
 
 typedef struct FlyweightV2GpuInfo {
     int32_t available;
@@ -945,6 +978,9 @@ FLYWEIGHT_V2_API int flyweight_v2_qwen_lm_head(const FlyweightV2Model* model, co
 FLYWEIGHT_V2_API int flyweight_v2_qwen_token_text(const FlyweightV2Model* model, uint32_t token, char* output, uint64_t capacity);
 FLYWEIGHT_V2_API int flyweight_v2_token_id(const FlyweightV2Model* model, const char* text, uint32_t* token);
 FLYWEIGHT_V2_API int flyweight_v2_tokenize(const FlyweightV2Model* model, const char* text, uint32_t* tokens, uint64_t capacity, uint64_t* count);
+/* The same for `length` bytes of text that is data: control tokens spelled out
+ * in it stay ordinary text. Fails for a tokenizer that does not support it. */
+FLYWEIGHT_V2_API int flyweight_v2_tokenize_data(const FlyweightV2Model* model, const char* text, uint64_t length, uint32_t* tokens, uint64_t capacity, uint64_t* count);
 /* Pre-tokenizer piece boundaries as byte offsets, with a trailing end offset,
    so `count` is one more than the number of pieces. A NULL `offsets` asks for
    the count alone. */

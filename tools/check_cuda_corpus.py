@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HEADERS = (
     ROOT / "native/include/flyweight_v2_qwen_kernels.hpp",
     ROOT / "native/include/flyweight_v2_native_kernels.hpp",
+    ROOT / "native/include/flyweight_v2_mistral5_kernels.hpp",
 )
 CHUNK = re.compile(r'R"FLYWEIGHT_CUDA\((.*?)\)FLYWEIGHT_CUDA"', re.DOTALL)
 
@@ -47,12 +48,18 @@ def cuda_root() -> Path | None:
 
 def load_nvrtc(root: Path) -> ctypes.CDLL:
     if sys.platform == "win32":
-        names = sorted((root / "bin").glob("nvrtc64_*_0.dll"), reverse=True)
+        # CUDA 13 moved the libraries from bin to bin/x64.
+        names = [name for folder in (root / "bin" / "x64", root / "bin")
+                 for name in sorted(folder.glob("nvrtc64_*_0.dll"), reverse=True)]
     else:
         names = [root / "lib64" / "libnvrtc.so", root / "lib" / "libnvrtc.so"]
         names += sorted((root / "lib64").glob("libnvrtc.so.*"), reverse=True)
     for name in names:
         if name.is_file():
+            # NVRTC opens this one by bare name, which a Python that ignores
+            # PATH for DLLs (the Microsoft Store build) cannot resolve.
+            for builtins in name.parent.glob("nvrtc-builtins64_*.dll"):
+                ctypes.CDLL(str(builtins))
             return ctypes.CDLL(str(name))
     return ctypes.CDLL("libnvrtc.so" if sys.platform != "win32" else "nvrtc64_120_0.dll")
 
