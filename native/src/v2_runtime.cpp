@@ -27,6 +27,7 @@
 #include "flyweight_v2_mistral5.hpp"
 #include "flyweight_v2_mistral5_kernels.hpp"
 #include "flyweight_v2_mistral5_checkpoint.hpp"
+#include "flyweight_v2_mistral5_gguf.hpp"
 #include "mistral5_cpu.h"
 #include "flyweight_v2_hf_quantize.hpp"
 #include "flyweight_v2_hf_cache.hpp"
@@ -3173,7 +3174,7 @@ void finish_mistral5_config(FlyweightV2Model& m) {
 
 int parse(FlyweightV2Model& m) {
     if (m.size < 24 || std::memcmp(m.data,"GGUF",4)!=0) throw std::runtime_error("not a GGUF file");
-    std::uint32_t mistral5_value_heads=0; std::string mistral5_bias_space;
+    std::uint32_t mistral5_value_heads=0;
     Reader r{m.data+4,m.data+m.size}; m.version=r.get<uint32_t>(); if (m.version<2 || m.version>3) throw std::runtime_error("unsupported GGUF version");
     uint64_t count=r.get<uint64_t>(); m.metadata=r.get<uint64_t>();
     auto read_uint = [&](uint32_t type)->uint64_t { if(type==4)return r.get<uint32_t>(); if(type==10)return r.get<uint64_t>(); throw std::runtime_error("GGUF architecture value is not an integer"); };
@@ -3246,15 +3247,17 @@ int parse(FlyweightV2Model& m) {
             values.push_back(element_type==6?r.get<float>():static_cast<float>(r.get<double>()));
         return values;
     };
-    // Mistral 5's own keys (the naming antirez's ds4 converter established).
-    // Matched whole and ahead of the suffix tables below, which know several
-    // of these tails under another family's meaning. The keys the family
-    // shares with everyone (`block_count`, `attention.head_count`, ...) fall
-    // through to those tables.
+    // Mistral 5's own keys: the naming antirez's ds4 converter established, and
+    // the ones that only the other two layouts use
+    // (flyweight_v2_mistral5_gguf.hpp). Matched whole and ahead of the suffix
+    // tables below, which know several of these tails under another family's
+    // meaning. The keys the family shares with everyone (`block_count`,
+    // `attention.head_count`, ...) fall through to those tables.
     auto mistral5_config = [&](const std::string& key, uint32_t type)->bool {
-        constexpr const char* prefix="mistral5.";
-        if(key.rfind(prefix,0)!=0)return false;
-        const auto name=key.substr(std::strlen(prefix));
+        const auto dot=key.find('.');
+        if(dot==std::string::npos)return false;
+        if(key.compare(0,dot,"mistral5")!=0&&key.compare(0,dot,"nemochonk")!=0)return false;
+        const auto name=key.substr(dot+1);
         auto& own=m.config.mistral5;
         const std::pair<const char*,std::uint32_t*> integers[]={
             {"wide_residual.count",&own.residual_lanes},
@@ -3267,12 +3270,17 @@ int parse(FlyweightV2Model& m) {
             {"dsa.head_count",&own.indexer_heads},
             {"dsa.head_dim",&own.indexer_dim},
             {"dsa.top_k",&own.indexer_top_k},
-            {"nextn_predict_layers",&own.mtp_layers}};
+            {"nextn_predict_layers",&own.mtp_layers},
+            {"wide_residual.stream_count",&own.residual_lanes},
+            {"gdp.householder_count",&own.gdp_householder},
+            {"expert_latent_length",&own.latent_size}};
         const std::pair<const char*,float*> reals[]={
             {"wide_residual.max_forget",&own.max_forget},
             {"gdp.decay_lower_bound",&own.gdp_decay_lower_bound},
             {"expert_weight_scale",&own.expert_scale},
-            {"squared_relu_tanh_clamp_scale",&own.relu_clamp}};
+            {"squared_relu_tanh_clamp_scale",&own.relu_clamp},
+            {"activation.relu_sqr_clamp",&own.relu_clamp},
+            {"ssm.decay_min",&own.gdp_decay_lower_bound}};
         if(type==4||type==10)
             for(const auto& [tail,target]:integers)
                 if(name==tail){*target=static_cast<std::uint32_t>(read_uint(type));return true;}
@@ -3283,7 +3291,19 @@ int parse(FlyweightV2Model& m) {
             mistral5_value_heads=static_cast<std::uint32_t>(read_uint(type));return true;
         }
         if(type==8&&name=="hybrid_layer_pattern"){own.layer_pattern=r.str();return true;}
-        if(type==8&&name=="router_bias_space"){mistral5_bias_space=r.str();return true;}
+        const auto refuse_bias=[](const std::string& space){
+            throw std::runtime_error("mistral5 GGUF adds its router bias in \""+space+
+                "\" space; only \"score\" is supported");
+        };
+        if(type==8&&name=="router_bias_space"){
+            const auto space=r.str();
+            if(space!="score")refuse_bias(space);
+            return true;
+        }
+        if(type==7&&name=="expert_bias_in_logits"){
+            if(r.get<std::uint8_t>())refuse_bias("logit");
+            return true;
+        }
         return false;
     };
     auto set_config = [&](const std::string& key, uint32_t type)->bool {
@@ -3699,17 +3719,16 @@ int parse(FlyweightV2Model& m) {
                 m.config.attention_heads_by_layer.begin(),
                 m.config.attention_heads_by_layer.end());
     }
-    if(m.architecture=="mistral5"&&!m.tensors_only){
+    if((m.architecture=="mistral5"||m.architecture=="nemochonk")&&!m.tensors_only){
+        // Two names for one family: everything past this point knows the first.
+        // The config is finished in flyweight_v2_model_open_ple, once every
+        // shard's tensors are known.
+        m.architecture=m.config.architecture="mistral5";
         if(mistral5_value_heads&&mistral5_value_heads!=m.config.mistral5.gdp_heads)
             throw std::runtime_error(
                 "mistral5 GGUF has different key and value head counts, which no "
                 "published checkpoint does and this runtime does not implement");
-        if(!mistral5_bias_space.empty()&&mistral5_bias_space!="score")
-            throw std::runtime_error(
-                "mistral5 GGUF adds its router bias in \""+mistral5_bias_space+
-                "\" space; only \"score\" is supported");
-        finish_mistral5_config(m);
-        // The converter writes no token types: the ids below the special count
+        // ds4's converter writes no token types: the ids below the special count
         // are control tokens by construction.
         if(m.token_types.empty()){
             m.token_types.assign(m.vocabulary.size(),1);
@@ -3717,8 +3736,17 @@ int parse(FlyweightV2Model& m) {
                 m.token_types[id]=3;
         }
         // "tekken" in a GGUF names the v3 split, which emits every digit
-        // alone. This family's tekken.json carries the v15 pattern.
-        if(m.tokenizer_pre=="tekken")m.tokenizer_pre="tekken-v15";
+        // alone. This family's tekken.json carries the v15 pattern, which
+        // llama.cpp calls "tekken-num3".
+        if(m.tokenizer_pre=="tekken"||m.tokenizer_pre=="tekken-num3"){
+            m.tokenizer_pre="tekken-v15";
+            // A merge's rank is the id of what it makes (gguf_bpe_piece), so
+            // the half million merges llama.cpp's converter lists go unused.
+            m.merges.clear();
+            auto& specials=m.config.mistral5.special_tokens;
+            for(std::size_t id=m.token_types.size();!specials&&id-->0;)
+                if(m.token_types[id]==3)specials=static_cast<std::uint32_t>(id+1);
+        }
     }
     if(m.architecture=="qwen_image"||m.architecture=="qwenimage21-dit"){
         m.architecture="qwenimage21-dit";
@@ -17053,6 +17081,10 @@ int flyweight_v2_model_open_ple(const char* path, const char* ple_path, Flyweigh
             raon_validate_plan(*m);
         } else if(m->architecture=="qwen4exp"){
             qwen4exp_split_merged_tensors(*m);
+        } else if(m->architecture=="mistral5"){
+            flyweight::v2::mistral5::adapt_gguf(m->config,m->tensors);
+            m->mtp_layer=std::numeric_limits<std::uint32_t>::max();
+            finish_mistral5_config(*m);
         }
     }
     *out=m.release(); return 0; }); }

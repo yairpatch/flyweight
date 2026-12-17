@@ -113,10 +113,65 @@ def test_the_published_layout_streams_the_same_experts(tmp_path, monkeypatch):
         assert _error(ours, theirs) < EXACT
 
 
-def test_a_restored_sequence_continues_identically(tmp_path):
+@pytest.mark.parametrize("layout", ["llama", "wide"])
+def test_the_other_gguf_layouts_match_the_reference(tmp_path, layout):
+    spec = make_spec(pattern="M-M*EME")
+    tokens = _tokens(spec, 40)
+    expected = reference_logits(spec, tokens)
+    model = V2Model(write_gguf(tmp_path / "m.gguf", spec, layout=layout))
+    with Mistral5Runtime(model, capacity=64, mode="gpu") as runtime:
+        assert runtime.stats["expert_slots"] > 0
+        # Chunks shorter and longer than the convolutions' history.
+        for size in (1, 1, 2, 1, 20, 1, 14):
+            at = runtime.position()
+            logits = runtime.eval(tokens[at : at + size])
+            assert _error(logits, expected[at + size - 1]) < ATTENTION, at
+
+
+# Rows of 2 x 16, which fill a Q8_0 block, and of 3 x 24, which pad the last.
+# The index keys have 8 or 40 dimensions, and only 12 positions stay selected.
+@pytest.mark.parametrize("shape", [
+    {"kv_heads": 2, "head_dim": 16},
+    {"heads": 6, "kv_heads": 3, "head_dim": 24, "index_dim": 40},
+], ids=["whole-blocks", "padded"])
+@pytest.mark.parametrize("types", [
+    ("q8_0", "q8_0"), ("q8_0", "f16"), ("f16", "q8_0"), ("f16", "f16"),
+], ids="/".join)
+def test_each_cache_type_rounds_as_the_reference_does(tmp_path, shape, types):
+    spec = make_spec(pattern="*E*", index_top_k=12, **shape)
+    tokens = _tokens(spec, 40)
+    expected = reference_logits(spec, tokens, types)
+    with Mistral5Runtime(_open(tmp_path, spec), capacity=64, mode="gpu",
+                         cache_type_k=types[0], cache_type_v=types[1]) as runtime:
+        assert runtime.cache_types == types
+        for size in (1, 3, 20, 1, 15):
+            at = runtime.position()
+            logits = runtime.eval(tokens[at : at + size])
+            assert _error(logits, expected[at + size - 1]) < EXACT, at
+
+
+def test_a_q8_cache_is_smaller(tmp_path):
+    spec = make_spec(pattern="*", head_dim=64, index_dim=64)
+    model = _open(tmp_path, spec)
+    sizes = []
+    for types in ("f16", "q8_0"):
+        with Mistral5Runtime(model, capacity=4096, mode="gpu",
+                             cache_type_k=types, cache_type_v=types) as runtime:
+            sizes.append(runtime.stats["sequence_bytes"])
+    assert sizes[1] == pytest.approx(sizes[0] * 34 / 64, rel=0.01)
+
+
+def test_an_unknown_cache_type_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="f16, q8_0"):
+        Mistral5Runtime(_open(tmp_path, make_spec()), cache_type_k="turbo4")
+
+
+@pytest.mark.parametrize("cache", ["f16", "q8_0"])
+def test_a_restored_sequence_continues_identically(tmp_path, cache):
     spec = make_spec()
     tokens = _tokens(spec, 30)
-    with Mistral5Runtime(_open(tmp_path, spec), capacity=64, slots=2, mode="gpu") as runtime:
+    with Mistral5Runtime(_open(tmp_path, spec), capacity=64, slots=2, mode="gpu",
+                         cache_type_k=cache, cache_type_v=cache) as runtime:
         runtime.eval(tokens[:17])
         snapshot = runtime.save_state()
         expected = runtime.eval(tokens[17:])

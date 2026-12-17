@@ -28,7 +28,7 @@ toolkit needed. **[Download it](#the-easy-way-download-the-app)**, or run
 | LFM2 / LFM2-MoE (LFM2.5) | GGUF | Gated short-conv + GQA hybrid; native pythonic tool calls; no speculative decoding |
 | Nemotron 3.5 Bolt (`nemotron_h_moe`) | GGUF | Mamba-2 + GQA + latent-MoE hybrid; routed experts on the CPU; no speculative decoding |
 | Inkling 2 Mini (`inkling2`) | GGUF | Loopable MoE transformer with SiTU experts, relative-position attention and short convolutions. Runs on its own CPU runtime; prefill is one token at a time |
-| Mistral 5 Nano "NemoChonk" (`mistral5`) | GGUF; Mistral's own checkpoint folder | Gated DeltaNet + sparse attention + latent-MoE hybrid on its own runtime, with a GPU cache for routed experts. Loads the published MXFP4 weights without converting them. Native reasoning and tool calls; no speculative decoding or image input yet |
+| Mistral 5 Nano "NemoChonk" (`mistral5`, `nemochonk`) | GGUF; Mistral's own checkpoint folder | Gated DeltaNet + sparse attention + latent-MoE hybrid on its own runtime, with a GPU cache for routed experts. Loads the published MXFP4 weights without converting them. Pick an MXFP4 GGUF: experts of any other type all run on the CPU. Native reasoning and tool calls; no speculative decoding or image input yet |
 
 Image generation with [Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo)
 or [Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) (RGBA out)
@@ -671,9 +671,10 @@ when serving.
 - Nemotron H runs its routed experts on the CPU (no GPU kernel for its gateless
   relu² experts yet), so `--expert-mode auto` keeps them there and `resident`
   is refused; its `--parallel` slots decode one after another.
-- Mistral 5 ignores `--expert-mode`, `-ngl`, `--cache-type-k/-v` and
-  `--cache-dir`; `--gpu-cache-mib` sizes its expert cache. Its `--parallel`
-  slots decode one after another.
+- Mistral 5 ignores `--expert-mode`, `-ngl` and `--cache-dir`;
+  `--gpu-cache-mib` sizes its expert cache. Its KV cache is `f16` or `q8_0`:
+  `turbo3` and `turbo4` become `q8_0`, with a notice. Its `--parallel` slots
+  decode one after another.
 - Text is not NFC-normalized before tokenizing, so a decomposed accent can
   tokenize differently from the reference tokenizer.
 - Special-token spellings inside message content (`<|im_start|>`,

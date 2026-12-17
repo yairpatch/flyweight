@@ -122,6 +122,8 @@ typedef struct FlyweightV2Mistral5Options {
     uint32_t chunk_tokens;        /* prefill chunk on the GPU; 0 = automatic */
     uint32_t reserved;
     uint64_t expert_cache_bytes;  /* GPU expert cache; 0 = what is left over */
+    /* GPU attention cache: 1=f16 or 3=q8_0. The host's is always f32. */
+    int32_t cache_type_k, cache_type_v;
 } FlyweightV2Mistral5Options;
 typedef struct FlyweightV2Mistral5Stats {
     uint32_t vocabulary, uses_gpu, chunk_tokens, expert_slots, expert_total, reserved;

@@ -56,6 +56,7 @@ from .v2 import (
     RaonRuntime,
     Inkling2Runtime,
     Mistral5Runtime,
+    mistral5_cache_types,
     raon_cache_type,
     V2Model,
     V2QwenRuntime,
@@ -3075,13 +3076,16 @@ class NativeV2InferenceService(InferenceService):
                 option for option, given in (
                     ("--expert-mode", (expert_mode or "auto") != "auto"),
                     ("--n-gpu-layers", gpu_layers is not None),
-                    ("--cache-type-k/-v", {cache_type_k, cache_type_v} != {"f16"}),
                     ("--mtp-drafts", mtp_drafts > 0),
                     ("--cache-dir", prompt_cache_dir is not None),
                 ) if given
             ]
             if ignored:
                 log_notice(f"{', '.join(ignored)}: no effect on Mistral 5")
+            cache_type_k, cache_type_v, note = mistral5_cache_types(
+                cache_type_k, cache_type_v, context_window)
+            if note:
+                log_notice(note)
             try:
                 self._init_mistral5(
                     model_name=model_name or Path(model_path).stem,
@@ -3101,6 +3105,8 @@ class NativeV2InferenceService(InferenceService):
                     parallel_sequences=parallel_sequences,
                     device=device,
                     gpu_cache_mib=gpu_cache_mib,
+                    cache_type_k=cache_type_k,
+                    cache_type_v=cache_type_v,
                 )
             except BaseException:
                 if self.mistral5_runtime is not None:
@@ -3402,7 +3408,8 @@ class NativeV2InferenceService(InferenceService):
                        max_tool_call_tokens, generation_defaults,
                        default_thinking_budget=None,
                        reasoning_effort=None, prompt_cache_mib=0,
-                       parallel_sequences=1, device=0, gpu_cache_mib=0) -> None:
+                       parallel_sequences=1, device=0, gpu_cache_mib=0,
+                       cache_type_k="f16", cache_type_v="f16") -> None:
         self.v2_runtime = None
         tokenizer = NativeV2Tokenizer(
             self.v2_model, image_max_tokens=self.image_max_tokens)
@@ -3410,7 +3417,11 @@ class NativeV2InferenceService(InferenceService):
             self.v2_model, capacity=context_window,
             slots=max(1, int(parallel_sequences or 1)), device=device,
             expert_cache_bytes=gpu_cache_mib * 1024**2,
+            cache_type_k=cache_type_k, cache_type_v=cache_type_v,
         )
+        if "q8_0" in (cache_type_k, cache_type_v) and not self.mistral5_runtime.uses_gpu:
+            log_notice("--cache-type-k/-v: no effect on the CPU, which keeps Mistral 5's "
+                       "attention cache in f32")
         snapshot_budget = (
             None if prompt_cache_mib >= AUTO_PROMPT_CACHE_MIB
             else prompt_cache_mib * 1024**2
@@ -3641,6 +3652,8 @@ class NativeV2InferenceService(InferenceService):
                 "expert_mode": self.expert_mode,
                 "parallel_sequences": mistral5.slot_count,
                 **mistral5.stats,
+                "cache_type_k": mistral5.cache_types[0],
+                "cache_type_v": mistral5.cache_types[1],
             }
             return value
         if self.v2_runtime is None:

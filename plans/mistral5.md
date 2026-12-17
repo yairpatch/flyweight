@@ -3,8 +3,9 @@
 > **STATUS 2026-12-17**: runs on the CPU and on a CUDA GPU, from Mistral's own
 > checkpoint folder or a GGUF, with tokenizer, chat format, reasoning and tool
 > calls. Target checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Preview` (63 GB as
-> published). **Not tried**: ROCm, Linux, a published GGUF (only generated toy
-> ones), NemoChonk-Flash-422B. Not supported: MTP drafts, image input.
+> published). **Not tried**: ROCm, NemoChonk-Flash-422B, a whole published GGUF
+> other than ox-ox's, and Linux beyond the build and the native contract test,
+> which pass in CI. Not supported: MTP drafts, image input.
 
 ## What the checkpoint is
 
@@ -39,7 +40,28 @@ written independently, in `tests/mistral5_gguf_fixture.py:reference_logits`.
   conversion and no cache file: dense weights are BF16 and experts MXFP4
   already. `layers.N` counts sublayers, but a block's experts are stored under
   its *mixer's* N. A setting or tensor the runtime does not know is an error.
-- **GGUF** with architecture `mistral5`, in ds4's naming.
+- **GGUF**, in any of the three layouts people publish:
+
+| Layout | Architecture | Seen from | Lane tensors |
+| --- | --- | --- | --- |
+| ds4, the runtime's own | `mistral5` | danil-van | `attn_read`, `attn_retain`, ... |
+| llama.cpp | `nemochonk` | AtomicChat, ox-ox, Nu0p, foobarbif | `hc_attn_read`, `hc_attn_mix`, ... |
+| wide_res | `mistral5` | mrfakename | `attn_wide_res_read`, ... |
+
+`native/include/flyweight_v2_mistral5_gguf.hpp` renames the second and third to
+the first. They differ in more than names: llama.cpp's stores the lane gains
+with the sigmoid applied and what a lane keeps as a diagonal matrix, and orders
+a DeltaNet block's keys, values and betas by update instead of by head. Both
+store `-exp(A_log)`, fuse the three convolutions, count a dense feed-forward
+into its mixer's block, and leave out the layer pattern. llama.cpp's support is
+still an open pull request (35025, 35028), so its layout may yet change.
+
+How that was checked: ox-ox's BF16-MXFP4 file against Mistral's folder, every
+tensor but the experts and 24 experts per matrix stack. All equal, except the
+weights Mistral ships FP8 scales for, which the file rounds to FP8. Of the other
+five publishers, eight files were tried as their real header and small tensors
+with zeros for the rest: all open, and split a test sentence into the same
+tokens.
 
 An expert is two MXFP4 matrices. Mistral stores codes and block scales in
 separate planes, the GGUF interleaves them; both are read without repacking.
@@ -48,8 +70,9 @@ separate planes, the GGUF interleaves them; both are read without repacking.
 
 - **Host**: everything, 64 tokens at a time. AVX2 and AVX-512 expert kernels.
 - **GPU**: all dense weights (Q8_0, converted at upload; routers stay float),
-  the K/V cache in f16, the recurrent state, and a cache of routed experts in
-  whatever VRAM is left. `--gpu-cache-mib` sets that cache. A missing expert is
+  the K/V cache in f16 or q8_0, the recurrent state, and a cache of routed
+  experts in whatever VRAM is left. The cache takes MXFP4 experts only; a
+  checkpoint with others runs all of them on the host. `--gpu-cache-mib` sets that cache. A missing expert is
   streamed in when a chunk sends it more than
   `FLYWEIGHT_MISTRAL5_HOST_ROUTES` (16) tokens, and computed on the host
   otherwise, which is always so while decoding.
@@ -112,8 +135,25 @@ Logits on real text, against the host with BF16 dense weights:
 | as shipped (Q8_0), 3584 tokens | 2.5e-3 | 28 of 28 |
 | as shipped, one token at a time, 384 tokens | 2e-3 | 48 of 48 |
 
-Mean negative log-likelihood is 1.909 on the host, 1.909 on the GPU one token at
-a time and 1.923 in batches.
+| ox-ox's GGUF, against Mistral's folder on the GPU, 6000 tokens | 5.4e-3 | 363 of 375 |
+| q8_0 K/V cache, against f16 on the GPU, 6000 tokens | 1.8e-3 | 369 of 375 |
+
+Over the 6000 tokens the mean negative log-likelihood is 1.745 from the folder,
+1.735 from the GGUF, and 1.752 with a q8_0 cache. Over the 3584, it is 1.909 on
+the host, 1.909 on the GPU one token at a time and 1.923 in batches.
+
+The K/V cache is small, as only 8 of the 44 blocks attend: 10 KiB a token in
+f16, 5.3 in q8_0. Mistral serves the model with an FP8 one itself
+(`fp8_kv_cache` in `params.json`).
+
+| Context | f16 | q8_0 | more experts cached |
+| --- | --- | --- | --- |
+| 16K | 190 MiB | 115 MiB | 1615 -> 1638 |
+| 128K | 1310 MiB | 710 MiB | 1255 -> 1443 |
+
+(Recurrent state included, 30 MiB.) At 128K two prompts of 32768 tokens took
+107 and 118 s with f16, 73 and 100 s with q8_0. Decoding after them showed no
+difference beyond the noise, 14 to 19 tok/s.
 
 ## Next
 

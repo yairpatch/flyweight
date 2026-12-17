@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-GGUF_UINT32, GGUF_FLOAT32, GGUF_STRING, GGUF_ARRAY = 4, 6, 8, 9
+GGUF_UINT32, GGUF_FLOAT32, GGUF_BOOL, GGUF_STRING, GGUF_ARRAY = 4, 6, 7, 8, 9
 F32, MXFP4 = 0, 39
 ALIGNMENT = 32
 E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
@@ -204,16 +204,161 @@ def _mxfp4_blocks(code: np.ndarray, exponent: np.ndarray) -> bytes:
     return np.concatenate([exponent.reshape(-1, 1), packed], axis=1).tobytes()
 
 
+def _sigmoid(values: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-values.astype(np.float64)))
+
+
+# runtime name -> (llama.cpp's, the wide_res conversions'), per kind of block.
+_SHARED_NAMES = {
+    "attn_norm.weight": ("attn_norm.weight",) * 2,
+    "attn_read.weight": ("hc_attn_read.weight", "attn_wide_res_read.weight"),
+    "attn_write.weight": ("hc_attn_write.weight", "attn_wide_res_write.weight"),
+    "attn_retain.weight": ("hc_attn_mix.weight", "attn_wide_res_retention.weight"),
+    "ffn_norm.weight": ("ffn_norm.weight",) * 2,
+    "ffn_read.weight": ("hc_ffn_read.weight", "ffn_wide_res_read.weight"),
+    "ffn_write.weight": ("hc_ffn_write.weight", "ffn_wide_res_write.weight"),
+    "ffn_retain.weight": ("hc_ffn_mix.weight", "ffn_wide_res_retention.weight"),
+    **{name: (name,) * 2 for name in (
+        "ffn_up.weight", "ffn_down.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
+        "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_inp.weight")},
+    "ffn_exp_probs_b": ("exp_probs_b.bias",) * 2,
+    "moe_sc_read.weight": ("hc_moe_read.weight", "ffn_shortcut_wide_res_read.weight"),
+    "moe_sc_norm.weight": ("ffn_pre_exp_norm.weight", "ffn_shortcut_norm.weight"),
+    "moe_down_proj.weight": ("ffn_latent_down.weight", "ffn_routed_down.weight"),
+    "moe_up_norm.weight": ("ffn_routed_norm.weight",) * 2,
+    "moe_up_proj.weight": ("ffn_latent_up.weight", "ffn_routed_up.weight"),
+    "gdp_q.weight": ("attn_q.weight",) * 2, "gdp_k.weight": ("attn_k.weight",) * 2,
+    "gdp_v.weight": ("attn_v.weight",) * 2, "gdp_gate.weight": ("attn_gate.weight",) * 2,
+    "gdp_out.weight": ("attn_output.weight", "ssm_out.weight"),
+    "gdp_decay.weight": ("ssm_alpha.weight",) * 2, "gdp_beta.weight": ("ssm_beta.weight",) * 2,
+    "gdp_a_log.weight": ("ssm_a.weight", "ssm_a"), "gdp_dt_bias.weight": ("ssm_dt.bias",) * 2,
+    "gdp_o_norm.weight": ("ssm_norm.weight",) * 2,
+    **{name: (name,) * 2 for name in (
+        "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight")},
+    "idx_wq_b.weight": ("indexer.attn_q_b.weight",) * 2,
+    "idx_wk.weight": ("indexer.attn_k.weight",) * 2,
+    "idx_weights.weight": ("indexer.proj.weight",) * 2,
+    "idx_q_norm.weight": ("indexer.q_norm.weight",) * 2,
+    "idx_q_norm.bias": ("indexer.q_norm.bias",) * 2,
+    "idx_k_norm.weight": ("indexer.k_norm.weight",) * 2,
+    "idx_k_norm.bias": ("indexer.k_norm.bias",) * 2,
+}
+
+
+def relayout(spec: Mistral5Spec, layout: str) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+    """The spec's tensors as another converter writes them, and the expert
+    stacks' names back in the spec.
+
+    ``llama`` is llama.cpp's `nemochonk`, ``wide`` the `wide_res_*` naming.
+    """
+    which = ("llama", "wide").index(layout)
+    out: dict[str, np.ndarray] = {}
+    stacks: dict[str, str] = {}
+    number: dict[int, int] = {}   # the runtime's block -> the converters'
+    for index, (mixer, _, _, _) in enumerate(spec.blocks()):
+        number[index] = len(set(number.values())) if mixer else number[index - 1]
+
+    def by_update(values: np.ndarray) -> np.ndarray:
+        if layout != "llama":
+            return values
+        split = values.reshape(spec.delta_heads, spec.updates, -1, values.shape[-1])
+        return split.transpose(1, 0, 2, 3).reshape(values.shape)
+
+    for name, values in spec.tensors.items():
+        if not name.startswith("blk."):
+            if name == "output_wide_read.weight":
+                name = ("hc_head_read.weight", "wide_res_readout.weight")[which]
+                values = _sigmoid(values) if layout == "llama" else values
+            out[name] = values
+            continue
+        _, index, tail = name.split(".", 2)
+        stem = f"blk.{number[int(index)]}."
+        if tail in ("gdp_q_conv.weight", "gdp_v_conv.weight"):
+            continue
+        if tail == "gdp_k_conv.weight":
+            own = name.removesuffix("gdp_k_conv.weight")
+            out[stem + "ssm_conv1d.weight"] = np.concatenate([
+                spec.tensors[own + "gdp_q_conv.weight"], by_update(values),
+                by_update(spec.tensors[own + "gdp_v_conv.weight"])])
+            continue
+        if tail in ("gdp_k.weight", "gdp_v.weight", "gdp_beta.weight"):
+            values = by_update(values)
+        elif tail == "gdp_a_log.weight":
+            values = -np.exp(values)
+        elif layout == "llama" and tail.endswith("_read.weight"):
+            values = _sigmoid(values)
+        elif layout == "llama" and tail.endswith("_write.weight"):
+            values = 2 * _sigmoid(values)
+        elif layout == "llama" and tail.endswith("_retain.weight"):
+            values = np.diag(1 - spec.max_forget * _sigmoid(-values))
+        renamed = stem + _SHARED_NAMES[tail][which]
+        if name.removesuffix(".weight") in spec.codes:
+            stacks[renamed] = name.removesuffix(".weight")
+        out[renamed] = values
+    return out, stacks
+
+
+def _converter_metadata(spec: Mistral5Spec, layout: str) -> dict[str, object]:
+    """What the two other converters write; they leave the layer pattern out."""
+    merged: list[list[str]] = []
+    for mixer, feed, _, _ in spec.blocks():
+        if mixer:
+            merged.append([mixer, feed])
+        else:
+            merged[-1][1] = feed
+    shared = {
+        "block_count": len(merged),
+        "embedding_length": spec.hidden,
+        "context_length": 4096,
+        "feed_forward_length": [spec.dense if feed == "-" else 0 for _, feed in merged],
+        "attention.head_count": spec.heads,
+        "attention.head_count_kv": [spec.kv_heads if mixer == "*" else 0 for mixer, _ in merged],
+        "attention.key_length": spec.head_dim,
+        "attention.value_length": spec.head_dim,
+        "attention.layer_norm_rms_epsilon": spec.epsilon,
+        "attention.layer_norm_epsilon": 1e-6,
+        "attention.indexer.head_count": spec.index_heads,
+        "attention.indexer.key_length": spec.index_dim,
+        "attention.indexer.top_k": spec.index_top_k,
+        "ssm.conv_kernel": spec.conv,
+        "ssm.group_count": spec.delta_heads,
+        "ssm.state_size": spec.key_dim,
+        "ssm.time_step_rank": spec.delta_heads,
+        "ssm.inner_size": spec.delta_heads * spec.value_dim,
+        "expert_count": spec.experts,
+        "expert_used_count": spec.used,
+        "expert_shared_count": 1,
+        "expert_feed_forward_length": [
+            spec.expert_hidden if feed == "E" else 0 for _, feed in merged],
+        "expert_weights_scale": spec.expert_scale,
+        "expert_weights_norm": True,
+        "expert_gating_func": 2,
+    }
+    if layout == "llama":
+        return {**shared, "moe_latent_size": spec.latent, "router_bias_space": "score",
+                "hyper_connection.count": spec.lanes}
+    return {**shared, "expert_latent_length": spec.latent, "expert_bias_in_logits": False,
+            "gdp.householder_count": spec.updates, "wide_residual.stream_count": spec.lanes,
+            "wide_residual.max_forget": spec.max_forget,
+            "activation.relu_sqr_clamp": spec.clamp}
+
+
 def write_gguf(path: Path | str, spec: Mistral5Spec, *, expert_type: int = MXFP4,
+               layout: str = "ds4", tensor_overrides: dict[str, np.ndarray | None] | None = None,
                **metadata_overrides) -> Path:
+    """``layout`` is ``ds4`` (the runtime's own), ``llama`` or ``wide``."""
     def u32(key, value): return _string(key) + struct.pack("<II", GGUF_UINT32, value)
     def f32(key, value): return _string(key) + struct.pack("<If", GGUF_FLOAT32, value)
     def text(key, value): return _string(key) + struct.pack("<I", GGUF_STRING) + _string(value)
     def strings(key, values):
         return (_string(key) + struct.pack("<IIQ", GGUF_ARRAY, GGUF_STRING, len(values))
                 + b"".join(map(_string, values)))
+    def flag(key, value): return _string(key) + struct.pack("<I?", GGUF_BOOL, value)
+    def counts(key, values):
+        return (_string(key) + struct.pack("<IIQ", GGUF_ARRAY, GGUF_UINT32, len(values))
+                + np.asarray(values, "<u4").tobytes())
 
-    p = "mistral5."
+    p = "nemochonk." if layout == "llama" else "mistral5."
     entries = {
         "general.architecture": (text, "mistral5"),
         "general.name": (text, "NemoChonk fixture"),
@@ -255,6 +400,28 @@ def write_gguf(path: Path | str, spec: Mistral5Spec, *, expert_type: int = MXFP4
         "tokenizer.ggml.tokens": (strings, token_strings(spec)),
         "tokenizer.ggml.merges": (strings, []),
     }
+    tensors, stacks = spec.tensors, {
+        name: name.removesuffix(".weight") for name in spec.tensors
+        if name.removesuffix(".weight") in spec.codes}
+    if layout != "ds4":
+        tensors, stacks = relayout(spec, layout)
+        entries = {key: entry for key, entry in entries.items()
+                   if not key.startswith(p) and "mistral5." not in key
+                   and key != "tokenizer.ggml.tekken_special_count"}
+        entries["general.architecture"] = (text, p[:-1])
+        entries["tokenizer.ggml.pre"] = (text, "tekken-num3")
+        entries["tokenizer.ggml.token_type"] = (
+            counts, [3 if i < spec.specials else 1 for i in range(spec.vocabulary)])
+        # Taken from the vocabulary's order instead; this one would be wrong.
+        entries["tokenizer.ggml.merges"] = (strings, ["H e"])
+        writers = {bool: flag, int: u32, float: f32, str: text, list: counts}
+        for key, value in _converter_metadata(spec, layout).items():
+            entries[p + key] = (writers[type(value)], value)
+    for name, replacement in (tensor_overrides or {}).items():
+        if replacement is None:
+            del tensors[name]
+        else:
+            tensors[name] = replacement
     for key, value in metadata_overrides.items():
         name = p + key.replace("__", ".")
         if value is None:
@@ -263,17 +430,18 @@ def write_gguf(path: Path | str, spec: Mistral5Spec, *, expert_type: int = MXFP4
             entries[name] = (entries[name][0], value)
 
     directory, data = b"", b""
-    for name, values in spec.tensors.items():
-        stem = name.removesuffix(".weight")
-        kind = expert_type if stem in spec.codes else F32
-        payload = (_mxfp4_blocks(*spec.codes[stem]) if kind == MXFP4
+    for name, values in tensors.items():
+        kind = expert_type if name in stacks else F32
+        payload = (_mxfp4_blocks(*spec.codes[stacks[name]]) if kind == MXFP4
                    else values.astype(np.float32).tobytes())
         shape = values.shape[::-1]
+        if layout == "wide":   # as published: every shape padded to four dimensions
+            shape += (1,) * (4 - len(shape))
         directory += _string(name) + struct.pack("<I", len(shape))
         directory += b"".join(struct.pack("<Q", size) for size in shape)
         directory += struct.pack("<IQ", kind, len(data))
         data += payload + b"\0" * (-len(payload) % ALIGNMENT)
-    header = struct.pack("<4sIQQ", b"GGUF", 3, len(spec.tensors), len(entries))
+    header = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(entries))
     header += b"".join(write(key, value) for key, (write, value) in entries.items()) + directory
     header += b"\0" * (-len(header) % ALIGNMENT)
     Path(path).write_bytes(header + data)
@@ -452,7 +620,22 @@ def _layer_norm(x, gain, bias):
     return centered / np.sqrt(np.mean(centered ** 2, -1, keepdims=True) + 1e-6) * gain + bias
 
 
-def reference_logits(spec: Mistral5Spec, tokens: list[int]) -> np.ndarray:
+def cached(rows: np.ndarray, cache_type: str) -> np.ndarray:
+    """What an attention cache of this type gives back for `rows`."""
+    if cache_type == "f32":
+        return rows
+    if cache_type == "f16":
+        return rows.astype(np.float16).astype(np.float64)
+    assert cache_type == "q8_0"
+    padded = np.pad(rows, ((0, 0), (0, -rows.shape[1] % 32))).reshape(len(rows), -1, 32)
+    scale = (np.abs(padded).max(-1, keepdims=True) / 127).astype(np.float16).astype(np.float64)
+    levels = np.clip(np.rint(padded / np.where(scale, scale, 1.0)), -127, 127)
+    return (levels * scale).reshape(len(rows), -1)[:, : rows.shape[1]]
+
+
+def reference_logits(
+    spec: Mistral5Spec, tokens: list[int], cache_types: tuple[str, str] = ("f32", "f32")
+) -> np.ndarray:
     """float64 logits for every position: [tokens, vocabulary]."""
     w = {name: values.astype(np.float64) for name, values in spec.tensors.items()}
     count = len(tokens)
@@ -501,12 +684,14 @@ def reference_logits(spec: Mistral5Spec, tokens: list[int]) -> np.ndarray:
     def attend(stem, x):
         H, D, G = spec.heads, spec.head_dim, spec.kv_heads
         q = (x @ w[stem + "attn_q.weight"].T).reshape(count, H, D)
-        k = np.repeat((x @ w[stem + "attn_k.weight"].T).reshape(count, G, D), H // G, axis=1)
-        v = np.repeat((x @ w[stem + "attn_v.weight"].T).reshape(count, G, D), H // G, axis=1)
+        k = cached(x @ w[stem + "attn_k.weight"].T, cache_types[0])
+        v = cached(x @ w[stem + "attn_v.weight"].T, cache_types[1])
+        k, v = (np.repeat(rows.reshape(count, G, D), H // G, axis=1) for rows in (k, v))
         iq = _layer_norm(x, w[stem + "idx_q_norm.weight"], w[stem + "idx_q_norm.bias"])
         iq = (iq @ w[stem + "idx_wq_b.weight"].T).reshape(count, spec.index_heads, spec.index_dim)
         ik = _layer_norm(x @ w[stem + "idx_wk.weight"].T,
                          w[stem + "idx_k_norm.weight"], w[stem + "idx_k_norm.bias"])
+        ik = cached(ik, cache_types[0])
         mix = x @ w[stem + "idx_weights.weight"].T / np.sqrt(spec.index_heads * spec.index_dim)
         out = np.zeros((count, H, D))
         for t in range(count):

@@ -121,6 +121,34 @@ struct Weights {
         return out;
     }
 
+    // The factors a connection's small tensors stand for.
+    std::vector<float> read_gains(const std::string& name) const {
+        auto values = vector(name, geometry.lanes);
+        return model->config.mistral5.gains_applied
+            ? values : LaneGains::read_gains(values.data(), geometry.lanes);
+    }
+    void write_gains(const std::string& stem, LaneGains& out) const {
+        const std::size_t lanes = geometry.lanes;
+        const auto write = vector(stem + "_write.weight", lanes);
+        const auto& own = model->config.mistral5;
+        if (!own.gains_applied) {
+            out.set_write(write.data(), vector(stem + "_retain.weight", lanes).data(), lanes,
+                          own.max_forget);
+            return;
+        }
+        // What each lane keeps, as the diagonal of a matrix that could mix them.
+        const auto mix = vector(stem + "_retain.weight", lanes * lanes);
+        out.add = write;
+        out.keep.resize(lanes);
+        for (std::size_t i = 0; i < lanes; ++i)
+            for (std::size_t j = 0; j < lanes; ++j) {
+                if (i == j) out.keep[i] = mix[i * lanes + j];
+                else if (mix[i * lanes + j] != 0.0f)
+                    throw std::runtime_error("mistral5 tensor " + stem + "_retain.weight mixes the "
+                                             "residual lanes, which no published checkpoint does");
+            }
+    }
+
     void load_experts(const std::string& prefix, ExpertLayer& layer) const {
         layer.experts.resize(layer.count);
         if (const auto* up = find(prefix + "ffn_up_exps.weight")) {
@@ -192,6 +220,13 @@ struct Weights {
         mixer.k_conv = vector(prefix + "gdp_k_conv.weight", d.key_size() * g.conv);
         mixer.v_conv = vector(prefix + "gdp_v_conv.weight", d.value_size() * g.conv);
         mixer.a_log = vector(prefix + "gdp_a_log.weight", d.heads);
+        if (model->config.mistral5.rates_applied)
+            for (auto& rate : mixer.a_log) {
+                if (!(rate < 0.0f))
+                    throw std::runtime_error("mistral5 tensor " + prefix + "gdp_a_log.weight has a decay "
+                                             "rate that is not negative");
+                rate = std::log(-rate);
+            }
         mixer.dt_bias = vector(prefix + "gdp_dt_bias.weight", d.heads);
         mixer.out_norm = vector(prefix + "gdp_o_norm.weight", d.output_size());
     }
@@ -213,7 +248,8 @@ struct Weights {
         g.index_top_k = own.indexer_top_k;
         g.index_epsilon = own.indexer_epsilon;
         g.conv = own.gdp_conv_kernel;
-        g.delta = {own.gdp_heads, own.gdp_key_dim, own.gdp_value_dim, own.gdp_householder};
+        g.delta = {own.gdp_heads, own.gdp_key_dim, own.gdp_value_dim, own.gdp_householder,
+                   own.update_major};
         g.decay_lower_bound = own.gdp_decay_lower_bound;
         g.norm_epsilon = config.rms_norm_epsilon;
         g.clamp = own.relu_clamp;
@@ -225,8 +261,7 @@ struct Weights {
         embedding = Matrix{tensor_data(source, table), table.type};
         output = matrix("output.weight", g.hidden, g.vocab);
         output_norm = vector("output_norm.weight", g.hidden);
-        readout = LaneGains::read_gains(
-            vector("output_wide_read.weight", g.lanes).data(), g.lanes);
+        readout = read_gains("output_wide_read.weight");
 
         const auto layout = parse_pattern(own.layer_pattern);
         blocks.resize(layout.size());
@@ -236,11 +271,8 @@ struct Weights {
             block.prefix = "blk." + std::to_string(n) + ".";
             const auto connection = [&](const char* side, LaneGains& lanes) {
                 const std::string stem = block.prefix + side;
-                lanes.read = LaneGains::read_gains(
-                    vector(stem + "_read.weight", g.lanes).data(), g.lanes);
-                lanes.set_write(vector(stem + "_write.weight", g.lanes).data(),
-                                vector(stem + "_retain.weight", g.lanes).data(),
-                                g.lanes, own.max_forget);
+                lanes.read = read_gains(stem + "_read.weight");
+                write_gains(stem, lanes);
             };
             if (block.layout.mixer != Mixer::none) {
                 connection("attn", block.mixer_lanes);
@@ -264,8 +296,7 @@ struct Weights {
             experts.used = config.expert_used_count;
             experts.scale = own.expert_scale;
             experts.clamp = own.relu_clamp;
-            block.shortcut_read = LaneGains::read_gains(
-                vector(block.prefix + "moe_sc_read.weight", g.lanes).data(), g.lanes);
+            block.shortcut_read = read_gains(block.prefix + "moe_sc_read.weight");
             block.shortcut_norm = vector(block.prefix + "moe_sc_norm.weight", g.hidden);
             block.router = matrix(block.prefix + "ffn_gate_inp.weight", g.hidden, experts.count);
             block.router_bias = vector(block.prefix + "ffn_exp_probs_b", experts.count);
@@ -690,11 +721,10 @@ private:
 #endif
         for (int h = 0; h < heads; ++h) {
             const float decay = delta_decay(decay_[h], m.a_log[h], m.dt_bias[h], g.decay_lower_bound);
-            const std::size_t keys = static_cast<std::size_t>(d.key_dim) * d.updates;
-            const std::size_t values = static_cast<std::size_t>(d.value_dim) * d.updates;
+            const std::size_t entry = d.first_entry(h);
             delta_head_step(d, q_.data() + static_cast<std::size_t>(h) * d.key_dim,
-                            k_.data() + h * keys, v_.data() + h * values,
-                            beta_.data() + static_cast<std::size_t>(h) * d.updates, decay,
+                            k_.data() + entry * d.key_dim, v_.data() + entry * d.value_dim,
+                            beta_.data() + entry, decay,
                             state.delta.data() + static_cast<std::size_t>(h) * d.key_dim * d.value_dim,
                             mixed_.data() + static_cast<std::size_t>(h) * d.value_dim);
         }

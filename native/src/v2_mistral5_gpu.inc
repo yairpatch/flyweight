@@ -30,11 +30,14 @@ public:
             return nullptr;
         reason = unsupported(weights);
         if (!reason.empty()) return nullptr;
+        for (const auto type : {options.cache_type_k, options.cache_type_v})
+            if (type != kCacheF16 && type != kCacheQ8)
+                throw std::runtime_error("mistral5 keeps its attention cache in f16 or q8_0 only");
         if (!flyweight_gpu_available() || flyweight_gpu_init(options.device) != 0) {
             reason = "no usable GPU";
             return nullptr;
         }
-        std::unique_ptr<DeviceForward> device(new DeviceForward(weights, capacity));
+        std::unique_ptr<DeviceForward> device(new DeviceForward(weights, options, capacity));
         try {
             device->prepare(options, slots);
         } catch (const std::exception& error) {
@@ -158,6 +161,7 @@ private:
 
     const Weights& w_;
     const std::uint32_t capacity_;
+    const bool key_q8_, value_q8_;         // the attention cache: Q8_0 or half floats
     int chunk_ = 0, micro_ = 0, query_rows_ = 0;
     int max_inputs_ = 0, raw_width_ = 0;
     bool tensor_cores_ = false;
@@ -211,6 +215,7 @@ private:
     std::vector<Work> resident_work_, stream_work_, host_work_;
     std::uint64_t hits_ = 0, misses_ = 0, uploads_ = 0;
 
+    static constexpr std::int32_t kCacheF16 = 1, kCacheQ8 = 3;   // as in flyweight_v2.h
     static constexpr int kMicro = 512;
     static constexpr int kRing = 32, kRingBatch = 8;
     // Tokens after which an expert's past use counts half.
@@ -220,8 +225,10 @@ private:
     static constexpr double kAdmitMargin = 4.0;
     static constexpr int kAdmitPerChunk = 8;
 
-    DeviceForward(const Weights& weights, std::uint32_t capacity)
-        : w_(weights), capacity_(capacity) {}
+    DeviceForward(const Weights& weights, const FlyweightV2Mistral5Options& options,
+                  std::uint32_t capacity)
+        : w_(weights), capacity_(capacity), key_q8_(options.cache_type_k == kCacheQ8),
+          value_q8_(options.cache_type_v == kCacheQ8) {}
 
     static void check(int status, const char* what) {
         if (status != 0)
@@ -406,24 +413,30 @@ private:
                 throw std::runtime_error(std::string("kernel ") + name + " is missing");
     }
 
+    // One position of an attention cache.
+    static std::uint64_t cache_row(std::uint64_t size, bool q8) {
+        return q8 ? (size + 31) / 32 * 34 : size * 2;
+    }
+    std::uint64_t key_row() const { return cache_row(w_.geometry.kv_size(), key_q8_); }
+    std::uint64_t value_row() const { return cache_row(w_.geometry.kv_size(), value_q8_); }
+    std::uint64_t index_row() const { return cache_row(w_.geometry.index_dim, key_q8_); }
+
     std::uint64_t state_bytes(std::uint64_t position) const {
-        const auto& g = w_.geometry;
         std::uint64_t total = 8 + recurrent_bytes_;
         for (const auto& block : w_.blocks)
             if (block.layout.mixer == Mixer::attention)
-                total += position * (2 * g.kv_size() + g.index_dim) * 2;
+                total += position * (key_row() + value_row() + index_row());
         return total;
     }
     template <typename F>
     void each_region(const Sequence& sequence, std::uint64_t position, F&& visit) const {
-        const auto& g = w_.geometry;
         visit(sequence.recurrent, recurrent_bytes_);
         for (std::size_t b = 0; b < w_.blocks.size(); ++b) {
             if (w_.blocks[b].layout.mixer != Mixer::attention) continue;
             const auto& cache = sequence.blocks[b];
-            visit(cache.keys, position * g.kv_size() * 2);
-            visit(cache.values, position * g.kv_size() * 2);
-            visit(cache.index_keys, position * g.index_dim * 2);
+            visit(cache.keys, position * key_row());
+            visit(cache.values, position * value_row());
+            visit(cache.index_keys, position * index_row());
         }
     }
 
@@ -574,8 +587,8 @@ private:
             if (block.layout.mixer == Mixer::delta)
                 recurrent_bytes_ += align(delta_bytes()) + align(history_bytes());
             else if (block.layout.mixer == Mixer::attention)
-                per_sequence += 2 * align(static_cast<std::uint64_t>(capacity_) * g.kv_size() * 2) +
-                                align(static_cast<std::uint64_t>(capacity_) * g.index_dim * 2);
+                per_sequence += align(capacity_ * key_row()) + align(capacity_ * value_row()) +
+                                align(capacity_ * index_row());
         }
         per_sequence += recurrent_bytes_;
         sequence_bytes_ = per_sequence * slots;
@@ -604,12 +617,16 @@ private:
         load_sequences(slots);
         if (device_experts_) load_cache(options, free - fixed - scratch);
         std::fprintf(stderr,
-                     "[flyweight] mistral5: GPU ready (dense %.1f GiB, %u sequence(s) %.1f GiB, "
-                     "room for %u of %zu experts, %.1f GiB, chunk %d)\n",
+                     "[flyweight] mistral5: GPU ready (dense %.1f GiB, %u sequence(s) %.2f GiB with "
+                     "%s keys and %s values, room for %u of %zu experts, %.1f GiB, chunk %d)\n",
                      static_cast<double>(dense_bytes_) / (1ull << 30), slots,
-                     static_cast<double>(sequence_bytes_) / (1ull << 30), cache_slots_,
+                     static_cast<double>(sequence_bytes_) / (1ull << 30), key_q8_ ? "q8_0" : "f16",
+                     value_q8_ ? "q8_0" : "f16", cache_slots_,
                      slot_of_.size(), static_cast<double>(cache_slots_ * slot_bytes_) / (1ull << 30),
                      chunk_);
+        if (!device_experts_ && !expert_layers_.empty())
+            std::fprintf(stderr, "[flyweight] mistral5: the GPU caches MXFP4 experts only; this "
+                                 "checkpoint's all run on the CPU\n");
     }
 
     void load_weights() {
@@ -680,7 +697,6 @@ private:
     }
 
     void load_sequences(std::uint32_t slots) {
-        const auto& g = w_.geometry;
         sequences_.resize(slots);
         for (std::uint32_t s = 0; s < slots; ++s) {
             auto& sequence = sequences_[s];
@@ -694,9 +710,9 @@ private:
                     cache.history = at + align(delta_bytes());
                     at = cache.history + align(history_bytes());
                 } else if (w_.blocks[b].layout.mixer == Mixer::attention) {
-                    cache.keys = alloc(align(static_cast<std::uint64_t>(capacity_) * g.kv_size() * 2));
-                    cache.values = alloc(align(static_cast<std::uint64_t>(capacity_) * g.kv_size() * 2));
-                    cache.index_keys = alloc(align(static_cast<std::uint64_t>(capacity_) * g.index_dim * 2));
+                    cache.keys = alloc(align(capacity_ * key_row()));
+                    cache.values = alloc(align(capacity_ * value_row()));
+                    cache.index_keys = alloc(align(capacity_ * index_row()));
                 }
             }
             reset(s);
@@ -904,8 +920,8 @@ private:
         launch("mistral5_delta_chunk", d.heads, 1, 256, 0, raw_, convolved_, cache.history, cache.delta,
                block.rates, block.gain, mixed_, rows, block.mixer_in.outputs,
                static_cast<int>(d.heads), static_cast<int>(d.key_dim), static_cast<int>(d.value_dim),
-               static_cast<int>(d.updates), static_cast<int>(g.conv), g.decay_lower_bound,
-               g.norm_epsilon);
+               static_cast<int>(d.updates), static_cast<int>(d.update_major),
+               static_cast<int>(g.conv), g.decay_lower_bound, g.norm_epsilon);
         project(block.mixer_out, mixed_, update_, rows);
     }
 
@@ -917,10 +933,14 @@ private:
         const int query_size = static_cast<int>(g.query_size()), kv_size = static_cast<int>(g.kv_size());
         const int index_heads = static_cast<int>(g.index_heads), index_dim = static_cast<int>(g.index_dim);
         const int score_stride = static_cast<int>(capacity_);
+        const int key_stride = static_cast<int>(key_row()), value_stride = static_cast<int>(value_row());
+        const int index_stride = static_cast<int>(index_row());
+        const int key_q8 = key_q8_, value_q8 = value_q8_;
         project(block.mixer_in, input_, raw_, rows);
         launch("mistral5_attention_append", rows, 1, 128, 0, raw_, block.index_k_norm,
-               block.index_k_bias, cache.keys, cache.values, cache.index_keys, stride, query_size,
-               kv_size, index_dim, position, g.index_epsilon);
+               block.index_k_bias, cache.keys, cache.values, cache.index_keys, key_stride,
+               value_stride, index_stride, key_q8, value_q8, stride, query_size, kv_size, index_dim,
+               position, g.index_epsilon);
         const int per_kv = heads / kv_heads;
         for (int at = 0; at < rows; at += query_rows_) {
             const int queries = std::min(query_rows_, rows - at);
@@ -937,21 +957,21 @@ private:
                 const std::uint64_t mixes =
                     raw + static_cast<std::uint64_t>(query_size + 2 * kv_size + index_dim) * sizeof(float);
                 launch("mistral5_index_scores", tiles(first + queries - 1, 64), tiles(queries, 16), 256,
-                       0, index_queries_, mixes, cache.index_keys, scores_, queries, stride,
-                       index_heads, index_dim, first, score_stride);
+                       0, index_queries_, mixes, cache.index_keys, scores_, index_stride, key_q8,
+                       queries, stride, index_heads, index_dim, first, score_stride);
                 launch("mistral5_index_select", queries, 1, 256, 0, scores_, selected_, first,
                        score_stride, top_k);
                 selected = selected_;
             }
             const int position_tiles = static_cast<int>(tiles(std::min(first + queries - 1, top_k), 64));
             launch("mistral5_attention_scores", position_tiles * kv_heads * tiles(per_kv, 16), queries,
-                   256, 0, raw, cache.keys, selected, attention_logits_, stride, heads, kv_heads,
-                   head_dim, first, top_k, position_tiles);
+                   256, 0, raw, cache.keys, selected, attention_logits_, key_stride, key_q8, stride,
+                   heads, kv_heads, head_dim, first, top_k, position_tiles);
             launch("mistral5_attention_values", kv_heads * tiles(per_kv, 4), queries, 256,
                    static_cast<std::uint32_t>(4 * top_k * sizeof(float)), attention_logits_,
                    cache.values, selected,
-                   mixed_ + static_cast<std::uint64_t>(at) * query_size * sizeof(float), heads,
-                   kv_heads, head_dim, first, top_k);
+                   mixed_ + static_cast<std::uint64_t>(at) * query_size * sizeof(float),
+                   value_stride, value_q8, heads, kv_heads, head_dim, first, top_k);
         }
         project(block.mixer_out, mixed_, update_, rows);
     }

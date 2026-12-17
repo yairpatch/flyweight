@@ -1538,6 +1538,18 @@ def _validate_runtime_args(args: argparse.Namespace) -> None:
         raise SystemExit("--next-layer-prefetch must be within [0, 64]")
 
 
+def _mistral5_cache_types(args: argparse.Namespace, context: int) -> tuple[str, str]:
+    from .v2 import mistral5_cache_types
+
+    both = getattr(args, "kv_dtype", None)
+    key, value, note = mistral5_cache_types(
+        both or getattr(args, "cache_type_k", None),
+        both or getattr(args, "cache_type_v", None), context)
+    if note:
+        print(note, file=sys.stderr)
+    return key, value
+
+
 def _raon_cache_type(args: argparse.Namespace) -> str:
     from .v2 import raon_cache_type
 
@@ -1656,15 +1668,18 @@ def _plan(args: argparse.Namespace) -> int:
             from .placement import format_mistral5_placement
             from .v2 import Mistral5Runtime
 
+            cache_type_k, cache_type_v = _mistral5_cache_types(args, args.context_window)
             with Mistral5Runtime(
                 model, capacity=args.context_window,
                 slots=getattr(args, "parallel_sequences", 1),
                 device=getattr(args, "device", 0),
                 expert_cache_bytes=getattr(args, "gpu_cache_mib", 0) * 1024**2,
+                cache_type_k=cache_type_k, cache_type_v=cache_type_v,
             ) as mistral5:
-                stats = mistral5.stats
-            print(json.dumps(stats, indent=2) if args.json
-                  else format_mistral5_placement(stats))
+                stats, cache_types = mistral5.stats, mistral5.cache_types
+            print(json.dumps({**stats, "cache_type_k": cache_types[0],
+                              "cache_type_v": cache_types[1]}, indent=2) if args.json
+                  else format_mistral5_placement(stats, cache_types))
             return 0
         else:
             options = _runtime_options(args)
@@ -1721,10 +1736,12 @@ def _benchmark(args: argparse.Namespace) -> int:
         elif str(model.config["architecture"]) == "mistral5":
             from .v2 import Mistral5Runtime
 
+            cache_type_k, cache_type_v = _mistral5_cache_types(args, args.context)
             started = time.perf_counter()
             mistral5 = Mistral5Runtime(
                 model, capacity=args.context, device=getattr(args, "device", 0),
                 expert_cache_bytes=getattr(args, "gpu_cache_mib", 0) * 1024**2,
+                cache_type_k=cache_type_k, cache_type_v=cache_type_v,
             )
             prepare_seconds = time.perf_counter() - started
             try:
