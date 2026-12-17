@@ -248,6 +248,21 @@ ATEM_PARAMETER_PATTERN = re.compile(
     r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', re.DOTALL
 )
 
+# Mistral 5 opens each call with one control token, names the function, and
+# puts the arguments behind another as one JSON object. Nothing closes a call:
+# the next one or the end of the turn does. The name is part of the pattern so
+# prose that merely mentions the marker is not taken for a call; the model puts
+# no space between the two.
+MISTRAL_TOOL_CALL_MARKER = "[TOOL_CALLS]"
+MISTRAL_ARGUMENTS_MARKER = "[ARGS]"
+MISTRAL_TOOL_CALL_PATTERN = re.compile(r"\[TOOL_CALLS\]([\w.:/-]+)\[ARGS\]")
+# The same, or one the end of the turn cut short.
+MISTRAL_TOOL_CALL_START_PATTERN = re.compile(
+    r"\[TOOL_CALLS\][\w.:/-]*(?:\[ARGS\]|(?:\[A?R?G?S?)?\Z)"
+)
+MISTRAL_THINK_OPEN = "[THINK]"
+MISTRAL_THINK_CLOSE = "[/THINK]"
+
 
 def _tool_markers(architecture: str | None) -> tuple[str, str]:
     """The markup that opens and closes a turn's tool calls on this family.
@@ -255,8 +270,11 @@ def _tool_markers(architecture: str | None) -> tuple[str, str]:
     The streaming loops hold text back at the opening marker and stop the
     generation at the closing one, so both have to be the family's own: K2's
     calls live in an outer block that closes once for the whole set, while
-    the Qwen shapes close per call.
+    the Qwen shapes close per call. An empty closing marker means the family
+    has none and the model ends the turn itself.
     """
+    if architecture == "mistral5":
+        return MISTRAL_TOOL_CALL_MARKER, ""
     if architecture == "k2-horizon":
         return K2_TOOL_CALLS_MARKER, K2_TOOL_CALLS_END_MARKER
     if architecture == "muse-glimmer":
@@ -1236,9 +1254,11 @@ class InferenceService:
                 if step.text_delta:
                     text_parts.append(step.text_delta)
                     marker_window = end_marker_tail + step.text_delta
-                    end_marker_tail = marker_window[-len(end_marker) :]
+                    end_marker_tail = (
+                        marker_window[-len(end_marker) :] if end_marker else ""
+                    )
                 complete_call = (
-                    end_marker in marker_window
+                    bool(end_marker) and end_marker in marker_window
                     if step.text_delta
                     else False
                 )
@@ -1464,12 +1484,9 @@ class InferenceService:
         # architecture rather than on spotting markup mid-stream, which would
         # forward the opening "to=self" as content before there was enough
         # text to recognize it.
-        channels = (
-            MuseChannelStream()
-            if getattr(self.generator.tokenizer, "architecture", None)
-            == "muse-glimmer"
-            else ThinkingPrefixStream() if request.thinking_open
-            else None
+        channels = _reasoning_stream(
+            getattr(self.generator.tokenizer, "architecture", None),
+            request.thinking_open,
         )
         scanner = (
             _StopSequenceScanner(request.stop_sequences)
@@ -1616,12 +1633,9 @@ class InferenceService:
             getattr(self.generator.tokenizer, "architecture", None)
         )
         holdback = len(marker) - 1
-        tool_channels = (
-            MuseChannelStream()
-            if getattr(self.generator.tokenizer, "architecture", None)
-            == "muse-glimmer"
-            else ThinkingPrefixStream() if request.thinking_open
-            else None
+        tool_channels = _reasoning_stream(
+            getattr(self.generator.tokenizer, "architecture", None),
+            request.thinking_open,
         )
         scanner = (
             _StopSequenceScanner(request.stop_sequences)
@@ -1700,7 +1714,9 @@ class InferenceService:
                             tool_start_tokens = len(step.generated_ids)
                             marker_window = pending
                             tool_body = pending[len(marker) :]
-                            tool_end_tail = marker_window[-len(end_marker) :]
+                            tool_end_tail = (
+                                marker_window[-len(end_marker) :] if end_marker else ""
+                            )
                         else:
                             # Hold back a possible partial marker at the tail,
                             # and any whitespace before it: it may be the
@@ -1729,8 +1745,14 @@ class InferenceService:
                     else:
                         marker_window = tool_end_tail + delta_text
                         tool_body += delta_text
-                        tool_end_tail = marker_window[-len(end_marker) :]
-                    if tool_start is not None and end_marker in marker_window:
+                        tool_end_tail = (
+                            marker_window[-len(end_marker) :] if end_marker else ""
+                        )
+                    if (
+                        tool_start is not None
+                        and end_marker
+                        and end_marker in marker_window
+                    ):
                         accumulated = "".join(text_parts)
                         _, tool_calls = _parse_tool_calls(
                             accumulated, tools=request.tools,
@@ -1751,7 +1773,11 @@ class InferenceService:
                             # reconciliation below close whatever was streamed.
                             break
                         if tool_streamer is None:
-                            tool_streamer = _ToolCallStreamer()
+                            tool_streamer = (
+                                _JsonToolCallStreamer()
+                                if marker == MISTRAL_TOOL_CALL_MARKER
+                                else _ToolCallStreamer()
+                            )
                         was_started = tool_streamer.started
                         fragments = tool_streamer.feed(tool_body)
                         if not was_started and tool_streamer.started:
@@ -2837,9 +2863,17 @@ class InferenceService:
             return
         history = [dict(message) for message in messages]
         architecture = getattr(self.generator.tokenizer, "architecture", None)
-        if architecture == "muse-glimmer" and tools:
-            content, calls = _parse_tool_calls(result.text, tools=tools)
+        # These render a turn from its parts; its raw text would come back as
+        # words spelling the markup.
+        if (architecture == "muse-glimmer" and tools) or architecture == "mistral5":
+            visible, reasoning = (
+                _split_reasoning_content(result.text)
+                if architecture == "mistral5" else (result.text, None)
+            )
+            content, calls = _parse_tool_calls(visible, tools=tools)
             assistant: dict[str, Any] = {"role": "assistant", "content": content or ""}
+            if reasoning:
+                assistant["reasoning_content"] = reasoning
             if calls:
                 assistant["tool_calls"] = _template_tool_calls(calls, architecture)
             history.append(assistant)
@@ -4692,7 +4726,7 @@ def serve(
 # our own rendering, which is what a checkpoint without tool support needs.
 NATIVE_TOOL_ARCHITECTURES = (
     "deepseek4", "bailingmoe3", "k2-horizon", "muse-glimmer", "lfm2", "lfm2moe",
-    "nemotron_h_moe",
+    "nemotron_h_moe", "mistral5",
 )
 
 
@@ -5677,6 +5711,8 @@ def _parse_tool_calls(
                 for key, value in ATEM_PARAMETER_PATTERN.findall(invoke.group(2))
             }
             decoded.append((invoke.group(1), arguments, ""))
+    for name, arguments in _decode_mistral_tool_calls(text):
+        decoded.append((name, arguments, ""))
     for name, arguments, following in decoded:
         if name is None:
             continue
@@ -5751,6 +5787,9 @@ def _parse_tool_calls(
             text.find(LFM2_TOOL_CALL_MARKER),
         ) if position != -1
     ]
+    mistral_call = MISTRAL_TOOL_CALL_START_PATTERN.search(text)
+    if mistral_call is not None:
+        markers.append(mistral_call.start())
     marker = min(markers) if markers else -1
     content = (text[:marker] if marker != -1 else text).strip()
     return (content or None), calls
@@ -5854,7 +5893,7 @@ class ThinkingPrefixStream:
     """
 
     _CLOSE = "</think>"
-    _CLOSE_TAGS = THINKING_CLOSE_TAGS
+    _CLOSE_TAGS: tuple[str, ...] = THINKING_CLOSE_TAGS
 
     def __init__(self) -> None:
         self._buffer = ""
@@ -5901,6 +5940,44 @@ class ThinkingPrefixStream:
             return "", ""
         held, self._buffer = self._buffer, ""
         return "", held
+
+
+class LeadingThinkingStream(ThinkingPrefixStream):
+    """Splits a turn whose reasoning block the MODEL opens.
+
+    Mistral 5's prompt ends where the assistant's turn begins, and the model
+    decides whether to write ``[THINK]``. Only a block at the head of the turn
+    is reasoning: past that the tag is text about the tag.
+    """
+
+    _OPEN = MISTRAL_THINK_OPEN
+    _CLOSE_TAGS = (MISTRAL_THINK_CLOSE,)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._opened = False
+
+    def feed(self, delta: str) -> tuple[str, str]:
+        if self._closed:
+            return delta, ""
+        if self._opened:
+            return super().feed(delta)
+        self._buffer += delta
+        head = self._buffer.lstrip()
+        if len(head) < len(self._OPEN) and self._OPEN.startswith(head):
+            return "", ""  # may still turn out to be the opening tag
+        held, self._buffer = self._buffer, ""
+        if not head.startswith(self._OPEN):
+            self._closed = True
+            return held, ""
+        self._opened = True
+        return super().feed(head[len(self._OPEN):])
+
+    def flush(self) -> tuple[str, str]:
+        if self._opened or self._closed:
+            return super().flush()
+        held, self._buffer = self._buffer, ""
+        return held, ""
 
 
 class MuseChannelStream:
@@ -6012,8 +6089,25 @@ class MuseChannelStream:
             text = buffer[header.end() :]
 
 
+def _reasoning_stream(
+    architecture: str | None, thinking_open: bool
+) -> MuseChannelStream | ThinkingPrefixStream | None:
+    """The splitter that keeps this turn's reasoning out of its answer."""
+    if architecture == "muse-glimmer":
+        return MuseChannelStream()
+    if architecture == "mistral5":
+        return LeadingThinkingStream()
+    return ThinkingPrefixStream() if thinking_open else None
+
+
 def _split_reasoning_content(text: str) -> tuple[str, str | None]:
     """Separate DeepSeek's leading thinking block from visible assistant text."""
+    head = text.lstrip()
+    if head.startswith(MISTRAL_THINK_OPEN):
+        # Unclosed, the turn was cut while still thinking: all of it is notes.
+        reasoning, _, visible = head[len(MISTRAL_THINK_OPEN):].partition(
+            MISTRAL_THINK_CLOSE)
+        return visible.lstrip(), reasoning.strip() or None
     muse = _split_muse_channels(text)
     if muse is not None:
         return muse
@@ -6118,6 +6212,7 @@ def _turn_is_silent(
         or DSML_TOOL_CALL_MARKER in text
         or K2_TOOL_CALLS_MARKER in text
         or LFM2_TOOL_CALL_MARKER in text
+        or MISTRAL_TOOL_CALL_START_PATTERN.search(text) is not None
     )
 
 
@@ -6706,6 +6801,153 @@ class _ToolCallStreamer:
             fragments.append("{")
         fragments.append("}")
         return fragments
+
+
+class _JsonToolCallStreamer(_ToolCallStreamer):
+    """The same for Mistral 5, whose arguments are one JSON object.
+
+    Members are emitted as each one closes, and a string member's text while it
+    is still being written: the file a tool is asked to write is one string.
+    """
+
+    def _discover(self, body: str) -> None:
+        start = max(0, self._scan - len(MISTRAL_ARGUMENTS_MARKER))
+        at = body.find(MISTRAL_ARGUMENTS_MARKER, start)
+        if at == -1:
+            self._scan = len(body)
+            return
+        name = body[:at].strip()
+        if not name:
+            self._dead = True
+            return
+        self._name = name
+        self._pos = at + len(MISTRAL_ARGUMENTS_MARKER)
+        self._state = "open"
+
+    @staticmethod
+    def _skip(body: str, at: int, also: str = "") -> int:
+        while at < len(body) and (body[at] in " \t\r\n" or body[at] in also):
+            at += 1
+        return at
+
+    def _parse(self, body: str, fragments: list[str]) -> None:
+        n = len(body)
+        while not self._dead:
+            if self._state == "text":
+                if not self._stream_text(body, n, fragments):
+                    return
+                continue
+            at = self._skip(body, self._pos, "," if self._state == "key" else "")
+            if at >= n:
+                return
+            if self._state == "open":
+                self._dead = body[at] != "{"
+                self._pos, self._state = at + 1, "key"
+                continue
+            if self._state == "key":
+                if body[at] != '"':
+                    self._dead = True  # the closing brace, or not JSON
+                    return
+                try:
+                    key, end = json.JSONDecoder().raw_decode(body, at)
+                except json.JSONDecodeError:
+                    return  # still being written
+                colon = self._skip(body, end)
+                if colon >= n:
+                    return
+                if body[colon] != ":" or key in self._done:
+                    self._dead = True
+                    return
+                self._key, self._pos, self._state = key, colon + 1, "value"
+                continue
+            if body[at] == '"' and self._streams_as_string(self._key):
+                fragments.append(
+                    self._separator() + json.dumps(self._key, ensure_ascii=False) + ':"'
+                )
+                self._streaming_key = self._key
+                self._streamed_parts = []
+                self._pos, self._state = at + 1, "text"
+                continue
+            try:
+                value, end = json.JSONDecoder().raw_decode(body, at)
+            except json.JSONDecodeError:
+                return
+            if end >= n and not isinstance(value, (str, dict, list)):
+                return  # a number may still grow
+            fragments.append(
+                self._separator() + json.dumps(self._key, ensure_ascii=False)
+                + ":" + self._encode(self._key, value)
+            )
+            self._done[self._key] = True
+            self._pos, self._state = end, "key"
+
+    def _stream_text(self, body: str, n: int, fragments: list[str]) -> bool:
+        """Emit the settled part of the open string; True once it closes."""
+        at = self._pos
+        while at < n and body[at] != '"':
+            if body[at] != "\\":
+                at += 1
+                continue
+            width = self._escape_width(body, at, n)
+            if not width:
+                break  # the escape is still arriving
+            at += width
+        if at > self._pos:
+            try:
+                piece = json.loads('"' + body[self._pos : at] + '"', strict=False)
+                piece.encode("utf-8")
+            except (json.JSONDecodeError, UnicodeEncodeError):
+                self._dead = True
+                return False
+            fragments.append(self._escape(piece))
+            self._streamed_parts.append(piece)
+            self._pos = at
+        if at >= n or body[at] != '"':
+            return False
+        fragments.append('"')
+        self._done[self._key] = True
+        self._streaming_key = None
+        self._streamed_parts = []
+        self._pos, self._state = at + 1, "key"
+        return True
+
+    @classmethod
+    def _escape_width(cls, body: str, at: int, n: int) -> int:
+        """Length of the escape at `at`, or 0 while it is incomplete. A
+        surrogate pair is one escape: its halves are not characters."""
+        if at + 1 >= n:
+            return 0
+        if body[at + 1] != "u":
+            return 2
+        if at + 6 > n:
+            return 0
+        if not (body[at + 2] in "dD" and body[at + 3] in "89abAB"):
+            return 6
+        follow = body[at + 6 : at + 12]
+        if len(follow) < 6 and "\\u".startswith(follow[:2]):
+            return 0
+        return 12 if follow.startswith("\\u") else 6
+
+
+def _decode_mistral_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
+    """Every ``[TOOL_CALLS]name[ARGS]{...}`` whose arguments are complete.
+
+    The JSON decides where a call ends, so a marker quoted inside an argument
+    is part of it.
+    """
+    decoded: list[tuple[str, dict[str, Any]]] = []
+    at = 0
+    while (match := MISTRAL_TOOL_CALL_PATTERN.search(text, at)) is not None:
+        at = match.end()
+        while at < len(text) and text[at].isspace():
+            at += 1
+        try:
+            arguments, at = json.JSONDecoder(strict=False).raw_decode(text, at)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(arguments, dict):
+            decoded.append((match.group(1), arguments))
+    return decoded
 
 
 def _recover_trailing_parameters(

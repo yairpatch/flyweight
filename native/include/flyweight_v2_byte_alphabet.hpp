@@ -47,12 +47,11 @@ inline const std::array<int, 256>& encoding() {
     return table;
 }
 
-inline std::string encode(const char* text) {
+inline std::string encode(const std::string& bytes) {
     const auto& map = encoding();
     std::string out;
-    for (const unsigned char* cursor = reinterpret_cast<const unsigned char*>(text);
-         *cursor; ++cursor) {
-        const int codepoint = map[*cursor];
+    for (const char byte : bytes) {
+        const int codepoint = map[static_cast<unsigned char>(byte)];
         if (codepoint < 128) {
             out.push_back(static_cast<char>(codepoint));
         } else if (codepoint < 2048) {
@@ -66,6 +65,7 @@ inline std::string encode(const char* text) {
     }
     return out;
 }
+inline std::string encode(const char* text) { return encode(std::string(text)); }
 
 // One vocabulary piece back to the bytes it stands for.
 //

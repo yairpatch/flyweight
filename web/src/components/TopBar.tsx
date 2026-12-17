@@ -103,7 +103,8 @@ export function runtimeDeviceLabel(execution: Record<string, unknown>): string {
     const mode = String(execution.expert_mode ?? "");
     return mode ? `CUDA · experts ${mode}` : "CUDA";
   }
-  if (backend === "native-v2-bailingmoe3") return execution.device === "gpu" ? "GPU" : "CPU";
+  if (backend === "native-v2-bailingmoe3" || backend === "native-v2-mistral5")
+    return execution.device === "gpu" ? "GPU" : "CPU";
   if (backend.startsWith("native-v2-deepseek4")) return backend.endsWith("hybrid") ? "Hybrid" : "CPU";
   if (typeof execution.cuda_ready === "boolean") return execution.cuda_ready ? "CUDA" : "CPU";
   return backend.replace(/^native-v2-?/, "") || "runtime";

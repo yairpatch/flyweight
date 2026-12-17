@@ -27,6 +27,7 @@ HEADERS = (
     ROOT / "native/include/flyweight_v2_qwen_kernels.hpp",
     ROOT / "native/include/flyweight_v2_native_kernels.hpp",
     ROOT / "native/include/flyweight_v2_diffusion_kernels.hpp",
+    ROOT / "native/include/flyweight_v2_mistral5_kernels.hpp",
 )
 PRELUDE = ROOT / "native/include/flyweight_hip_prelude.hpp"
 CHUNK = re.compile(r'R"FLYWEIGHT_CUDA\((.*?)\)FLYWEIGHT_CUDA"', re.DOTALL)

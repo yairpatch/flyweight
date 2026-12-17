@@ -44,8 +44,24 @@ USER_AGENT = "flyweight-desktop"
 # "qwen" and are not chat models.
 SUPPORTED_ARCHITECTURES = {
     "gemma4", "laguna", "muse-glimmer", "k2-horizon", "lfm2", "lfm2moe",
-    "nemotron_h_moe", "bailingmoe3", "deepseek4", "inkling2",
+    "nemotron_h_moe", "bailingmoe3", "deepseek4", "inkling2", "mistral5",
 }
+
+
+def is_mistral5_folder(folder: Path) -> bool:
+    """Whether `folder` is a Mistral 5 checkpoint as Mistral publishes it.
+
+    There is no config.json in one: params.json describes the model, and other
+    families' params.json have no layer pattern.
+    """
+    try:
+        params = json.loads((folder / "params.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(params, dict) and "hybrid_layer_pattern" in params
+            and any(folder.glob("consolidated*.safetensors")))
+
+
 _NOT_CHAT = re.compile(r"(image|dit|vae|clip|mmproj)", re.IGNORECASE)
 # A standalone multi-token-prediction draft block (unsloth's `MTP/mtp-*.gguf`)
 # is an add-on for --mtp-model, not a model of its own.

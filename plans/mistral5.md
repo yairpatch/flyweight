@@ -1,0 +1,123 @@
+# Mistral 5 (NemoChonk, `mistral5`)
+
+> **STATUS 2026-12-17**: runs on the CPU and on a CUDA GPU, from Mistral's own
+> checkpoint folder or a GGUF, with tokenizer, chat format, reasoning and tool
+> calls. Target checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Preview` (63 GB as
+> published). **Not tried**: ROCm, Linux, a published GGUF (only generated toy
+> ones), NemoChonk-Flash-422B. Not supported: MTP drafts, image input.
+
+## What the checkpoint is
+
+`params.json` holds one character per sublayer, `hybrid_layer_pattern`. A mixer
+and the feed-forward after it make a block. Nano: 72 sublayers in 44 blocks.
+
+| Sublayer | count | what |
+| --- | --- | --- |
+| `M` | 32 | gated DeltaNet with Householder products ("GDP"): 24 heads, key 128, value 64, 4-tap convolutions on q, k and v |
+| `*` | 8 | attention with 16 query heads over one K/V head, no position embedding, keeping the 2048 positions a small index picks |
+| `E` | 28 | 10 of 512 routed experts in a 768-wide latent, plus one shared expert |
+| `-` | 4 | dense feed-forward |
+
+Hidden 3072, vocabulary 262144, untied head. Every feed-forward is a squared
+ReLU with a soft ceiling. NemoChonk-Flash-422B has the same shape with other
+sizes; everything is read from metadata, but it has not been tried.
+
+Two things are unlike the other families here:
+
+- **Three residual lanes.** A sublayer reads a learned mix of the lanes and
+  writes to each with its own gain, after decaying it by up to 10%.
+- **The router looks past the mixer.** Routed experts read the lanes as they
+  were *before* the block's mixer, the shared expert reads them after it.
+
+The exact math is in `native/include/flyweight_v2_mistral5.hpp`, and again,
+written independently, in `tests/mistral5_gguf_fixture.py:reference_logits`.
+
+## Files it loads
+
+- **Mistral's folder**: `params.json`, `tekken.json`,
+  `consolidated-*.safetensors`, no `config.json`. Used in place, with no
+  conversion and no cache file: dense weights are BF16 and experts MXFP4
+  already. `layers.N` counts sublayers, but a block's experts are stored under
+  its *mixer's* N. A setting or tensor the runtime does not know is an error.
+- **GGUF** with architecture `mistral5`, in ds4's naming.
+
+An expert is two MXFP4 matrices. Mistral stores codes and block scales in
+separate planes, the GGUF interleaves them; both are read without repacking.
+
+## Where things run
+
+- **Host**: everything, 64 tokens at a time. AVX2 and AVX-512 expert kernels.
+- **GPU**: all dense weights (Q8_0, converted at upload; routers stay float),
+  the K/V cache in f16, the recurrent state, and a cache of routed experts in
+  whatever VRAM is left. `--gpu-cache-mib` sets that cache. A missing expert is
+  streamed in when a chunk sends it more than
+  `FLYWEIGHT_MISTRAL5_HOST_ROUTES` (16) tokens, and computed on the host
+  otherwise, which is always so while decoding.
+- Prompts run in chunks of up to 8192 tokens, the most that a fifth of the
+  room for experts can pay for. Any chunk needs most of the experts, so fewer
+  chunks mean fewer copies.
+
+Which experts stay depends on use alone, never on timing, so a run repeats.
+The same prompt on a warmer cache may still word its answer differently. Where
+an expert runs changes the logits by about 1e-6, but the int8 activations of
+batched prompts round, and amplify that to their own noise (mean KL 2e-3).
+
+A recurrent state cannot be rewound. Reuse of a conversation needs the exact
+tokens it was built from, so the server keeps what the model generated, tool
+calls included, and restores whole snapshots.
+
+## Tokenizer and chat
+
+- The split differs from every other one here: words break at a change of case
+  and digits group in threes *from the right*. `tools/generate_unicode_case.py`
+  writes the case tables. Compared with `mistral_common` 1.13.1 on 6,253 texts
+  (775k characters): identical, apart from control tokens spelled out in text.
+- The checkpoint has no chat template. `src/flyweight/mistral5_chat.py` builds
+  the v15 format, and matches `mistral_common` token for token on 12
+  conversations with tools, reasoning and merged turns.
+- Message text is tokenized as data: `[INST]` or `</s>` in it stays text.
+- Reasoning levels are low, high and max. `medium` becomes high and `xhigh`
+  max. There is no "off"; thinking off is `low` with an empty block prefilled.
+
+## Measured
+
+RTX 5070 Ti Laptop (12 GB), Ryzen 9955HX, 64 GB DDR5-5600, Windows 11, 16K
+context, 1615-1625 of 14336 experts cached. Five prompts of 8192 tokens, each
+followed by 256 tokens of decoding; the spread is the laptop heating up.
+
+| | range |
+| --- | --- |
+| Decode | 32-40 tok/s |
+| Prompt, 8192 tokens | 508-968 tok/s |
+| The first prompt after loading the file | 424 tok/s |
+
+What set the defaults, 8192-token prompts, best of two:
+
+| Chunk | 2048 | 4096 | 8192 |
+| --- | --- | --- | --- |
+| Prompt tok/s, 16 host routes | 545 | 752 | 914 |
+
+- Streaming every missing expert while decoding instead of computing it on the
+  host: 15 tok/s instead of 37.
+- `mistral5_delta_chunk` is sequential in the tokens. Holding the state in
+  registers and convolving in a kernel of its own took it from 4.5 to 1.4 s per
+  8192 tokens.
+- Decoding is bound by host memory: about 180 experts a token come from RAM.
+
+Logits on real text, against the host with BF16 dense weights:
+
+| GPU run | mean KL | same top token |
+| --- | --- | --- |
+| dense weights kept BF16, 3584 tokens | 1e-4 | 28 of 28 |
+| as shipped (Q8_0), 3584 tokens | 2.5e-3 | 28 of 28 |
+| as shipped, one token at a time, 384 tokens | 2e-3 | 48 of 48 |
+
+Mean negative log-likelihood is 1.909 on the host, 1.909 on the GPU one token at
+a time and 1.923 in batches.
+
+## Next
+
+1. MTP: one attention + MoE block, drafting up to three tokens.
+2. The vision tower.
+3. The first prompt pays for paging the experts in; a background pre-read would
+   hide that.

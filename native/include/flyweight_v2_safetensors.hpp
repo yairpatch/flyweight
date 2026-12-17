@@ -47,7 +47,11 @@ struct Header {
 // widths the kernels can actually consume are accepted; anything else is
 // rejected by name so the error says what the checkpoint holds rather than
 // failing later as a size mismatch.
-inline std::uint32_t type_from_dtype(const std::string& dtype) {
+//
+// `allow_bytes` is for a checkpoint whose loader knows what its U8 tensors
+// pack (Mistral 5's routed experts); they come out as GGML's I8 code, 24.
+inline std::uint32_t type_from_dtype(const std::string& dtype, bool allow_bytes = false) {
+    if (allow_bytes && dtype == "U8") return 24;
     if (dtype == "BF16") return 30;
     if (dtype == "F16") return 1;
     if (dtype == "F32") return 0;
@@ -58,11 +62,12 @@ inline std::uint32_t type_from_dtype(const std::string& dtype) {
 }
 
 inline std::uint64_t dtype_bytes(std::uint32_t type) {
-    return type == 0 ? 4 : 2;
+    return type == 0 ? 4 : type == 24 ? 1 : 2;
 }
 
 // `size` may be the whole mapping; only the header is read.
-inline Header parse_header(const std::uint8_t* data, std::uint64_t size) {
+inline Header parse_header(const std::uint8_t* data, std::uint64_t size,
+                           bool allow_bytes = false) {
     if (size < 8) throw std::runtime_error("not a safetensors file: too short");
     std::uint64_t header_length = 0;
     std::memcpy(&header_length, data, sizeof(header_length));
@@ -89,7 +94,7 @@ inline Header parse_header(const std::uint8_t* data, std::uint64_t size) {
 
         Entry entry;
         entry.name = name;
-        entry.type = type_from_dtype(value["dtype"].as_string());
+        entry.type = type_from_dtype(value["dtype"].as_string(), allow_bytes);
 
         const auto& shape = value["shape"];
         if (shape.kind != json::Kind::Array)
