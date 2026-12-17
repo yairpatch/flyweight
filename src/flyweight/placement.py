@@ -112,17 +112,22 @@ def format_placement(plan: Mapping[str, int]) -> str:
     return "\n".join(lines)
 
 
-def format_mistral5_placement(stats: Mapping[str, int]) -> str:
+def format_mistral5_placement(
+    stats: Mapping[str, int], cache_types: tuple[str, str]
+) -> str:
     """The same report for Mistral 5, whose runtime keeps its own accounts."""
     if not stats["uses_gpu"]:
         return "GPU  not used: the whole model runs on the CPU"
     slots, total = stats["expert_slots"], stats["expert_total"]
+    experts = (
+        f"cache holds {slots:,} of {total:,} ({slots / total:.0%}), misses on CPU"
+        if total else "all on CPU (the GPU caches MXFP4 experts only)")
     return "\n".join((
         "GPU",
         f"  {'weights':<26}{_mib(stats['dense_bytes'])}",
         f"  {'KV + recurrent state':<26}{_mib(stats['sequence_bytes'])}",
         f"  {'expert cache':<26}{_mib(stats['expert_cache_bytes'])}",
         "Layers",
-        f"  experts: cache holds {slots:,} of {total:,} "
-        f"({slots / max(1, total):.0%}), misses on CPU",
+        f"  experts: {experts}",
+        f"  attention: KV {cache_types[0]}/{cache_types[1]}",
     ))

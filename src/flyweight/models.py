@@ -45,6 +45,7 @@ USER_AGENT = "flyweight-desktop"
 SUPPORTED_ARCHITECTURES = {
     "gemma4", "laguna", "muse-glimmer", "k2-horizon", "lfm2", "lfm2moe",
     "nemotron_h_moe", "bailingmoe3", "deepseek4", "inkling2", "mistral5",
+    "nemochonk",  # llama.cpp's name for mistral5
 }
 
 

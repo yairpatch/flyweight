@@ -25,6 +25,11 @@ struct Mistral5Config {
     // The tokenizer reserves its first ids for control tokens; the merge rank
     // of every other token is its id less this.
     std::uint32_t special_tokens=0;
+    // How a GGUF from another converter differs from Mistral's own values;
+    // see flyweight_v2_mistral5_gguf.hpp.
+    bool gains_applied=false;   // lane gains in place of their logits
+    bool rates_applied=false;   // -exp(a_log) in place of a_log
+    bool update_major=false;    // recurrent k/v/beta rows ordered by update
 };
 
 struct ModelConfig {

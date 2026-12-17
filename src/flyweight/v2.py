@@ -1965,6 +1965,8 @@ class _Mistral5Options(ctypes.Structure):
         ("chunk_tokens", ctypes.c_uint32),
         ("reserved", ctypes.c_uint32),
         ("expert_cache_bytes", ctypes.c_uint64),
+        ("cache_type_k", ctypes.c_int32),
+        ("cache_type_v", ctypes.c_int32),
     ]
 
 
@@ -1985,6 +1987,31 @@ class _Mistral5Stats(ctypes.Structure):
     ]
 
 
+MISTRAL5_CACHE_TYPES = ("f16", "q8_0")
+
+
+def mistral5_cache_types(
+    cache_type_k: str | None, cache_type_v: str | None, capacity: int
+) -> tuple[str, str, str]:
+    """The attention cache types Mistral 5 gives a --cache-type-k/v pair.
+
+    It stores f16 and q8_0. Another type becomes the nearest of the two, and the
+    third value says so, for the user. ``auto`` leaves f16 above 32K tokens, as
+    it does for the other models.
+    """
+    nearest = {
+        "f32": "f16", "bf16": "f16", "turbo3": "q8_0", "turbo4": "q8_0",
+        "auto": "q8_0" if capacity > 32768 else "f16",
+    }
+    asked = (cache_type_k or "f16", cache_type_v or "f16")
+    key, value = (nearest.get(name, name) for name in asked)
+    replaced = [f"{name} -> {used}" for name, used in dict(zip(asked, (key, value))).items()
+                if name != used and name != "auto"]
+    note = ("Mistral 5 keeps its attention cache in f16 or q8_0: "
+            + ", ".join(replaced)) if replaced else ""
+    return key, value, note
+
+
 class Mistral5Runtime:
     """Execution for Mistral 5 ("NemoChonk") checkpoints.
 
@@ -2000,10 +2027,12 @@ class Mistral5Runtime:
     def __init__(
         self, model: "V2Model", capacity: int = 4096, slots: int = 1, *,
         device: int = 0, mode: str = "auto", chunk_tokens: int = 0,
-        expert_cache_bytes: int = 0,
+        expert_cache_bytes: int = 0, cache_type_k: str = "f16", cache_type_v: str = "f16",
     ):
         if mode not in self._DEVICE_MODES:
             raise ValueError(f"mode must be one of {sorted(self._DEVICE_MODES)}")
+        if not {cache_type_k, cache_type_v} <= set(MISTRAL5_CACHE_TYPES):
+            raise ValueError("cache_type_k/v must be one of " + ", ".join(MISTRAL5_CACHE_TYPES))
         self._model = model
         self._lib = lib = model._lib
         self._handle = ctypes.c_void_p()
@@ -2029,6 +2058,8 @@ class Mistral5Runtime:
             context_limit=int(capacity), slots=max(1, int(slots)), device=int(device),
             device_mode=self._DEVICE_MODES[mode], chunk_tokens=int(chunk_tokens),
             expert_cache_bytes=int(expert_cache_bytes),
+            cache_type_k=CACHE_TYPE_CODES[cache_type_k],
+            cache_type_v=CACHE_TYPE_CODES[cache_type_v],
         )
         self._check(self._lib.flyweight_v2_mistral5_create(
             model._handle, ctypes.byref(options), ctypes.byref(self._handle)))
@@ -2039,6 +2070,9 @@ class Mistral5Runtime:
         self._generator: Any = None
         self._progress: Any = None
         self.slot_count = max(1, int(slots))
+        # What the attention cache holds; the host has no other type than f32.
+        self.cache_types = (
+            (cache_type_k, cache_type_v) if stats["uses_gpu"] else ("f32", "f32"))
 
     def _check(self, status: int) -> None:
         if status:

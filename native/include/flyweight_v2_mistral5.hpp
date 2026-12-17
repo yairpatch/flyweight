@@ -142,6 +142,12 @@ inline void layer_norm(const float* x, const float* weight, const float* bias,
 
 struct DeltaShape {
     std::uint32_t heads = 0, key_dim = 0, value_dim = 0, updates = 0;
+    // The keys, values and betas hold one entry per head and update. Mistral
+    // stores all of a head's updates together, llama.cpp's converter all of an
+    // update's heads.
+    bool update_major = false;
+    std::size_t first_entry(std::size_t head) const { return update_major ? head : head * updates; }
+    std::size_t entry_step() const { return update_major ? heads : 1; }
     std::size_t query_size() const { return static_cast<std::size_t>(heads) * key_dim; }
     std::size_t key_size() const { return query_size() * updates; }
     std::size_t output_size() const { return static_cast<std::size_t>(heads) * value_dim; }
@@ -158,9 +164,10 @@ inline float delta_decay(float raw, float a_log, float dt_bias, float lower_boun
     return std::exp(exponent);
 }
 
-// One head of one token. `state` is [key_dim][value_dim]. `query` is
-// [key_dim], `keys` [updates][key_dim], `values` [updates][value_dim]; the
-// query and the keys arrive raw and are normalized here.
+// One head of one token. `state` is [key_dim][value_dim] and `query` [key_dim].
+// `keys`, `values` and `beta_logits` point at the head's first entry, the next
+// update's being `entry_step` entries on. The query and the keys arrive raw and
+// are normalized here.
 //
 // The updates are applied one after another, each against the state the last
 // one left: that is what makes them a product of reflections rather than one
@@ -170,12 +177,12 @@ inline void delta_head_step(const DeltaShape& shape, const float* query,
                             const float* beta_logits, float decay,
                             float* state, float* output) {
     constexpr float kEpsilon = 1e-6f;
-    const std::size_t K = shape.key_dim, V = shape.value_dim;
+    const std::size_t K = shape.key_dim, V = shape.value_dim, step = shape.entry_step();
     std::vector<float> unit(K), gap(V);
     for (std::size_t i = 0; i < K * V; ++i) state[i] *= decay;
     for (std::uint32_t u = 0; u < shape.updates; ++u) {
-        const float* key = keys + u * K;
-        const float* value = values + u * V;
+        const float* key = keys + u * step * K;
+        const float* value = values + u * step * V;
         float square = 0.0f;
         for (std::size_t i = 0; i < K; ++i) square += key[i] * key[i];
         const float inverse = 1.0f / std::sqrt(square + kEpsilon);
@@ -183,7 +190,7 @@ inline void delta_head_step(const DeltaShape& shape, const float* query,
         std::fill(gap.begin(), gap.end(), 0.0f);
         for (std::size_t i = 0; i < K; ++i)
             for (std::size_t c = 0; c < V; ++c) gap[c] += unit[i] * state[i * V + c];
-        const float beta = sigmoid(beta_logits[u]);
+        const float beta = sigmoid(beta_logits[u * step]);
         for (std::size_t c = 0; c < V; ++c) gap[c] = beta * (value[c] - gap[c]);
         for (std::size_t i = 0; i < K; ++i)
             for (std::size_t c = 0; c < V; ++c) state[i * V + c] += unit[i] * gap[c];

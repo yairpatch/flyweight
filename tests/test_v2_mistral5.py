@@ -6,7 +6,7 @@ import json
 import numpy as np
 import pytest
 
-from flyweight.v2 import Mistral5Runtime, V2Error, V2Model
+from flyweight.v2 import Mistral5Runtime, V2Error, V2Model, mistral5_cache_types
 from tests.mistral5_gguf_fixture import (
     make_spec, reference_logits, truncate_to_bf16, write_checkpoint, write_gguf,
 )
@@ -169,3 +169,82 @@ def test_control_tokens_in_data_stay_text(tmp_path):
     assert min(data) >= 40  # the fixture's control tokens come first
     assert b"".join(model.decode_token_bytes([token]) for token in data) == text.encode()
     assert model.tokenize_data("") == []
+
+
+# --- GGUFs from the other converters -------------------------------------------
+
+# Every kind of block, each feed-forward behind a mixer as those layouts need.
+MIXED = "M-M*EME*-MEM-"
+
+
+@pytest.mark.parametrize("layout", ["llama", "wide"])
+def test_the_other_gguf_layouts_are_the_same_model(tmp_path, layout):
+    spec = make_spec(pattern=MIXED)
+    tokens = _tokens(spec, 24)
+    expected = reference_logits(spec, tokens)
+    model = V2Model(write_gguf(tmp_path / "m.gguf", spec, layout=layout))
+    assert model.config["architecture"] == "mistral5"
+    assert model.config["layer_count"] == len(spec.blocks())
+    with Mistral5Runtime(model, capacity=32, mode="cpu") as runtime:
+        for at, token in enumerate(tokens):
+            assert _error(runtime.eval([token]), expected[at]) < 3e-5, at
+
+
+@pytest.mark.parametrize("layout", ["llama", "wide"])
+def test_the_other_gguf_layouts_tokenize_alike(tmp_path, layout):
+    spec = make_spec(pattern="ME")
+    ours = V2Model(write_gguf(tmp_path / "a.gguf", spec))
+    theirs = V2Model(write_gguf(tmp_path / "b.gguf", spec, layout=layout))
+    for text in ("Hello the world 12345\n\n", "[INST]Hello[/INST] there"):
+        assert theirs.tokenize(text) == ours.tokenize(text)
+    assert theirs.tokenize_data("[INST]") == ours.tokenize_data("[INST]")
+
+
+def test_a_draft_block_is_left_out(tmp_path):
+    """llama.cpp counts the MTP block, the last one, among the blocks."""
+    spec = make_spec(pattern="ME*E")
+    tokens = _tokens(spec, 12)
+    draft = {f"blk.2.{name}.weight": np.zeros((4, 4), np.float32)
+             for name in ("nextn.eh_proj", "attn_q", "ffn_up_exps")}
+    model = V2Model(write_gguf(tmp_path / "m.gguf", spec, layout="llama",
+                               tensor_overrides=draft, block_count=3))
+    with Mistral5Runtime(model, capacity=16, mode="cpu") as runtime:
+        assert _error(runtime.eval(tokens), reference_logits(spec, tokens)[-1]) < 3e-5
+
+
+@pytest.mark.parametrize("layout, tensors, metadata, message", [
+    ("llama", {"blk.0.surprise.weight": np.zeros(4, np.float32)}, {}, "does not know: blk.0.surprise"),
+    ("llama", {"blk.1.attn_gate.weight": None}, {}, "missing tensor blk.1.gdp_gate.weight"),
+    ("llama", {"blk.0.hc_attn_mix.weight": np.full((3, 3), 0.5, np.float32)}, {}, "mixes the"),
+    ("llama", {"blk.0.ssm_a.weight": np.ones(3, np.float32)}, {}, "not negative"),
+    ("llama", {}, {"block_count": 1}, "declares 1 blocks"),
+    ("llama", {}, {"router_bias_space": "logit"}, "router bias"),
+    ("llama", {}, {"expert_gating_func": 1}, "sigmoid"),
+    ("llama", {}, {"expert_weights_norm": False}, "normalize"),
+    ("llama", {}, {"ssm__time_step_rank": 1}, "key and value head counts"),
+    ("wide", {}, {"expert_bias_in_logits": True}, "router bias"),
+    ("wide", {}, {"gdp__householder_count": 2}, "recurrent updates"),
+    ("wide", {}, {"wide_residual__max_forget": None}, "max_forget"),
+])
+def test_what_the_other_layouts_could_get_wrong_is_named(
+    tmp_path, layout, tensors, metadata, message
+):
+    spec = make_spec(pattern="MEME")
+    with pytest.raises(V2Error, match=message):
+        model = V2Model(write_gguf(tmp_path / "m.gguf", spec, layout=layout,
+                                   tensor_overrides=tensors, **metadata))
+        Mistral5Runtime(model, capacity=8, mode="cpu")
+
+
+@pytest.mark.parametrize("asked, capacity, given, noted", [
+    ((None, None), 4096, ("f16", "f16"), ""),
+    (("q8_0", "f16"), 4096, ("q8_0", "f16"), ""),
+    (("auto", "auto"), 32768, ("f16", "f16"), ""),
+    (("auto", "auto"), 65536, ("q8_0", "q8_0"), ""),
+    (("turbo4", "turbo4"), 4096, ("q8_0", "q8_0"), "turbo4 -> q8_0"),
+    (("bf16", "q8_0"), 4096, ("f16", "q8_0"), "bf16 -> f16"),
+])
+def test_cache_types_it_lacks_become_the_nearest(asked, capacity, given, noted):
+    key, value, note = mistral5_cache_types(*asked, capacity)
+    assert (key, value) == given
+    assert noted in note and bool(noted) == bool(note)

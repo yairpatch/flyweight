@@ -153,7 +153,7 @@ void mistral5_delta_chunk(
     const float* raw, const float* mixed, float* history, float* state,
     const float* rates, const float* gain, float* output,
     int rows, int stride, int heads, int key_dim, int value_dim, int updates,
-    int conv, float lower_bound, float epsilon
+    int update_major, int conv, float lower_bound, float epsilon
 ) {
     __shared__ float vectors[5 * 128];   // the updates' keys, then the query
     __shared__ float squares[8][5];
@@ -169,10 +169,14 @@ void mistral5_delta_chunk(
     const int value_size = heads * value_dim * updates;
     const int history_stride = query_size + key_size + value_size;
     const int query_at = head * key_dim;
-    const int key_at = query_size + head * key_dim * updates;
-    const int value_at = query_size + key_size + head * value_dim * updates;
+    // See DeltaShape::update_major.
+    const int entry = update_major ? head : head * updates;
+    const int entry_step = update_major ? heads : 1;
+    const int key_at = query_size + entry * key_dim, key_step = entry_step * key_dim;
+    const int value_at = query_size + key_size + entry * value_dim;
+    const int value_step = entry_step * value_dim;
     const int gate_at = history_stride + head * value_dim;
-    const int beta_at = history_stride + heads * value_dim + head * updates;
+    const int beta_at = history_stride + heads * value_dim + entry;
     const int decay_at = history_stride + heads * value_dim + heads * updates + head;
     const int vector_count = (updates + 1) * key_dim;
     const float query_scale = rsqrtf((float)key_dim);
@@ -197,7 +201,7 @@ void mistral5_delta_chunk(
         for (int at = thread; at < vector_count; at += blockDim.x) {
             const int vector = at / key_dim, i = at - vector * key_dim;
             const float value =
-                now[vector < updates ? key_at + vector * key_dim + i : query_at + i];
+                now[vector < updates ? key_at + vector * key_step + i : query_at + i];
             vectors[vector * 128 + i] = value;
             square[vector] += value * value;
         }
@@ -209,7 +213,7 @@ void mistral5_delta_chunk(
         float targets[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (active)
             for (int u = 0; u < updates; ++u)
-                targets[u] = now[value_at + u * value_dim + column];
+                targets[u] = now[value_at + u * value_step + column];
         const float z = row[decay_at] + rates[head * 2 + 1];
         const float softplus = z > 20.0f ? z : log1pf(expf(z));
         float exponent = -rates[head * 2] * softplus;
@@ -233,7 +237,7 @@ void mistral5_delta_chunk(
         MISTRAL5_COLUMN_SUM(sum)
         for (int u = 0; u < updates; ++u) {
             const float inverse = rsqrtf(square[u]);
-            const float gap = mistral5_sigmoid(row[beta_at + u]) *
+            const float gap = mistral5_sigmoid(row[beta_at + u * entry_step]) *
                               (targets[u] - sum * inverse) * inverse;
             const float* next = vectors + (u + 1) * 128 + part;
             sum = 0.0f;
@@ -272,8 +276,10 @@ void mistral5_delta_chunk(
     // shorter than the window shifts the old rows down in place.
     const int own = vector_count + updates * value_dim;
     for (int at = thread; at < own; at += blockDim.x) {
+        const int key = at - key_dim, value = at - vector_count;
         const int channel = at < key_dim ? query_at + at
-            : at < vector_count ? key_at + at - key_dim : value_at + at - vector_count;
+            : at < vector_count ? key_at + key / key_dim * key_step + key % key_dim
+                                : value_at + value / value_dim * value_step + value % value_dim;
         for (int j = 0; j < conv - 1; ++j) {
             const int from = rows - (conv - 1) + j;
             history[(long long)j * history_stride + channel] = from >= 0
@@ -288,22 +294,57 @@ R"FLYWEIGHT_CUDA(
 //
 // `raw` rows hold q | k | v | index key | index mix. `first` is how many
 // positions the chunk's first row may attend to, itself included.
+//
+// A cache holds one row per position, `stride` bytes apart: half floats, or
+// with `q8` ggml's Q8_0 blocks of a half scale and 32 signed bytes, the last
+// one padded with zeros. The index keys are stored as the keys are.
 
-// Append a chunk's keys and values, and its normalized index keys. One block
-// per row.
+__device__ __forceinline__ float mistral5_cache_load(const unsigned char* row, int i, int q8) {
+    if (!q8) return __half2float(((const __half*)row)[i]);
+    const unsigned char* block = row + (i >> 5) * 34;
+    return __half2float(*(const __half*)block) * (float)((const signed char*)block)[2 + (i & 31)];
+}
+
+// By all threads of a block, a multiple of 32.
+__device__ __forceinline__ void mistral5_cache_store(
+    const float* in, unsigned char* row, int size, int q8
+) {
+    if (!q8) {
+        for (int i = threadIdx.x; i < size; i += blockDim.x) ((__half*)row)[i] = __float2half(in[i]);
+        return;
+    }
+    const int lane = threadIdx.x & 31;
+    for (int b = threadIdx.x >> 5; b * 32 < size; b += blockDim.x >> 5) {
+        const int i = b * 32 + lane;
+        const float value = i < size ? in[i] : 0.0f;
+        float largest = fabsf(value);
+        for (int offset = 16; offset > 0; offset >>= 1)
+            largest = fmaxf(largest, __shfl_xor_sync(0xffffffff, largest, offset));
+        // Divide by the scale as it is stored, so that its rounding is not an
+        // error of every value.
+        const __half stored = __float2half(largest / 127.0f);
+        const float scale = __half2float(stored);
+        const float level = scale > 0.0f ? rintf(value / scale) : 0.0f;
+        unsigned char* block = row + b * 34;
+        if (lane == 0) *(__half*)block = stored;
+        ((signed char*)block)[2 + lane] = (signed char)fminf(fmaxf(level, -127.0f), 127.0f);
+    }
+}
+
+// Append a chunk's keys and values, and its index keys, which are normalized
+// in place first. One block per row.
 extern "C" __global__
 void mistral5_attention_append(
-    const float* raw, const float* weight, const float* bias, __half* keys,
-    __half* values, __half* index_keys, int stride, int query_size, int kv_size,
-    int index_dim, int position, float epsilon
+    float* raw, const float* weight, const float* bias, unsigned char* keys,
+    unsigned char* values, unsigned char* index_keys, int key_stride,
+    int value_stride, int index_stride, int key_q8, int value_q8, int stride,
+    int query_size, int kv_size, int index_dim, int position, float epsilon
 ) {
     const long long row = blockIdx.x;
     const long long slot = position + row;
-    const float* in = raw + row * stride + query_size;
-    for (int i = threadIdx.x; i < kv_size; i += blockDim.x) {
-        keys[slot * kv_size + i] = __float2half(in[i]);
-        values[slot * kv_size + i] = __float2half(in[kv_size + i]);
-    }
+    float* in = raw + row * stride + query_size;
+    mistral5_cache_store(in, keys + slot * key_stride, kv_size, key_q8);
+    mistral5_cache_store(in + kv_size, values + slot * value_stride, kv_size, value_q8);
     in += 2 * kv_size;
     float sum = 0.0f;
     for (int i = threadIdx.x; i < index_dim; i += blockDim.x) sum += in[i];
@@ -313,8 +354,9 @@ void mistral5_attention_append(
         square += (in[i] - mean) * (in[i] - mean);
     const float scale = rsqrtf(mistral5_block_sum(square) / (float)index_dim + epsilon);
     for (int i = threadIdx.x; i < index_dim; i += blockDim.x)
-        index_keys[slot * index_dim + i] =
-            __float2half((in[i] - mean) * scale * weight[i] + bias[i]);
+        in[i] = (in[i] - mean) * scale * weight[i] + bias[i];
+    __syncthreads();
+    mistral5_cache_store(in, index_keys + slot * index_stride, index_dim, key_q8);
 }
 
 // How much each query wants each past position: the index heads' rectified
@@ -322,9 +364,9 @@ void mistral5_attention_append(
 // queries x 4 heads to a block of 256 threads, 16 dimensions at a time.
 extern "C" __global__
 void mistral5_index_scores(
-    const float* queries, const float* mixes, const __half* index_keys,
-    float* scores, int rows, int mix_stride, int heads, int index_dim,
-    int first, int score_stride
+    const float* queries, const float* mixes, const unsigned char* index_keys,
+    float* scores, int index_stride, int q8, int rows, int mix_stride, int heads,
+    int index_dim, int first, int score_stride
 ) {
     __shared__ float key_tile[16][64 + 4];
     __shared__ float query_tile[16][64 + 4];
@@ -342,7 +384,7 @@ void mistral5_index_scores(
         for (int step = 0; step < 4; ++step) {
             const int k = base + load_k + step;
             key_tile[load_k + step][load] = position < visible && k < index_dim
-                ? __half2float(index_keys[(long long)position * index_dim + k]) : 0.0f;
+                ? mistral5_cache_load(index_keys + (long long)position * index_stride, k, q8) : 0.0f;
             query_tile[load_k + step][load] = query < rows && head < heads && k < index_dim
                 ? queries[((long long)query * heads + head) * index_dim + k] : 0.0f;
         }
@@ -458,9 +500,9 @@ void mistral5_index_select(
 // are 0, 1, 2, ...
 extern "C" __global__
 void mistral5_attention_scores(
-    const float* raw, const __half* keys, const int* selected, float* logits,
-    int stride, int heads, int kv_heads, int head_dim, int first, int top_k,
-    int position_tiles
+    const float* raw, const unsigned char* keys, const int* selected, float* logits,
+    int key_stride, int q8, int stride, int heads, int kv_heads, int head_dim,
+    int first, int top_k, int position_tiles
 ) {
     __shared__ float key_tile[16][64 + 4];
     __shared__ float query_tile[16][16];
@@ -478,9 +520,9 @@ void mistral5_attention_scores(
     if (place_base >= count) return;
     const int load = thread >> 2, load_k = (thread & 3) * 4;
     const int place = place_base + load;
-    const long long key_row = place >= count ? -1
-        : ((long long)(selected ? selected[(long long)row * top_k + place] : place) * kv_heads +
-           kv_head) * head_dim;
+    const unsigned char* key_row = place >= count ? 0
+        : keys + (long long)(selected ? selected[(long long)row * top_k + place] : place) * key_stride;
+    const int key_base = kv_head * head_dim;
     const float* query = raw + (long long)row * stride;
     float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int base = 0; base < head_dim; base += 16) {
@@ -488,7 +530,7 @@ void mistral5_attention_scores(
         for (int step = 0; step < 4; ++step) {
             const int k = base + load_k + step;
             key_tile[load_k + step][load] =
-                key_row >= 0 && k < head_dim ? __half2float(keys[key_row + k]) : 0.0f;
+                key_row && k < head_dim ? mistral5_cache_load(key_row, key_base + k, q8) : 0.0f;
         }
         query_tile[tx][ty] = head_base + ty < head_end && base + tx < head_dim
             ? query[(head_base + ty) * head_dim + base + tx] : 0.0f;
@@ -513,8 +555,8 @@ void mistral5_attention_scores(
 // top_k floats, sized by the launch). Grid (heads in fours, rows).
 extern "C" __global__
 void mistral5_attention_values(
-    const float* logits, const __half* values, const int* selected, float* output,
-    int heads, int kv_heads, int head_dim, int first, int top_k
+    const float* logits, const unsigned char* values, const int* selected, float* output,
+    int value_stride, int q8, int heads, int kv_heads, int head_dim, int first, int top_k
 ) {
     extern __shared__ float mistral5_shares[];
     __shared__ float largest[256];
@@ -551,7 +593,8 @@ void mistral5_attention_values(
         float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int s = 0; s < count; ++s) {
             const long long position = selected ? selected[(long long)row * top_k + s] : s;
-            const float value = __half2float(values[(position * kv_heads + kv_head) * head_dim + d]);
+            const float value =
+                mistral5_cache_load(values + position * value_stride, kv_head * head_dim + d, q8);
             #pragma unroll
             for (int h = 0; h < 4; ++h)
                 if (h < own) sums[h] = fmaf(mistral5_shares[h * top_k + s], value, sums[h]);
