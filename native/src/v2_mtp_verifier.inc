@@ -2708,7 +2708,20 @@ void qwen_forward_rows(
             const char*qsa_union_env=std::getenv("FLYWEIGHT_QSA_UNION");
             const int qsa_slot_stride=qsa_ratio>0
                 ?static_cast<int>(runtime.model->config.indexer_top_k)/qsa_ratio*qsa_ratio+qsa_ratio-1:0;
-            const bool qsa_union=qsa_chunk_selecting&&qsa_union_kernel&&
+            // A verify pass has too few rows for the 16-row tiles of either
+            // batched kernel: two blocks would walk the lists alone, 0.48 ms
+            // a layer. Its rows are split along the keys instead, as decode
+            // splits its one.
+            static const bool qsa_row_tiles_enabled=[]{
+                const char*setting=std::getenv("FLYWEIGHT_VERIFY_ATTENTION_ROWS");
+                return !setting||setting[0]!='0';
+            }();
+            const int qsa_row_tile=qsa_chunk_selecting&&qsa_row_tiles_enabled&&
+                    qsa_batched_enabled&&rows<=kQ8RowBatch&&
+                    flyweight_gpu_kernel_available("qsa_attention_row_tiles_gqa_q8_256")
+                ?kv_q8x_rows_tile_tokens(runtime,qsa_slot_stride,rows,head_dim,
+                                         heads,kv_heads):0;
+            const bool qsa_union=!qsa_row_tile&&qsa_chunk_selecting&&qsa_union_kernel&&
                 !(qsa_union_env&&qsa_union_env[0]=='0')&&
                 !flyweight_backend_is_cpu()&&heads==kv_heads*8&&head_dim==256&&
                 qsa_ratio>0&&32%qsa_ratio==0&&
@@ -2785,6 +2798,32 @@ void qwen_forward_rows(
                         &batch_base,&ratio_arg,&budget_arg};
                     launch("qsa_select_rows",static_cast<std::uint32_t>(n),1,256,select_args);
                     if(qsa_union)continue;
+                    if(qsa_row_tile){
+                        // Every list fits slot_stride; a shorter one leaves
+                        // its last tiles empty, which the merge skips.
+                        int tile=qsa_row_tile,tile_count=(slot_stride+tile-1)/tile;
+                        auto all_queries=queries,all_gates=gates,all_out=third;
+                        std::uint64_t records=attention_scores;
+                        if(std::getenv("FLYWEIGHT_QSA_TRACE")){
+                            static bool shown=false;
+                            if(!shown){shown=true;
+                                std::fprintf(stderr,"[qsa] row tiles: layer=%u rows=%d tiles=%d\n",
+                                    layer_number,rows,tile_count);}
+                        }
+                        void*tile_args[]={&all_queries,&cache_keys,&cache_values,&slots,
+                            &slot_stride,&counts,const_cast<int*>(&heads),
+                            const_cast<int*>(&kv_heads),&capacity,&scale,&records,
+                            &tile,&tile_count};
+                        launch("qsa_attention_row_tiles_gqa_q8_256",
+                               static_cast<std::uint32_t>(kv_heads),
+                               static_cast<std::uint32_t>(tile_count*rows),128,tile_args);
+                        void*merge_args[]={&records,&all_gates,&all_out,
+                            const_cast<int*>(&heads),const_cast<int*>(&head_dim),&tile_count};
+                        launch("kv_attention_fused_merge_gate_rows256",
+                               static_cast<std::uint32_t>(heads),
+                               static_cast<std::uint32_t>(rows),256,merge_args);
+                        continue;
+                    }
                     auto batch_q=queries+static_cast<std::uint64_t>(row0)*query_elements*sizeof(float);
                     auto batch_g=gates+static_cast<std::uint64_t>(row0)*query_elements*sizeof(float);
                     auto batch_out=third+static_cast<std::uint64_t>(row0)*query_elements*sizeof(float);

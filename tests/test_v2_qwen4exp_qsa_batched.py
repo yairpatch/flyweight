@@ -30,11 +30,15 @@ PROMPT = [(7 * i + 3) % 88 + 6 for i in range(52)]
 CONTINUATION = 8
 TRACE = "[qsa] batched prefill"
 UNION_TRACE = "[qsa] union attention"
+TILES_TRACE = "[qsa] row tiles"
 SHAPES = {
     "group2": dict(head_dim=256, rotary_dim=64, indexer_top_k=8),
     "group8": dict(head_dim=256, rotary_dim=64, indexer_top_k=8,
                    heads=16, kv_heads=2),
 }
+# A budget of 256 tokens makes lists of up to 259, several 64-token tiles.
+TILES_SHAPE = dict(SHAPES["group8"], indexer_top_k=256)
+TILES_PROMPT = [(7 * i + i // 88 + 3) % 88 + 6 for i in range(600)]
 
 
 class Qwen4ExpQsaBatchedTest(unittest.TestCase):
@@ -61,7 +65,9 @@ class Qwen4ExpQsaBatchedTest(unittest.TestCase):
              host_select: bool = False,
              cache_type: str = "q8_0",
              qsa: str | None = "1",
-             union: bool = True) -> tuple[list[int], str]:
+             union: bool = True,
+             prompt: list[int] = PROMPT, context: int = 256,
+             **settings: str) -> tuple[list[int], str]:
         """`generate`: chunked rows prefill, then decode. `decode`: the whole
         prompt token by token, then the same continuation."""
         script = f"""
@@ -69,15 +75,15 @@ import json, sys
 from flyweight.v2 import V2Model
 V2Model.select_backend({backend!r})
 with V2Model(sys.argv[1]) as model:
-    with model.native_qwen_runtime(context_limit=256, cache_type_k={cache_type!r},
+    with model.native_qwen_runtime(context_limit={context}, cache_type_k={cache_type!r},
                                    cache_type_v={cache_type!r}) as runtime:
         runtime.prepare()
         if {mode!r} == "generate":
             out = []
-            runtime.generate({PROMPT!r}, {CONTINUATION},
+            runtime.generate({prompt!r}, {CONTINUATION},
                              lambda t: out.append(t) or len(out) < {CONTINUATION})
         else:
-            out = [[runtime.decode(t) for t in {PROMPT!r}][-1]]
+            out = [[runtime.decode(t) for t in {prompt!r}][-1]]
             while len(out) < {CONTINUATION}:
                 out.append(runtime.decode(out[-1]))
 print(json.dumps(out))
@@ -91,6 +97,7 @@ print(json.dumps(out))
         environment.pop("FLYWEIGHT_QSA", None)
         if qsa is not None:
             environment["FLYWEIGHT_QSA"] = qsa
+        environment.update(settings)
         result = subprocess.run(
             [sys.executable, "-c", script, str(path)], env=environment,
             capture_output=True, text=True, timeout=600,
@@ -136,6 +143,32 @@ print(json.dumps(out))
                     self.assertIn(TRACE, batch_trace)
                     self.assertNotIn(UNION_TRACE, batch_trace)
                     self.assertEqual(union, per_batch)
+
+    def test_row_tiles_match_the_row_loop(self) -> None:
+        """Up to 8 rows, an MTP verify pass or the end of a prompt, split
+        their lists along the keys (qsa_attention_row_tiles_gqa_q8_256).
+        Eight rows a chunk sends the whole prompt that way."""
+        if "cuda" not in self.backends:
+            self.skipTest("the row tiles run on the GPU only")
+        path = Path(self._directory.name) / "qwen4exp-qsa-tiles.gguf"
+        build_qwen4exp_gguf(path, Qwen4ExpSpec(**TILES_SHAPE))
+        shared = dict(prompt=TILES_PROMPT, context=16384)
+        for rows in ("2", "8"):
+            with self.subTest(rows=rows):
+                tiles, trace = self._run(path, "cuda", "generate", **shared,
+                                         FLYWEIGHT_PREFILL_ROWS=rows)
+                self.assertIn(TILES_TRACE, trace)
+                self.assertNotIn("tiles=1\n", trace)
+                self.assertEqual(len(tiles), CONTINUATION)
+                union, union_trace = self._run(
+                    path, "cuda", "generate", **shared, FLYWEIGHT_PREFILL_ROWS=rows,
+                    FLYWEIGHT_VERIFY_ATTENTION_ROWS="0")
+                self.assertNotIn(TILES_TRACE, union_trace)
+                self.assertIn(UNION_TRACE, union_trace)
+                self.assertEqual(tiles, union)
+                looped, _ = self._run(path, "cuda", "generate", batched=False, **shared,
+                                      FLYWEIGHT_PREFILL_ROWS=rows)
+                self.assertEqual(tiles, looped)
 
     def test_device_selection_in_decode_matches_the_host(self) -> None:
         """Decode selects on the device (qsa_select_rows for one row, no

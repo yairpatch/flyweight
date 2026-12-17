@@ -184,6 +184,56 @@ class QsaAttentionKernelTests(Q8KernelHarness, unittest.TestCase):
                 got = self._download(out_ptr, queries.size).reshape(queries.shape)
                 np.testing.assert_allclose(got, expected, rtol=2e-2, atol=2e-3)
 
+    def test_row_tiles_attend_each_row_over_its_own_slots(self) -> None:
+        """The verify pass's form: every row's list in tiles of tile_keys
+        entries in one launch, merged and gated by
+        kv_attention_fused_merge_gate_rows256. Lists of different lengths, so
+        the shorter rows end in empty tiles, which must add nothing."""
+        rng = np.random.default_rng(31)
+        packed, cache = _q8_cache(rng)
+        value_packed, value_cache = _q8_cache(rng)
+        keys, values = self._upload(packed), self._upload(value_packed)
+        lists = self._slot_lists(rng)[-8:]
+        for row, length in enumerate((1, 31, 32, 33, 64)):
+            lists[row + 1] = lists[row + 1][:length]
+        rows, stride = len(lists), max(len(s) for s in lists)
+        queries = rng.standard_normal((rows, HEADS, DIM)).astype(np.float32)
+        gates = rng.standard_normal((rows, HEADS, DIM)).astype(np.float32)
+        # Entries past a list point at a real slot: reading one changes the row.
+        slots = np.full((rows, stride), 7, dtype=np.int32)
+        for row, s in enumerate(lists):
+            slots[row, :len(s)] = s
+        counts = np.array([len(s) for s in lists], dtype=np.int32)
+        scale = 1.0 / np.sqrt(DIM)
+        expected = np.zeros((rows, HEADS, DIM), dtype=np.float64)
+        for row, s in enumerate(lists):
+            for head in range(HEADS):
+                kv = head // (HEADS // KV_HEADS)
+                logits = cache[kv, s].astype(np.float64) @ queries[row, head] * scale
+                weights = np.exp(logits - logits.max())
+                out = weights @ value_cache[kv, s].astype(np.float64) / weights.sum()
+                expected[row, head] = out / (1.0 + np.exp(-np.clip(gates[row, head], -80, 80)))
+        query_ptr, gate_ptr = self._upload(queries), self._upload(gates)
+        slot_ptr, count_ptr = self._upload(slots), self._upload(counts)
+        for tile_keys in (32, 48, 64, 4096):
+            with self.subTest(tile_keys=tile_keys):
+                tiles = -(-stride // tile_keys)
+                partial = self._alloc(rows * HEADS * tiles * (DIM + 2) * 4)
+                out_ptr = self._alloc(queries.nbytes)
+                self._launch("qsa_attention_row_tiles_gqa_q8_256", KV_HEADS, 128, [
+                    ctypes.c_uint64(query_ptr), ctypes.c_uint64(keys), ctypes.c_uint64(values),
+                    ctypes.c_uint64(slot_ptr), ctypes.c_int32(stride),
+                    ctypes.c_uint64(count_ptr), ctypes.c_int32(HEADS),
+                    ctypes.c_int32(KV_HEADS), ctypes.c_int32(CAPACITY), ctypes.c_float(scale),
+                    ctypes.c_uint64(partial), ctypes.c_int32(tile_keys), ctypes.c_int32(tiles)],
+                    grid_y=tiles * rows)
+                self._launch("kv_attention_fused_merge_gate_rows256", HEADS, 256, [
+                    ctypes.c_uint64(partial), ctypes.c_uint64(gate_ptr),
+                    ctypes.c_uint64(out_ptr), ctypes.c_int32(HEADS), ctypes.c_int32(DIM),
+                    ctypes.c_int32(tiles)], grid_y=rows)
+                got = self._download(out_ptr, queries.size).reshape(queries.shape)
+                np.testing.assert_allclose(got, expected, rtol=2e-2, atol=2e-3)
+
 
 class QsaIndexerKernelTests(Q8KernelHarness, unittest.TestCase):
     def _upload(self, array: np.ndarray) -> int:

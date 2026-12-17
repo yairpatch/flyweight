@@ -250,5 +250,34 @@ class DoorbellReleaseShapeTests(_DoorbellCases, unittest.TestCase):
                               FLYWEIGHT_VERIFY_ATTENTION_ROWS="0"))
 
 
+@unittest.skipUnless(_gpu_present(), "needs a GPU")
+class DoorbellSparseAttentionTests(_DoorbellCases, unittest.TestCase):
+    # The release shapes again with the indexer budget cut to 64 tokens, so
+    # sparse attention starts inside the run and its 67-token lists take two
+    # tiles.
+    expert_type = GGML_NVFP4
+    spec = dict(SPEC, heads=16, kv_heads=2, head_dim=256, indexer_top_k=64)
+    options = dict(context_limit=4096, cache_type_k="q8_0", cache_type_v="q8_0")
+    extra_mib = 194
+
+    def test_row_tiles_match_the_host_split(self) -> None:
+        # The same kernels from the doorbell's replayed graphs, from separate
+        # launches and from the host split. Against the other sparse attention
+        # kernels only rounding differs, which this random model's near ties
+        # turn into other tokens: test_v2_qsa_kernels measures those.
+        for drafts in (1, 3):
+            with self.subTest(drafts=drafts):
+                runs = []
+                for doorbell, graphs in ((True, True), (True, False), (False, True)):
+                    settings = {} if graphs else {"FLYWEIGHT_MTP_GRAPHS": "0"}
+                    runs.append(self._run(doorbell, 90, 16, self.draft_path, graphs=graphs,
+                                          drafts=drafts, warm=8, FLYWEIGHT_QSA_TRACE="1",
+                                          **settings))
+                    self.assertIn("[qsa] row tiles", self.trace)
+                    self.assertNotIn("tiles=1\n", self.trace)
+                self.assertEqual(runs[0], runs[1])
+                self.assertEqual(runs[0], runs[2])
+
+
 if __name__ == "__main__":
     unittest.main()

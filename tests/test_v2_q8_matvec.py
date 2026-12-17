@@ -81,6 +81,9 @@ class Q8KernelHarness:
     def setUpClass(cls):
         if not _cuda_available():
             raise unittest.SkipTest("CUDA is unavailable")
+        # An earlier test may have left the process on the CPU backend, which
+        # has no tensor-core kernels to launch.
+        V2Model.select_backend("auto")
         cls._workspace = tempfile.TemporaryDirectory()
         path = Path(cls._workspace.name) / "tiny.gguf"
         build_dense_qwen35_gguf(path, DenseQwenSpec(layers=2))

@@ -17331,11 +17331,12 @@ R"FLYWEIGHT_CUDA(
 // `gates` and `output` are then unused.
 // q8_0 cache, 256-dim heads in groups of exactly 8.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-extern "C" __global__ __launch_bounds__(128, 2) void qsa_attention_rows_gqa_q8_256(
+__device__ __forceinline__ void qsa_attention_gqa_q8_impl(
     const float* queries, const float* gates, const unsigned char* keys,
     const unsigned char* values, const int* slots, const int slot_stride,
     const int* counts, float* output, const int heads, const int kv_heads,
-    const int capacity, const float scale, float* partial, const int tile_keys
+    const int capacity, const float scale, float* partial, const int tile_keys,
+    const int row, const int tile, const int tile_count
 ) {
     constexpr int warp_count = 4;
     constexpr int share = 8;
@@ -17348,8 +17349,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void qsa_attention_rows_gqa_q8_2
 
     const int kv_head = blockIdx.x;
     const bool tiled = partial != nullptr;
-    const int row = tiled ? 0 : (int)blockIdx.y;
-    const int tile = tiled ? (int)blockIdx.y : 0;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int group = lane >> 2;
@@ -17562,7 +17561,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void qsa_attention_rows_gqa_q8_2
         __syncthreads();
         if (tiled) {
             float* record = partial
-                + ((long long)(head_base + index) * gridDim.y + tile) * (dim + 2);
+                + ((row_head + index) * tile_count + tile) * (dim + 2);
             if (threadIdx.x == 0) { record[0] = row_maximum; record[1] = row_denominator; }
             for (int d = threadIdx.x; d < dim; d += blockDim.x) {
                 float result = 0.0f;
@@ -17584,6 +17583,32 @@ extern "C" __global__ __launch_bounds__(128, 2) void qsa_attention_rows_gqa_q8_2
                 / (1.0f + expf(-fminf(fmaxf(gate, -80.0f), 80.0f)));
         }
     }
+}
+extern "C" __global__ __launch_bounds__(128, 2) void qsa_attention_rows_gqa_q8_256(
+    const float* queries, const float* gates, const unsigned char* keys,
+    const unsigned char* values, const int* slots, const int slot_stride,
+    const int* counts, float* output, const int heads, const int kv_heads,
+    const int capacity, const float scale, float* partial, const int tile_keys
+) {
+    const bool tiled = partial != nullptr;
+    qsa_attention_gqa_q8_impl(
+        queries, gates, keys, values, slots, slot_stride, counts, output, heads,
+        kv_heads, capacity, scale, partial, tile_keys,
+        tiled ? 0 : (int)blockIdx.y, tiled ? (int)blockIdx.y : 0, (int)gridDim.y);
+}
+// The tiles of several rows in one launch, for an MTP verify pass: blockIdx.y
+// counts row 0's tiles, then row 1's. Records are laid out row by row, as
+// kv_attention_fused_merge_gate_rows256 reads them.
+extern "C" __global__ __launch_bounds__(128, 2) void qsa_attention_row_tiles_gqa_q8_256(
+    const float* queries, const unsigned char* keys, const unsigned char* values,
+    const int* slots, const int slot_stride, const int* counts,
+    const int heads, const int kv_heads, const int capacity, const float scale,
+    float* partial, const int tile_keys, const int tile_count
+) {
+    qsa_attention_gqa_q8_impl(
+        queries, nullptr, keys, values, slots, slot_stride, counts, nullptr, heads,
+        kv_heads, capacity, scale, partial, tile_keys,
+        (int)blockIdx.y / tile_count, (int)blockIdx.y % tile_count, tile_count);
 }
 #endif
 )FLYWEIGHT_CUDA"
