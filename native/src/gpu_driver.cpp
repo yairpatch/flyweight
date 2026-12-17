@@ -2043,7 +2043,7 @@ extern "C" int flyweight_gpu_compile(
              // ...and its batched prompt-chunk path
              "qsa_key_store_rows", "qsa_ring_rows", "qsa_query_rows",
              "qsa_block_scores_rows", "qsa_block_scores_one", "qsa_select_rows", "qsa_attention_rows_q8_256",
-             "qsa_attention_rows_gqa_q8_256", "qsa_union_build",
+             "qsa_attention_rows_gqa_q8_256", "qsa_attention_row_tiles_gqa_q8_256", "qsa_union_build",
              "qsa_union_attention_gate_q8_256", "qsa_union_attention_gate_f16_256",
              "kv_attention_scores_indexed", "kv_attention_scores_f16_indexed",
              "kv_attention_scores_bf16_indexed", "kv_attention_scores_q8_indexed",
