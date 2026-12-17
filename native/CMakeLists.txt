@@ -192,6 +192,19 @@ if(BUILD_TESTING)
 endif()
 
 add_executable(
+    flyweight_qwen_mtp_gate_contract
+    tests/qwen_mtp_gate_contract.cpp
+)
+target_compile_features(flyweight_qwen_mtp_gate_contract PRIVATE cxx_std_20)
+target_include_directories(flyweight_qwen_mtp_gate_contract PRIVATE include)
+if(BUILD_TESTING)
+    add_test(
+        NAME flyweight_qwen_mtp_gate_contract
+        COMMAND flyweight_qwen_mtp_gate_contract
+    )
+endif()
+
+add_executable(
     flyweight_qwen_kquant_contract
     tests/qwen_kquant_contract.cpp
     src/qwen_cpu_avx2.cpp

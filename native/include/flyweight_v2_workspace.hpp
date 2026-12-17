@@ -357,13 +357,12 @@ constexpr QwenRowsWorkspaceLayout qwen_rows(
         layout.delta_w = builder.add(vectors * sizeof(float));
         layout.delta_u = builder.add(vectors * sizeof(float));
     }
-    // Each preserved row is one MTP hand-over. On an arch with hyper-connections
-    // that is a whole stream row (hc_count*hidden), because the draft block
-    // consumes streams -- sizing this at `hidden` would overrun it by 4x.
-    // `hc_count` is 0 on architectures without them, hence the clamp.
+    // Each preserved row is one MTP hand-over. With hyper-connections the
+    // hand-over is the stream row, and the prompt's draft K/V is built from
+    // `streams` in place (append_draft_rows): a copy would be 512 MiB of a
+    // 16384-row chunk and keep it out of the lent cache tail.
     layout.mtp_prompt_hidden =
-        builder.add((mtp ? rows + 1 : 0) * (hc_count ? hc_count : 1)
-                    * hidden * sizeof(float));
+        builder.add((mtp && !hc_count ? rows + 1 : 0) * hidden * sizeof(float));
     layout.streams = builder.add(rows * hc_count * hidden * sizeof(float));
     layout.hc_normed = builder.add(core * hc_count * hidden * sizeof(float));
     layout.hc_wide = builder.add(core * hc_count * hidden * sizeof(float));

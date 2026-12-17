@@ -106,7 +106,8 @@ class Qwen4ExpMtpDecodeTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._directory.cleanup()
 
-    def _generate(self, drafts: int, min_p: float = 0.0) -> tuple[list[int], dict]:
+    def _generate(self, drafts: int, min_p: float = 0.0, prompt: list[int] = PROMPT,
+                  generated: int = GENERATED) -> tuple[list[int], dict]:
         environment = {"FLYWEIGHT_MTP_ADAPTIVE": "0", "FLYWEIGHT_MTP_MIN_P": repr(min_p)}
         with mock.patch.dict(os.environ, environment):
             V2Model.select_backend("cpu")
@@ -117,7 +118,7 @@ class Qwen4ExpMtpDecodeTest(unittest.TestCase):
                     ) as runtime:
                         runtime.prepare()
                         tokens: list[int] = []
-                        runtime.generate(PROMPT, GENERATED, tokens.append)
+                        runtime.generate(prompt, generated, tokens.append)
                         return tokens, runtime.info
             finally:
                 V2Model.select_backend("auto")
@@ -158,6 +159,27 @@ class Qwen4ExpMtpDecodeTest(unittest.TestCase):
                                 int(ungated_info["mtp_draft_tokens"]))
                 if min_p == 1.0:
                     self.assertEqual(int(info["mtp_draft_tokens"]), 0)
+
+    def test_prompt_chunks_build_the_same_draft_cache(self) -> None:
+        """The draft block's K/V for a prompt is built a batch of rows at a
+        time (append_draft_rows). A wrong one fails nothing -- the verifier
+        guards the text and only acceptance suffers -- but it moves the draft
+        head's probabilities, and with them how many drafts clear a cut in the
+        middle of their range. One token at a time is the reference; chunks of
+        7 hand a hidden row over from chunk to chunk.
+        """
+        prompt = [(t * 37 + 11) % 96 for t in range(60)]
+        counts = {}
+        for rows in ("1", "7", None):
+            environment = {} if rows is None else {"FLYWEIGHT_PREFILL_ROWS": rows}
+            with mock.patch.dict(os.environ, environment):
+                for min_p in (0.04, 0.05, 0.06):
+                    _, info = self._generate(3, min_p, prompt, 96)
+                    counts.setdefault(rows, []).append(tuple(int(info[key]) for key in (
+                        "mtp_draft_tokens", "mtp_accepted_tokens", "mtp_rejected_tokens")))
+        self.assertGreater(len(set(counts["1"])), 1, "the cuts gate nothing")
+        self.assertEqual(counts["7"], counts["1"])
+        self.assertEqual(counts[None], counts["1"])
 
 
 class Qwen4ExpMtpSidecarTest(unittest.TestCase):

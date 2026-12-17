@@ -591,16 +591,11 @@ void qwen_forward_rows(
         launch("rms_norm_rows",rows,1,256,args);
     };
     const bool preserve_mtp_prompt_hidden=
-        !output_tokens&&runtime.options.mtp_drafts&&mtp_prompt_hidden;
+        !output_tokens&&runtime.options.mtp_drafts;
     const bool had_mtp_target_hidden=runtime.mtp_has_target_hidden;
-    if(preserve_mtp_prompt_hidden&&had_mtp_target_hidden){
-        // A whole hand-over row: on qwen4exp that is the streams
-        // (hc_count*hidden), and copying only `hidden` of it left 3/4 of the
-        // first pair's hidden stale.
+    if(preserve_mtp_prompt_hidden&&!runtime.qwen4exp&&had_mtp_target_hidden){
         auto source=runtime.state+runtime.mtp_target_hidden_offset;
-        int width=runtime.qwen4exp
-            ?static_cast<int>(runtime.model->config.hyper_connection_count)*hidden_size
-            :hidden_size;
+        int width=hidden_size;
         void*args[]={&source,const_cast<std::uint64_t*>(&mtp_prompt_hidden),&width};
         launch("qwen_copy_vector",(width+255)/256,1,256,args);
     }
@@ -1149,8 +1144,15 @@ void qwen_forward_rows(
     auto hc_private_slice=[&](std::uint64_t base,std::uint64_t per_row){
         return span_local?base:hc_slice(base,per_row);
     };
+    // A verify pass runs the boundary on the rows twins of decode's
+    // fused kernels: hc_post_rows takes the next boundary's norm along and
+    // leaves its name in hc_prenormed, the rest of hc_pre is two launches.
+    bool hc_fused=false;
+    std::uint64_t hc_prenormed=0;
     auto hc_pre_rows=[&](std::uint64_t norm_weights,std::uint64_t down_index,
                          std::uint64_t up_index,std::uint64_t inject_index){
+        const bool prenormed=hc_prenormed&&hc_prenormed==norm_weights;
+        hc_prenormed=0;
         const auto streams=hc_slice(hc_streams_base,hc_wide_size);
         const auto normed=hc_private_slice(hc_normed_base,hc_wide_size);
         const auto wide=hc_private_slice(hc_wide_base,hc_wide_size);
@@ -1164,7 +1166,9 @@ void qwen_forward_rows(
             const char*setting=std::getenv("FLYWEIGHT_HC_NORM_Q8");
             return !(setting&&setting[0]=='0');
         }();
-        if(fused_norm_q8&&rows>1&&!flyweight_backend_is_cpu()&&hidden_size%32==0&&
+        if(prenormed){
+            q8_cached_input=normed;q8_cached_width=static_cast<int>(hc_wide_size);
+        }else if(fused_norm_q8&&(rows>1||hc_fused)&&!flyweight_backend_is_cpu()&&hidden_size%32==0&&
            flyweight_gpu_kernel_available("qwen4_group_rms_q8_rows")){
             int scale_stride=static_cast<int>(hc_wide_size/32)*2;
             void*norm_args[]={const_cast<std::uint64_t*>(&streams),&norm_weights,
@@ -1179,12 +1183,38 @@ void qwen_forward_rows(
                 const_cast<int*>(&hidden_size),const_cast<float*>(&epsilon)};
             launch("qwen4_group_rms_rows",hc_count,rows,256,norm_args);
         }
+        const bool has_inject=inject_index!=std::numeric_limits<std::uint64_t>::max();
+        if(hc_fused&&q8_cached_input==normed&&
+           qwen_device_type(runtime,down_index)==8&&qwen_device_type(runtime,up_index)==8&&
+           (!has_inject||qwen_device_type(runtime,inject_index)==8)){
+            std::uint64_t down=runtime.device_tensors[down_index];
+            std::uint64_t up=runtime.device_tensors[up_index];
+            std::uint64_t inject=has_inject?runtime.device_tensors[inject_index]:0;
+            int wide_size=static_cast<int>(hc_wide_size),scale_stride=wide_size/32*2;
+            float divisor=static_cast<float>(hc_count);
+            void*down_args[]={&small_q8,&small_q8_scales,&down,&inject,
+                const_cast<std::uint64_t*>(&low),const_cast<std::uint64_t*>(&gates_raw),
+                const_cast<int*>(&hc_low_rank),const_cast<int*>(&hc_count),&wide_size,
+                &rows,&scale_stride};
+            launch("qwen4_hc_down_inject_q8_rows",
+                static_cast<std::uint32_t>((hc_low_rank+(has_inject?hc_count:0)+1)/2),
+                1,256,down_args);
+            void*up_args[]={const_cast<std::uint64_t*>(&low),&up,
+                const_cast<std::uint64_t*>(&normed),const_cast<std::uint64_t*>(&normalized),
+                const_cast<int*>(&hc_count),const_cast<int*>(&hidden_size),
+                const_cast<int*>(&hc_low_rank),&divisor,&rows};
+            launch("qwen4_hc_up_mix_q8_rows",
+                static_cast<std::uint32_t>((hidden_size+7)/8),1,256,up_args,
+                static_cast<std::uint32_t>(rows*hc_low_rank*sizeof(float)));
+            q8_cached_input=0;q8_cached_width=0;
+            return;
+        }
         dense_rows(down_index,normed,low,
                    static_cast<int>(hc_wide_size),hc_low_rank);
         // The inject reads `normed` as well, so it goes while dense_rows
         // still holds that input's Q8 copy: after the up projection it was
         // quantized a second time, the 4x-hidden-wide one, twice a layer.
-        if(inject_index!=std::numeric_limits<std::uint64_t>::max())
+        if(has_inject)
             dense_rows(inject_index,normed,gates_raw,
                        static_cast<int>(hc_wide_size),hc_count);
         float divisor=static_cast<float>(hc_count);
@@ -1202,9 +1232,22 @@ void qwen_forward_rows(
                (static_cast<std::uint32_t>(hidden_size)+255)/256,rows,256,mix_args);
         q8_cached_input=0;q8_cached_width=0;
     };
-    auto hc_post_rows=[&](std::uint64_t block_output){
+    auto hc_post_rows=[&](std::uint64_t block_output,std::uint64_t next_norm=0){
         const auto streams=hc_slice(hc_streams_base,hc_wide_size);
         const auto gates_raw=hc_slice(hc_gates_base,hc_count);
+        hc_prenormed=0;
+        if(hc_fused&&next_norm){
+            const auto normed=hc_private_slice(hc_normed_base,hc_wide_size);
+            int scale_stride=static_cast<int>(hc_wide_size/32)*2;
+            void*fused_args[]={const_cast<std::uint64_t*>(&streams),&block_output,
+                const_cast<std::uint64_t*>(&gates_raw),&next_norm,
+                const_cast<std::uint64_t*>(&normed),&small_q8,&small_q8_scales,
+                const_cast<int*>(&hc_count),const_cast<int*>(&hidden_size),
+                const_cast<float*>(&epsilon),&scale_stride};
+            launch("qwen4_hc_inject_rms_q8_rows",hc_count,rows,256,fused_args);
+            hc_prenormed=next_norm;
+            return;
+        }
         void*inject_args[]={const_cast<std::uint64_t*>(&streams),
             const_cast<std::uint64_t*>(&block_output),
             const_cast<std::uint64_t*>(&gates_raw),
@@ -1214,6 +1257,7 @@ void qwen_forward_rows(
                inject_args);
     };
     auto ple_rows=[&](const QwenLayerPlan&layer){
+        qwen4_ple_finish(runtime);
         const auto streams=hc_slice(hc_streams_base,hc_wide_size);
         const auto normed=hc_private_slice(hc_normed_base,hc_wide_size);
         const auto wide=hc_private_slice(hc_wide_base,hc_wide_size);
@@ -1303,7 +1347,11 @@ void qwen_forward_rows(
             // phase landed in one unattributed bucket. This is host work, so a
             // steady_clock reads it in either driver.
             const auto ple_started=std::chrono::steady_clock::now();
-            qwen4_stage_ple_embed_rows(runtime,input_tokens,rows,ple_embed_base);
+            // A verify pass collects its reads at the first PLE layer, with
+            // the layers before it already on the GPU.
+            if(!output_tokens||rows>static_cast<int>(QwenDoorbellState::kMaxRows)||
+               !qwen4_ple_begin_rows(runtime,input_tokens,rows,ple_embed_base))
+                qwen4_stage_ple_embed_rows(runtime,input_tokens,rows,ple_embed_base);
             runtime.prefill_ple_nanoseconds+=
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now()-ple_started).count();
@@ -1713,6 +1761,27 @@ void qwen_forward_rows(
     // layers complete entirely here (including their residual join) and return
     // false; a MoE layer returns true with its routed-expert work pending for
     // cpu_phase and queue_combine.
+    // A verify pass on the decode doorbell (see bell_layer): the split, the
+    // CPU's misses and the sum need no host turn between layers, so a layer's
+    // position-independent parts replay from graphs. `core_part` picks what
+    // queue_core enqueues: all of it, or an attention layer's projections
+    // (head), what depends on the position (mixer), or the rest (tail).
+    const bool bell_rows=output_tokens&&runtime.qwen4exp&&!runtime.route_prior_mask&&
+        qwen_doorbell_rows(runtime,expert_policy,top_k,total_rows);
+    static const bool hc_fused_enabled=[]{
+        const char*setting=std::getenv("FLYWEIGHT_HC_FUSED");
+        return !setting||setting[0]!='0';
+    }();
+    hc_fused=hc_fused_enabled&&runtime.qwen4exp&&output_tokens&&total_rows<=8&&
+        !flyweight_backend_is_cpu()&&hc_count<=4&&hidden_size%32==0&&
+        hc_low_rank%32==0&&hc_low_rank<=256&&
+        flyweight_gpu_kernel_available("qwen4_group_rms_q8_rows")&&
+        flyweight_gpu_kernel_available("qwen4_hc_inject_rms_q8_rows")&&
+        flyweight_gpu_kernel_available("qwen4_hc_down_inject_q8_rows")&&
+        flyweight_gpu_kernel_available("qwen4_hc_up_mix_q8_rows");
+    enum class CorePart{all,head,mixer,tail};
+    CorePart core_part=CorePart::all;
+    bool core_ple=true;
     auto queue_core=[&](RowsSpan&span,std::uint32_t layer_number)->bool{
         install_span(span);
         if(runtime.cancelled)throw std::runtime_error("native Qwen runtime is cancelled");
@@ -1723,8 +1792,10 @@ void qwen_forward_rows(
         auto tensor=[&](std::size_t role){return runtime.device_tensors[layer.static_tensors.at(role)];};
         auto dense=[&](std::size_t role,std::uint64_t input,std::uint64_t output,int input_size,int output_size,std::uint64_t staged=0){dense_rows(layer.static_tensors.at(role),input,output,input_size,output_size,staged);};
         phase(layer_number,"pre");
-        if(runtime.qwen4exp){
-            if(layer.ple_conv!=std::numeric_limits<std::uint64_t>::max())
+        if(core_part==CorePart::mixer||core_part==CorePart::tail){
+            // The head ran already.
+        }else if(runtime.qwen4exp){
+            if(core_ple&&layer.ple_conv!=std::numeric_limits<std::uint64_t>::max())
                 ple_rows(layer);
             hc_pre_rows(tensor(0),layer.hc_attn_down,layer.hc_attn_up,
                         layer.hc_attn_inject);
@@ -1856,7 +1927,14 @@ void qwen_forward_rows(
                 throw std::runtime_error("native Qwen prefill core profiling event failed");
             return false;
         }
-        if(runtime.nemotron&&!layer.attention&&!layer.mamba){
+        if(core_part==CorePart::tail){
+            // The gated attention output is in `third`.
+            const int attended=static_cast<int>(
+                runtime.model->tensors[layer.static_tensors[4]].shape[0]);
+            dense(4,third,residual,attended,hidden_size);
+            moe_base=qwen_ffn_base(runtime,layer);
+            hc_post_rows(residual,tensor(moe_base));
+        }else if(runtime.nemotron&&!layer.attention&&!layer.mamba){
             // MoE-only block: the pre-block rms above is the block norm (there
             // is no mixer). The router reads the unprojected normed rows and
             // writes this layer's routes compactly, layer.expert_used per row;
@@ -2163,7 +2241,7 @@ void qwen_forward_rows(
             else launch("qwen_delta_recurrent_rows",value_heads,1,256,recurrent_args);
             phase(layer_number,"recurrent");
             dense(3,first,residual,value_dim,hidden_size);
-            if(runtime.qwen4exp)hc_post_rows(residual);
+            if(runtime.qwen4exp)hc_post_rows(residual,tensor(10));
             else add_rows(residual,hidden);
             moe_base=10;
             phase(layer_number,"outproj");
@@ -2194,8 +2272,10 @@ void qwen_forward_rows(
             // rows come from a 64-expert mixture that lives in the GGUF
             // mapping, so the whole chunk goes to the host and back once.
             const bool mova=layer.mova_v_exps!=std::numeric_limits<std::uint64_t>::max();
-            dense(1,normalized,first,hidden_size,q_size);
-            dense(2,normalized,second,hidden_size,kv_size);
+            if(core_part!=CorePart::mixer){
+                dense(1,normalized,first,hidden_size,q_size);
+                dense(2,normalized,second,hidden_size,kv_size);
+            }
             if(mova){
                 // Router logits on the device, then the routed projection:
                 // cache hits through the grouped kernel, misses on the host,
@@ -2212,7 +2292,14 @@ void qwen_forward_rows(
                                      expert_policy.records_prefill_frequency()||
                                          expert_phase!=flyweight::v2::ExpertExecutionPhase::prefill,
                                      nullptr);
-            }else dense(3,normalized,third,hidden_size,kv_size);
+            }else if(core_part!=CorePart::mixer)
+                dense(3,normalized,third,hidden_size,kv_size);
+            if(core_part==CorePart::head){
+                if(qwen_qsa_layer(runtime,layer))
+                    dense_rows(layer.indexer_k,normalized,qsa_keys_base,hidden_size,
+                               static_cast<int>(runtime.model->config.indexer_key_length));
+                return true;
+            }
             // Both per-layer architectures carry their own rotary span and
             // theta. For Muse Glimmer the span is zero on full-attention
             // layers, which is how those run NoPE.
@@ -2358,8 +2445,9 @@ void qwen_forward_rows(
                 std::uint64_t ring=runtime.state+layer.qsa_ring;
                 std::uint64_t blocks=runtime.state+layer.qsa_blocks;
                 auto knorm_w=runtime.device_tensors[layer.indexer_k_norm];
-                dense_rows(layer.indexer_k,normalized,qsa_keys_base,
-                           hidden_size,qsa_key_len);
+                if(core_part!=CorePart::mixer)
+                    dense_rows(layer.indexer_k,normalized,qsa_keys_base,
+                               hidden_size,qsa_key_len);
                 // Every block the span completes in one launch, then the ring
                 // (qsa_key_store_rows: same arithmetic as the per-token
                 // qsa_key_store). Positions past the block store's
@@ -2827,7 +2915,36 @@ void qwen_forward_rows(
                 // Each row sees its own causal prefix: the rows' keys and values
                 // are already in the cache (the store loop above), and row t
                 // attends over positions up to its own.
-                for(int token=0;token<rows;++token){
+                const auto last_view=attention_cache_view(layer,
+                    runtime.position+static_cast<std::uint64_t>(span_begin+rows-1));
+                // All rows in one launch and their gates in the merge: row by
+                // row it was three launches a row, and the GPU idled longer
+                // between them than they ran.
+                static const bool attention_rows_enabled=[]{
+                    const char*setting=std::getenv("FLYWEIGHT_VERIFY_ATTENTION_ROWS");
+                    return !setting||setting[0]!='0';
+                }();
+                int rows_tile=attention_rows_enabled&&!layer.attention_window&&
+                        !last_view.first&&last_view.tokens>=rows
+                    ?kv_q8x_rows_tile_tokens(runtime,last_view.tokens,rows,head_dim,
+                                             heads,kv_heads):0;
+                if(rows_tile){
+                    int tile_count=(last_view.tokens+rows_tile-1)/rows_tile;
+                    int first_tokens=last_view.tokens-rows+1;
+                    int slots=last_view.capacity;
+                    void*rows_args[]={const_cast<std::uint64_t*>(&queries),&cache_keys,&cache_values,
+                        const_cast<std::uint64_t*>(&attention_scores),const_cast<int*>(&heads),
+                        const_cast<int*>(&kv_heads),const_cast<int*>(&head_dim),&first_tokens,
+                        &slots,&scale,&rows_tile,&tile_count};
+                    launch("kv_attention_gqa_q8x_rows_256_s8",kv_heads,
+                           static_cast<std::uint32_t>(tile_count*rows),128,rows_args);
+                    void*merge_args[]={const_cast<std::uint64_t*>(&attention_scores),
+                        const_cast<std::uint64_t*>(&gates),&third,const_cast<int*>(&heads),
+                        const_cast<int*>(&head_dim),&tile_count};
+                    launch("kv_attention_fused_merge_gate_rows256",heads,
+                           static_cast<std::uint32_t>(rows),256,merge_args);
+                }
+                for(int token=rows_tile?rows:0;token<rows;++token){
                     auto query=queries+static_cast<std::uint64_t>(token)*query_elements*sizeof(float);
                     auto gate=gates+static_cast<std::uint64_t>(token)*query_elements*sizeof(float);
                     auto attended=second+static_cast<std::uint64_t>(token)*query_elements*sizeof(float);
@@ -2983,6 +3100,7 @@ void qwen_forward_rows(
                     }
                 }
             }
+            if(core_part==CorePart::mixer)return true;
             dense(4,ungated?(k2_gate?third:k2_attended):third,residual,query_elements,hidden_size);
             // Muse Glimmer normalizes the attention output before the residual
             // join rather than adding it raw.
@@ -3121,11 +3239,14 @@ void qwen_forward_rows(
             static_cast<std::uint64_t>(rows)*top_k*sizeof(float);
         const auto input_bytes=
             static_cast<std::uint64_t>(rows)*hidden_size*sizeof(float);
-        if(!span.routes_deferred){
+        if(bell_rows){
+            qwen_doorbell_publish_layer(runtime,layer,layer_number,top_k,hidden_size,
+                intermediate,experts,selected_device,route_weights,normalized,launch,rows);
+        }else if(!span.routes_deferred){
             if(flyweight_gpu_download(selected_host,selected_device,selected_bytes,runtime.stream)!=0||flyweight_gpu_download(weights_host,route_weights,weights_bytes,runtime.stream)!=0||flyweight_gpu_download(input_host,normalized,input_bytes,runtime.stream)!=0)
                 throw std::runtime_error("native Qwen rows forward route transfer failed");
         }
-        if(flyweight_gpu_event_record(span.route_event,runtime.stream)!=0)throw std::runtime_error("native Qwen rows forward route event failed");
+        if(!bell_rows&&flyweight_gpu_event_record(span.route_event,runtime.stream)!=0)throw std::runtime_error("native Qwen rows forward route event failed");
         // Shared expert gate/up as two tiled GEMMs into the halves of the
         // `first` scratch (silu_mul expects gate at [0, n) and up at [n, 2n)
         // of one buffer), then the elementwise swiglu combine.
@@ -3852,7 +3973,14 @@ void qwen_forward_rows(
                     void*gate_up_args[]={const_cast<std::uint64_t*>(&gpu_gate_table),const_cast<std::uint64_t*>(&gpu_up_table),const_cast<std::uint64_t*>(&gpu_count_table),const_cast<std::uint64_t*>(&normalized),const_cast<std::uint64_t*>(&gpu_activated),const_cast<int*>(&hidden_size),const_cast<int*>(&intermediate),const_cast<int*>(&top_k),&rows,const_cast<std::uint64_t*>(&gpu_gate_scale_table),const_cast<std::uint64_t*>(&gpu_up_scale_table)};
                     const auto gate_type=runtime.model->tensors[layer.expert_tensors[0]].type;
                     const auto up_type=runtime.model->tensors[layer.expert_tensors[1]].type;
-                    if(const char*q8_swiglu=qwen_q8_grouped_swiglu_kernel(gate_type,up_type,hidden_size)){
+                    const auto down_type=runtime.model->tensors[layer.expert_tensors[2]].type;
+                    // NVFP4 has a Q8 pair of its own, the one the decode step
+                    // runs: it takes the role-scale tables (two more arguments
+                    // here, which the K-quant kernels do not read).
+                    const bool nvfp4_q8=qwen_nvfp4_q8_experts(
+                        gate_type,up_type,down_type,hidden_size,intermediate);
+                    if(const char*q8_swiglu=nvfp4_q8?"nvfp4_q8_grouped_swiglu"
+                           :qwen_q8_grouped_swiglu_kernel(gate_type,up_type,hidden_size)){
                         // Every row's `normalized` in the rows Q8 scratch, kept as
                         // the memo so a later projection of it reuses the blocks.
                         int width=hidden_size,scale_stride=(hidden_size/32)*2;
@@ -3868,13 +3996,15 @@ void qwen_forward_rows(
                             &small_q8,&small_q8_scales,const_cast<std::uint64_t*>(&gpu_activated),
                             const_cast<int*>(&hidden_size),const_cast<int*>(&intermediate),
                             &no_experts,const_cast<std::uint64_t*>(&gpu_count_table),
-                            const_cast<int*>(&top_k),&rows,&scale_stride};
+                            const_cast<int*>(&top_k),&rows,&scale_stride,
+                            const_cast<std::uint64_t*>(&gpu_gate_scale_table),
+                            const_cast<std::uint64_t*>(&gpu_up_scale_table)};
                         launch(q8_swiglu,intermediate,rows*top_k,qwen_q8_grouped_block(hidden_size),q8_args);
                     }else
                     launch(qwen_grouped_swiglu_name(gate_type,false,true).c_str(),intermediate,rows*top_k,256,gate_up_args);
-                    const auto down_type=runtime.model->tensors[layer.expert_tensors[2]].type;
                     void*down_args[]={const_cast<std::uint64_t*>(&gpu_down_table),const_cast<std::uint64_t*>(&gpu_activated),const_cast<std::uint64_t*>(&fourth),const_cast<std::uint64_t*>(&gpu_weight_table),const_cast<std::uint64_t*>(&gpu_count_table),const_cast<int*>(&intermediate),const_cast<int*>(&hidden_size),const_cast<int*>(&top_k),&rows};
-                    if(const char*q8_down=qwen_q8_grouped_down_kernel(down_type,intermediate)){
+                    if(const char*q8_down=nvfp4_q8?"nvfp4_q8_grouped_down_tile"
+                           :qwen_q8_grouped_down_kernel(down_type,intermediate)){
                         std::uint64_t q8=workspace_layout.expert_q8.address(rows_workspace);
                         std::uint64_t q8_scales=workspace_layout.expert_q8_scales.address(rows_workspace);
                         std::uint64_t input=gpu_activated;
@@ -3886,7 +4016,9 @@ void qwen_forward_rows(
                             const_cast<std::uint64_t*>(&fourth),const_cast<std::uint64_t*>(&gpu_weight_table),
                             const_cast<std::uint64_t*>(&gpu_count_table),const_cast<int*>(&intermediate),
                             const_cast<int*>(&hidden_size),const_cast<int*>(&top_k),&no_experts,&scale_stride};
-                        launch(q8_down,hidden_size,rows,qwen_q8_grouped_block(intermediate),q8_down_args);
+                        launch(q8_down,nvfp4_q8?hidden_size/kNvfp4DownTileRows:hidden_size,rows,
+                               nvfp4_q8?qwen_nvfp4_down_block(intermediate,top_k)
+                                       :qwen_q8_grouped_block(intermediate),q8_down_args);
                     }else
                     launch(qwen_grouped_accumulate_rows_name(down_type).c_str(),hidden_size,rows,256,down_args);
                 }
@@ -4535,6 +4667,139 @@ void qwen_forward_rows(
         else add_rows(residual,shexp_out);
         std::swap(span.hidden,span.residual);
     };
+    // The routed experts of a doorbell verify layer, behind queue_core: the
+    // hits on the GPU and the wait for the CPU's misses, both summed onto the
+    // shared expert's output as the decode step does, then the layer's join.
+    // The norm of the boundary after a layer, when nothing but that boundary
+    // reads the streams in between: the next layer's, or the head's.
+    auto following_norm=[&](std::uint32_t layer_number)->std::uint64_t{
+        if(layer_number+1>=runtime.layers.size())
+            return runtime.device_tensors[runtime.output_hc_norm];
+        const auto&next=runtime.layers[layer_number+1];
+        return next.ple_conv==std::numeric_limits<std::uint64_t>::max()
+            ?runtime.device_tensors[next.static_tensors.at(0)]:0;
+    };
+    auto bell_experts=[&](RowsSpan&span,const QwenLayerPlan&layer,std::uint64_t next_norm){
+        install_span(span);
+        QwenDoorbellHits hits(runtime.doorbell.hits);
+        const auto kernels=qwen_doorbell_kernels(runtime,layer,hidden_size,intermediate);
+        const bool scaled=kernels.scaled&&runtime.doorbell.role_scales;
+        int input_size=hidden_size,output_size=intermediate,routes=top_k,no_experts=0;
+        int input_stride=(hidden_size/32)*2,expert_stride=(intermediate/32)*2;
+        std::uint64_t input=normalized,activated=gpu_activated,output=shexp_out;
+        if(q8_cached_input!=normalized||q8_cached_width!=hidden_size){
+            void*quant_args[]={&input,&small_q8,&small_q8_scales,&input_size,&input_stride};
+            launch("quantize_q8_blocks_rows",(hidden_size+255)/256,
+                   static_cast<std::uint32_t>(rows),256,quant_args);
+        }
+        q8_cached_input=0;q8_cached_width=0;
+        std::uint64_t gate_scales=scaled?hits.gate_scales:0,up_scales=scaled?hits.up_scales:0;
+        void*swiglu_args[]={&hits.gate_ptrs,&hits.up_ptrs,&small_q8,&small_q8_scales,&activated,
+            &input_size,&output_size,&no_experts,&hits.count,&routes,&rows,&input_stride,
+            &gate_scales,&up_scales};
+        launch(kernels.swiglu,intermediate,rows*top_k,qwen_q8_grouped_block(hidden_size),swiglu_args);
+        std::uint64_t q8=workspace_layout.expert_q8.address(rows_workspace);
+        std::uint64_t q8_scales=workspace_layout.expert_q8_scales.address(rows_workspace);
+        void*rows_args[]={&activated,&q8,&q8_scales,&output_size,&expert_stride};
+        launch("quantize_q8_blocks_rows",(intermediate+255)/256,
+               static_cast<std::uint32_t>(rows*top_k),256,rows_args);
+        void*down_args[]={&hits.down_ptrs,&q8,&q8_scales,&output,&hits.weights,&hits.count,
+            &output_size,&input_size,&routes,&no_experts,&expert_stride};
+        launch(kernels.down,kernels.scaled?hidden_size/kNvfp4DownTileRows:hidden_size,rows,
+               kernels.scaled?qwen_nvfp4_down_block(intermediate,top_k)
+                             :qwen_q8_grouped_block(intermediate),down_args);
+        std::uint64_t flag=runtime.doorbell.device+64;
+        std::uint64_t values=runtime.doorbell.device+runtime.doorbell.output_offset;
+        int count=rows*hidden_size;
+        void*wait_args[]={&flag,&hits.seq,&values,&output,&count};
+        launch("qwen_doorbell_wait_add",1,1,1024,wait_args);
+        hc_post_rows(shexp_out,next_norm);
+    };
+    // One layer of a doorbell verify pass. Everything from the last position-
+    // dependent launch on is one graph per slot, row count and fold capture,
+    // and an attention layer's projections are another; its mixer and the
+    // n-gram block are enqueued each time. A launch outside a graph costs the
+    // GPU 2 us of idle, and some 25 more every tenth one (WDDM).
+    auto bell_layer=[&](RowsSpan&span,std::uint32_t layer_number){
+        auto&layer=runtime.layers[layer_number];
+        const bool attention=layer.attention;
+        static const bool graphs_enabled=[]{
+            const char*setting=std::getenv("FLYWEIGHT_DOORBELL_GRAPH");
+            return !setting||setting[0]!='0';
+        }();
+        if(layer.ple_conv!=std::numeric_limits<std::uint64_t>::max()){
+            install_span(span);
+            ple_rows(layer);
+        }
+        core_ple=false;
+        const std::size_t index=
+            (static_cast<std::size_t>(runtime.active_sequence)*QwenDoorbellState::kMaxRows+
+             static_cast<std::size_t>(span.count-1))*2+(runtime.mtp_fold_capture?1:0);
+        auto replay=[&](std::vector<std::uint64_t>&graphs,
+                        std::vector<std::uint8_t>&attempted,auto&&enqueue){
+            if(!graphs_enabled||!runtime.cuda_graphs){enqueue();return;}
+            if(graphs.size()<=index){
+                graphs.resize(index+1,0);
+                attempted.resize(index+1,0);
+            }
+            auto&graph=graphs[index];
+            if(!graph&&!attempted[index]){
+                attempted[index]=1;
+                if(flyweight_gpu_graph_begin(runtime.graph_stream)==0){
+                    // Every enqueue of the rows path names runtime.stream.
+                    const auto live=std::exchange(runtime.stream,runtime.graph_stream);
+                    bool enqueued=true;
+                    try{enqueue();}catch(...){enqueued=false;}
+                    runtime.stream=live;
+                    std::uint64_t captured=0;
+                    const int status=flyweight_gpu_graph_end(runtime.graph_stream,&captured);
+                    if(enqueued&&status==0){graph=captured;++runtime.cuda_graph_builds;}
+                    else{
+                        if(status==0&&captured)flyweight_gpu_graph_destroy(captured);
+                        ++runtime.cuda_graph_fallbacks;
+                    }
+                }else ++runtime.cuda_graph_fallbacks;
+            }
+            if(graph){
+                if(flyweight_gpu_graph_launch(graph,runtime.stream)==0){
+                    ++runtime.cuda_graph_replays;
+                    return;
+                }
+                flyweight_gpu_graph_destroy(graph);
+                graph=0;
+                ++runtime.cuda_graph_fallbacks;
+            }
+            enqueue();
+        };
+        if(attention){
+            core_part=CorePart::head;
+            const auto prenormed=hc_prenormed;
+            replay(layer.verify_head_graphs,layer.verify_head_attempted,[&]{
+                hc_prenormed=prenormed;
+                queue_core(span,layer_number);
+            });
+            hc_prenormed=0;
+            core_part=CorePart::mixer;
+            queue_core(span,layer_number);
+        }
+        core_part=attention?CorePart::tail:CorePart::all;
+        const auto next_norm=following_norm(layer_number);
+        // A replay runs none of the code that tracks the prepared norm.
+        const auto prenormed=hc_prenormed;
+        replay(layer.verify_graphs,layer.verify_attempted,[&]{
+            hc_prenormed=prenormed;
+            queue_core(span,layer_number);
+            bell_experts(span,layer,next_norm);
+        });
+        hc_prenormed=hc_fused?next_norm:0;
+        qwen_doorbell_post(runtime,layer,layer_number,rows);
+        // WDDM holds launches until something submits them; see the decode
+        // step.
+        if(flyweight_gpu_wddm())(void)flyweight_gpu_stream_query(runtime.stream);
+        core_part=CorePart::all;
+        core_ple=true;
+        std::swap(span.hidden,span.residual);
+    };
     // The phase driver. Serial: one full-range span through core -> cpu ->
     // combine per layer, exactly the order the loop always ran. Pipelined:
     // two halves interleave so the GPU always holds one half-layer of queued
@@ -4672,6 +4937,10 @@ void qwen_forward_rows(
             queue_combine(whole);
             whole.addressing=RowsSpan::Addressing::absolute;
         }
+    }else if(bell_rows){
+        qwen_doorbell_begin_token(runtime,top_k,hidden_size);
+        for(std::uint32_t layer_number=0;layer_number<runtime.layers.size();++layer_number)
+            bell_layer(whole,layer_number);
     }else for(std::uint32_t layer_number=0;layer_number<runtime.layers.size();++layer_number){
         if(!queue_core(whole,layer_number))continue;
         cpu_phase(whole,layer_number);
@@ -4744,7 +5013,15 @@ void qwen_forward_rows(
             }
         }
         auto*packed=reinterpret_cast<std::uint64_t*>(staging);
-        if(flyweight_gpu_download(packed,winners,rows*sizeof(std::uint64_t),runtime.stream)!=0||flyweight_gpu_stream_sync(runtime.stream)!=0)throw std::runtime_error("native Qwen rows forward output transfer failed");
+        if(flyweight_gpu_download(packed,winners,rows*sizeof(std::uint64_t),runtime.stream)!=0)throw std::runtime_error("native Qwen rows forward output transfer failed");
+        if(bell_rows){
+            // As the decode step: the previous token's routes settle, and
+            // their admissions go out, while the GPU works through this pass.
+            if(flyweight_gpu_wddm())(void)flyweight_gpu_stream_query(runtime.stream);
+            qwen_doorbell_settle(runtime,expert_policy);
+        }
+        if(flyweight_gpu_stream_sync(runtime.stream)!=0)throw std::runtime_error("native Qwen rows forward output transfer failed");
+        if(bell_rows)qwen_doorbell_end_token(runtime);
         if(verify_moe_profile){
             auto&vp=qwen_verify_moe_profile();
             for(std::size_t l=0;l<vp.recorded.size();++l){
@@ -4766,13 +5043,144 @@ void qwen_forward_rows(
     const std::uint64_t handover_base=runtime.qwen4exp?hc_streams_base:hidden;
     const int handover_width=
         runtime.qwen4exp?static_cast<int>(hc_wide_size):hidden_size;
+    // qwen4exp's draft K/V for the prompt, batched: row r pairs token r with
+    // the streams row r-1 left behind, which are still in `streams`. Every
+    // other region is free by now and serves as scratch. Same arithmetic as
+    // qwen4exp_mtp_append_pair, which took some thirty launches per token.
+    auto append_draft_rows=[&]{
+        const auto&layer=runtime.mtp_layer_plan;
+        const auto wide=hc_wide_size;
+        // The concatenated pairs are two stream rows wide, and each batch
+        // keeps two stream buffers in one region.
+        const int batch=static_cast<int>(
+            workspace_layout.hc_wide.size/(2*wide*sizeof(float)));
+        if(batch<1)throw std::runtime_error("native qwen4exp MTP prompt scratch is too small");
+        const int kv_heads=static_cast<int>(runtime.model->config.attention_kv_heads);
+        const int head_dim=static_cast<int>(
+            runtime.model->tensors[layer.static_tensors[2]].shape[1]/kv_heads);
+        int kv_size=kv_heads*head_dim;
+        const int rotary=std::min(static_cast<int>(
+            runtime.model->config.rotary_dimension
+                ?runtime.model->config.rotary_dimension:head_dim),head_dim);
+        const float theta=runtime.model->config.rope_freq_base
+            ?runtime.model->config.rope_freq_base:1000000.0f;
+        const bool rope_rows=runtime.image_spans.empty()||
+            !runtime.model->config.has_rope_sections();
+        const auto target_hidden=runtime.state+runtime.mtp_target_hidden_offset;
+        const auto embedded=workspace_layout.hidden.address(rows_workspace);
+        const auto normed_embedding=workspace_layout.residual.address(rows_workspace);
+        const auto normed_streams=hc_normed_base;
+        const auto concatenated=hc_wide_base;
+        const auto fused=hc_normed_base+static_cast<std::uint64_t>(batch)*wide*sizeof(float);
+        const auto group_normed=hc_wide_base;
+        const auto mixed=hc_wide_base+static_cast<std::uint64_t>(batch)*wide*sizeof(float);
+        auto block_input=workspace_layout.normalized.address(rows_workspace);
+        auto keys=workspace_layout.second.address(rows_workspace);
+        auto values=workspace_layout.third.address(rows_workspace);
+        auto rotated=workspace_layout.first.address(rows_workspace);
+        small_q8=workspace_layout.rows_q8.address(rows_workspace);
+        small_q8_scales=workspace_layout.rows_q8_scales.address(rows_workspace);
+        const auto norm=[&](std::uint64_t input,std::uint64_t weights,
+                            std::uint64_t output,int count,int width){
+            int one_centered=0;
+            void*args[]={&input,&weights,&output,&count,&width,
+                         const_cast<float*>(&epsilon),&one_centered};
+            launch("rms_norm_rows",count,1,256,args);
+        };
+        const auto project=[&](std::size_t index,std::uint64_t input,
+                               std::uint64_t output,int count,int input_size,int output_size){
+            rows=count;q8_cached_input=0;q8_cached_width=0;
+            dense_rows(index,input,output,input_size,output_size);
+        };
+        // The first token of a conversation has no hidden before it.
+        for(int begin=had_mtp_target_hidden?0:1;begin<total_rows;){
+            int count=std::min(batch,total_rows-begin);
+            auto index=embedding_index+static_cast<std::uint64_t>(begin)*sizeof(std::uint32_t);
+            void*gather_args[]={const_cast<std::uint64_t*>(&embedding),&index,
+                const_cast<std::uint64_t*>(&embedded),&count,const_cast<int*>(&hidden_size)};
+            launch(qwen_embedding_kernel(qwen_device_type(runtime,runtime.token_embeddings),true),
+                   (hidden_size+255)/256,count,256,gather_args);
+            norm(embedded,runtime.device_tensors[runtime.mtp_special_tensors[1]],
+                 normed_embedding,count,hidden_size);
+            // The hand-over of the chunk before this one leads row 0.
+            const auto hidden_norm=runtime.device_tensors[runtime.mtp_special_tensors[2]];
+            const int lead=begin?0:1;
+            if(lead)norm(target_hidden,hidden_norm,normed_streams,1,static_cast<int>(wide));
+            if(count>lead)
+                norm(hc_streams_base+static_cast<std::uint64_t>(begin+lead-1)*wide*sizeof(float),
+                     hidden_norm,normed_streams+static_cast<std::uint64_t>(lead)*wide*sizeof(float),
+                     count-lead,static_cast<int>(wide));
+            void*concat_args[]={const_cast<std::uint64_t*>(&normed_embedding),
+                const_cast<std::uint64_t*>(&normed_streams),
+                const_cast<std::uint64_t*>(&concatenated),
+                const_cast<int*>(&hc_count),const_cast<int*>(&hidden_size)};
+            launch("qwen4_mtp_concat_rows",
+                   (static_cast<std::uint32_t>(2*wide)+255)/256,count,256,concat_args);
+            // One projection row per stream, so the output is a stream row.
+            project(runtime.mtp_special_tensors[0],concatenated,fused,
+                    count*hc_count,2*hidden_size,hidden_size);
+            // hc_pre_rows without its inject, on the batch's own buffers.
+            auto group_weights=runtime.device_tensors[layer.static_tensors[0]];
+            void*group_args[]={const_cast<std::uint64_t*>(&fused),&group_weights,
+                const_cast<std::uint64_t*>(&group_normed),const_cast<int*>(&hc_count),
+                const_cast<int*>(&hidden_size),const_cast<float*>(&epsilon)};
+            launch("qwen4_group_rms_rows",hc_count,count,256,group_args);
+            project(layer.hc_attn_down,group_normed,hc_low_base,count,
+                    static_cast<int>(wide),hc_low_rank);
+            float divisor=static_cast<float>(hc_count);
+            int silu_count=count*hc_low_rank;
+            void*silu_args[]={const_cast<std::uint64_t*>(&hc_low_base),&silu_count,&divisor};
+            launch("qwen4_silu_scale",
+                   (static_cast<std::uint32_t>(silu_count)+255)/256,1,256,silu_args);
+            project(layer.hc_attn_up,hc_low_base,mixed,count,hc_low_rank,
+                    static_cast<int>(wide));
+            void*mix_args[]={const_cast<std::uint64_t*>(&group_normed),
+                const_cast<std::uint64_t*>(&mixed),&block_input,
+                const_cast<int*>(&hc_count),const_cast<int*>(&hidden_size)};
+            launch("qwen4_hc_mix_rows",
+                   (static_cast<std::uint32_t>(hidden_size)+255)/256,count,256,mix_args);
+            project(layer.static_tensors[2],block_input,keys,count,hidden_size,kv_size);
+            project(layer.static_tensors[3],block_input,values,count,hidden_size,kv_size);
+            auto key_norm=runtime.device_tensors[layer.static_tensors[6]];
+            for(int row=0;row<count;row+=rope_rows?count:1){
+                const int span=rope_rows?count:1;
+                const auto offset=static_cast<std::uint64_t>(row)*kv_size*sizeof(float);
+                auto key=keys+offset,turned=rotated+offset;
+                auto rope=qwen_rope_args(runtime,runtime.image_spans,
+                    runtime.mtp_cache_tokens+static_cast<std::uint64_t>(row));
+                void*key_args[]={&key,&key_norm,&turned,const_cast<int*>(&kv_heads),
+                    const_cast<int*>(&head_dim),const_cast<int*>(&rotary),&rope.t,
+                    const_cast<float*>(&theta),const_cast<float*>(&epsilon),
+                    QWEN_MROPE_TAIL(rope),&kv_size,&kv_size};
+                launch("qwen_attention_key_mrope_rows",kv_heads,span,256,key_args);
+            }
+            auto cache_keys=runtime.state+layer.state_first;
+            auto cache_values=runtime.state+layer.state_second;
+            int position=static_cast<int>(runtime.mtp_cache_tokens);
+            int capacity=static_cast<int>(runtime.options.context_limit);
+            void*key_store_args[]={&rotated,&cache_keys,const_cast<int*>(&kv_heads),
+                const_cast<int*>(&head_dim),&position,&capacity,&kv_size};
+            launch((std::string(kv_store_kernel(runtime.options.cache_type_k,true))+"_rows").c_str(),
+                   kv_heads,count,256,key_store_args);
+            void*value_store_args[]={&values,&cache_values,const_cast<int*>(&kv_heads),
+                const_cast<int*>(&head_dim),&position,&capacity,&kv_size};
+            launch((std::string(kv_store_kernel(runtime.options.cache_type_v,false))+"_rows").c_str(),
+                   kv_heads,count,256,value_store_args);
+            runtime.mtp_cache_tokens+=static_cast<std::uint64_t>(count);
+            begin+=count;
+        }
+        rows=total_rows;q8_cached_input=0;q8_cached_width=0;
+    };
     if(preserve_mtp_prompt_hidden){
-        auto destination=mtp_prompt_hidden+
-            static_cast<std::uint64_t>(handover_width)*sizeof(float);
-        int elements=rows*handover_width;
-        void*copy_rows_args[]={const_cast<std::uint64_t*>(&handover_base),
-                               &destination,&elements};
-        launch("qwen_copy_vector",(elements+255)/256,1,256,copy_rows_args);
+        if(runtime.qwen4exp)append_draft_rows();
+        else{
+            auto destination=mtp_prompt_hidden+
+                static_cast<std::uint64_t>(handover_width)*sizeof(float);
+            int elements=rows*handover_width;
+            void*copy_rows_args[]={const_cast<std::uint64_t*>(&handover_base),
+                                   &destination,&elements};
+            launch("qwen_copy_vector",(elements+255)/256,1,256,copy_rows_args);
+        }
         auto last_hidden=handover_base+
             static_cast<std::uint64_t>(rows-1)*handover_width*sizeof(float);
         auto target_hidden=runtime.state+runtime.mtp_target_hidden_offset;
@@ -4826,18 +5234,12 @@ void qwen_prefill_rows(
              rows>static_cast<int>(runtime.prefill_stream_scratch_rows))
             ?QwenLendKind::wide:QwenLendKind::rows);
     qwen_forward_rows(runtime,tokens,rows,nullptr,nullptr);
-    if(runtime.options.mtp_drafts){
-        const auto preserved=runtime.prefill_lend_active
-            ?(runtime.prefill_lend_wide?runtime.wide_chunk_layout:runtime.prefill_workspace_layout)
-                .mtp_prompt_hidden.address(runtime.prefill_lend_base)
-            :runtime.rows_workspace_layout.mtp_prompt_hidden.address(runtime.workspace);
-        // The preserved rows are hand-over rows: the streams on qwen4exp. They
-        // used to be indexed at `hidden` stride, so every prompt pair's draft
-        // K/V was built from the wrong slice of a stream row -- the draft
-        // attended over a garbled prompt, which costs acceptance and nothing
-        // else, so nothing failed.
-        const int hidden=static_cast<int>(runtime.model->config.hidden_size)*
-            (runtime.qwen4exp?static_cast<int>(runtime.model->config.hyper_connection_count):1);
+    // qwen4exp built its pairs inside the forward (append_draft_rows).
+    if(runtime.options.mtp_drafts&&!runtime.qwen4exp){
+        // Only qwen4exp lends, so these rows sit in the base workspace.
+        const auto preserved=
+            runtime.rows_workspace_layout.mtp_prompt_hidden.address(runtime.workspace);
+        const int hidden=static_cast<int>(runtime.model->config.hidden_size);
         for(int row=had_mtp_target_hidden?0:1;row<rows;++row)
             qwen_mtp_append_pair(
                 runtime,tokens[row],preserved+

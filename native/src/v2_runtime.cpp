@@ -26,6 +26,7 @@
 #include "flyweight_v2_raon.hpp"
 #include "flyweight_v2_hf_quantize.hpp"
 #include "flyweight_v2_hf_cache.hpp"
+#include "flyweight_v2_mtp_gate.hpp"
 #include "flyweight_v2_workspace.hpp"
 #include "flyweight_v2_tool_grammar.hpp"
 #include "flyweight_v2_byte_alphabet.hpp"
@@ -474,6 +475,13 @@ struct QwenLayerPlan {
     // the routed experts and hc_post. Per slot, like delta_graphs.
     std::vector<std::uint64_t> doorbell_graphs;
     std::vector<std::uint8_t> doorbell_attempted;
+    // The same for a verify pass on the doorbell, one per slot, row count and
+    // fold capture (see bell_layer in qwen_forward_rows).
+    std::vector<std::uint64_t> verify_graphs;
+    std::vector<std::uint8_t> verify_attempted;
+    // An attention layer's projections, ahead of its position-dependent part.
+    std::vector<std::uint64_t> verify_head_graphs;
+    std::vector<std::uint8_t> verify_head_attempted;
     // The dense SwiGLU block, same treatment. Nothing in it depends on the
     // position or the token -- only fixed weights, fixed workspace slots and
     // fixed widths -- so one capture replays for the whole sequence.
@@ -1023,6 +1031,8 @@ struct QwenEngineTask {
 struct QwenDoorbellState {
     static constexpr std::uint64_t kNoKey = std::numeric_limits<std::uint64_t>::max();
     static constexpr int kMaxRoutes = 64;
+    // Rows of one verify pass; their routes share the kMaxRoutes entries.
+    static constexpr int kMaxRows = 8;
     // Mapped block: the GPU's sequence word, the host's flag word (each on
     // its own 64-byte line), then the published routes and expert input, and
     // the CPU's output.
@@ -1150,6 +1160,7 @@ struct FlyweightV2QwenRuntime {
     // the first PLE layer; this is the workspace they then upload to.
     bool ple_pending = false;
     std::uint64_t ple_pending_destination = 0;
+    int ple_pending_tokens = 1;
     FlyweightV2QwenRuntimeOptions options{};
     std::string gpu_layer_selection_str;
     flyweight::v2::ExpertExecutionMode expert_mode =
@@ -1531,17 +1542,9 @@ struct FlyweightV2QwenRuntime {
     std::uint64_t mtp_draft_nanoseconds = 0;
     std::uint64_t mtp_verify_nanoseconds = 0;
     std::uint64_t mtp_rollback_nanoseconds = 0;
-    // Adaptive drafting; see qwen_mtp_should_draft.
-    struct MtpGate {
-        bool prefer_mtp = false;      // the mode the long windows run
-        bool exploring = false;       // in the short window of the other mode
-        bool reported = false;        // a verdict has been logged
-        std::uint32_t skip_tokens = 0;  // untimed tokens left after a boundary
-        std::uint32_t units = 0;      // tokens or rounds run in this window
-        std::uint64_t window_nanoseconds = 0, window_tokens = 0;
-        std::uint64_t long_nanoseconds = 0, long_tokens = 0;
-        std::uint32_t decode_window = 0;  // backed-off long decode window
-    } mtp_gate;
+    // Adaptive drafting; see flyweight_v2_mtp_gate.hpp.
+    flyweight::v2::mtp_gate::Gate mtp_gate;
+    bool mtp_gate_reported = false;  // a verdict has been logged
     std::uint64_t mtp_target_hidden_offset = 0;
     std::uint64_t mtp_draft_hidden_offset = 0;
     std::uint64_t mtp_verified_hidden_offset = 0;
@@ -1579,6 +1582,11 @@ struct FlyweightV2QwenRuntime {
     // on first gated draft, freed with the device state.
     std::uint64_t mtp_draft_logits = 0;
     std::uint64_t mtp_draft_top = 0;
+    // The draft block's per-expert role scales on the device (gate, then
+    // up * down), for expert_tables_from_routes; 0 when it carries none. The
+    // host copy stays alive for the upload.
+    std::uint64_t mtp_role_scales = 0;
+    std::vector<float> mtp_role_scales_host;
     std::uint64_t decode_calls = 0;
     std::uint64_t decode_nanoseconds = 0;
     std::uint64_t route_wait_nanoseconds = 0;
@@ -1650,6 +1658,10 @@ struct FlyweightV2QwenRuntime {
     std::uint64_t prefill_snapshot_clock = 0;
     std::uint64_t stream = 0;
     std::uint64_t graph_stream = 0;
+    // Fixed launch sequences of the speculative rounds outside any layer (the
+    // state snapshot, its rollback), captured on first use and keyed by
+    // qwen_replay_key; 0 marks one that would not capture.
+    std::unordered_map<std::uint64_t, std::uint64_t> round_graphs;
     // The mmproj vision tower, uploaded at prepare when the model carries one.
     flyweight::v2::VisionTowerState vision_tower;
     std::uint64_t route_event = 0;
@@ -2784,6 +2796,9 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     runtime.mtp_draft_logits = 0;
     flyweight_gpu_free(runtime.mtp_draft_top);
     runtime.mtp_draft_top = 0;
+    flyweight_gpu_free(runtime.mtp_role_scales);
+    runtime.mtp_role_scales = 0;
+    runtime.mtp_role_scales_host.clear();
     flyweight_gpu_free(runtime.turbo_kv_stage);
     runtime.turbo_kv_stage = 0;
     runtime.turbo_kv_stage_bytes = 0;
@@ -2865,6 +2880,12 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
         for (auto& graph : layer.doorbell_graphs) flyweight_gpu_graph_destroy(graph);
         layer.doorbell_graphs.clear();
         layer.doorbell_attempted.clear();
+        for (auto& graph : layer.verify_graphs) flyweight_gpu_graph_destroy(graph);
+        layer.verify_graphs.clear();
+        layer.verify_attempted.clear();
+        for (auto& graph : layer.verify_head_graphs) flyweight_gpu_graph_destroy(graph);
+        layer.verify_head_graphs.clear();
+        layer.verify_head_attempted.clear();
         flyweight_gpu_graph_destroy(layer.dense_ffn_graph);
         layer.dense_ffn_graph = 0;
         layer.dense_ffn_graph_attempted = false;
@@ -2974,6 +2995,9 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     runtime.verify_admit_pending = false;
     flyweight_gpu_stream_destroy(runtime.prefetch_stream);
     runtime.prefetch_stream = 0;
+    for (const auto& entry : runtime.round_graphs)
+        if (entry.second) flyweight_gpu_graph_destroy(entry.second);
+    runtime.round_graphs.clear();
     flyweight_gpu_stream_destroy(runtime.graph_stream);
     runtime.graph_stream = 0;
     flyweight_gpu_stream_destroy(runtime.stream);
@@ -8254,7 +8278,7 @@ void qwen4_ple_finish(FlyweightV2QwenRuntime& runtime) {
     const auto& config = runtime.model->config;
     const auto& table = runtime.model->tensors[runtime.ple_table];
     const std::uint64_t row_width = config.per_layer_embedding_size;
-    const int head_count = static_cast<int>(
+    const int head_count = runtime.ple_pending_tokens * static_cast<int>(
         (config.ple_ngram_size - 1) * config.ple_heads_per_ngram);
     static thread_local std::vector<float> gathered;
     gathered.resize(static_cast<std::size_t>(head_count) * row_width);
@@ -8280,6 +8304,7 @@ void qwen4_ple_begin(
         reader->issue(rows, head_count);
         runtime.ple_pending = true;
         runtime.ple_pending_destination = destination;
+        runtime.ple_pending_tokens = 1;
         return;
     }
     const auto& table = runtime.model->tensors[runtime.ple_table];
@@ -8314,22 +8339,17 @@ void qwen4_stage_ple_embed(
 // tokens are all the hashes reach). Touches nothing in the runtime but the
 // reader it is handed, so the prefetch worker below can run it beside a
 // chunk's forward.
-static void qwen4_ple_gather_rows_host(
-    const FlyweightV2QwenRuntime& runtime, flyweight::v2::PleReader* reader,
-    const std::uint32_t* tokens, int count,
-    const std::vector<std::uint32_t>& history, std::vector<float>& gathered
+// The table rows a run of consecutive tokens reads, in token order.
+static std::vector<std::uint64_t> qwen4_ple_chunk_rows(
+    const FlyweightV2QwenRuntime& runtime, const std::uint32_t* tokens, int count,
+    const std::vector<std::uint32_t>& history
 ) {
     const auto& config = runtime.model->config;
     const std::uint64_t eos = config.ple_eos_token_id;
     const auto& multipliers = config.ple_multipliers;
     const std::uint32_t heads_per = config.ple_heads_per_ngram;
     const std::uint32_t head_count = (config.ple_ngram_size - 1) * heads_per;
-    const auto& table = runtime.model->tensors[runtime.ple_table];
-    const std::uint64_t row_width = config.per_layer_embedding_size;
-    const std::uint64_t row_bytes = qwen4_ple_row_bytes(table.type, row_width);
-    const auto* source = tensor_data(*runtime.model, table);
-    const std::uint64_t rows_total = table.shape[1];
-    gathered.resize(static_cast<std::size_t>(count) * head_count * row_width);
+    const std::uint64_t rows_total = runtime.model->tensors[runtime.ple_table].shape[1];
     auto back = [&](int position, int shift) -> std::uint64_t {
         // Token `shift` places before chunk position `position`, stopping at
         // the first eos (or the sequence start) on the way back.
@@ -8345,10 +8365,6 @@ static void qwen4_ple_gather_rows_host(
         }
         return value;
     };
-    // Every row of the chunk first, then the reads: through PleReader in
-    // tickets of kCapacity rows (16 reader threads keep that many in flight),
-    // or straight from the mapping without it. Through the mapping a 5.5K
-    // token prompt spent 3-9.5 s of its ~30 s here, one page fault per row.
     std::vector<std::uint64_t> rows(static_cast<std::size_t>(count) * head_count);
     for (int position = 0; position < count; ++position) {
         const std::uint64_t t0 = tokens[position];
@@ -8365,6 +8381,27 @@ static void qwen4_ple_gather_rows_host(
             rows[static_cast<std::size_t>(position) * head_count + head] = row;
         }
     }
+    return rows;
+}
+
+static void qwen4_ple_gather_rows_host(
+    const FlyweightV2QwenRuntime& runtime, flyweight::v2::PleReader* reader,
+    const std::uint32_t* tokens, int count,
+    const std::vector<std::uint32_t>& history, std::vector<float>& gathered
+) {
+    const auto& config = runtime.model->config;
+    const std::uint32_t head_count =
+        (config.ple_ngram_size - 1) * config.ple_heads_per_ngram;
+    const auto& table = runtime.model->tensors[runtime.ple_table];
+    const std::uint64_t row_width = config.per_layer_embedding_size;
+    const std::uint64_t row_bytes = qwen4_ple_row_bytes(table.type, row_width);
+    const auto* source = tensor_data(*runtime.model, table);
+    gathered.resize(static_cast<std::size_t>(count) * head_count * row_width);
+    // Every row of the chunk first, then the reads: through PleReader in
+    // tickets of kCapacity rows (16 reader threads keep that many in flight),
+    // or straight from the mapping without it. Through the mapping a 5.5K
+    // token prompt spent 3-9.5 s of its ~30 s here, one page fault per row.
+    const auto rows = qwen4_ple_chunk_rows(runtime, tokens, count, history);
     // A chunk's worth goes through the bulk read (FLYWEIGHT_PLE_BULK_THREADS,
     // default 48, 0 keeps the tickets): 14.7K tokens are 235K rows, 0.9 s by
     // ticket at 16 reads in flight.
@@ -8465,6 +8502,29 @@ static flyweight::v2::PleReader* qwen4_ple_prefetch_reader(
 // its tokens and its two-token tail are exactly this chunk's; anything else
 // (a cancelled prompt, another slot's chunk in between) gathers here as
 // before. FLYWEIGHT_PLE_PREFETCH=0 turns it off.
+// The rows twin of qwen4_ple_begin, for an MTP verify pass: issue the reads
+// and let qwen4_ple_finish collect them at the first PLE layer. False when the
+// rows have to be staged here and now: no direct reader, more of them than one
+// ticket carries, or a prompt prefetch to settle first.
+bool qwen4_ple_begin_rows(
+    FlyweightV2QwenRuntime& runtime, const std::uint32_t* tokens, int count,
+    std::uint64_t destination
+) {
+    if (runtime.ple_prefetch.worker.joinable()) return false;
+    auto* reader = qwen4_ple_reader(runtime);
+    if (!reader) return false;
+    qwen4_ple_finish(runtime);
+    const auto rows = qwen4_ple_chunk_rows(
+        runtime, tokens, count, runtime.processed_tokens);
+    if (rows.size() > static_cast<std::size_t>(flyweight::v2::PleReader::kCapacity))
+        return false;
+    reader->issue(rows.data(), static_cast<int>(rows.size()));
+    runtime.ple_pending = true;
+    runtime.ple_pending_destination = destination;
+    runtime.ple_pending_tokens = count;
+    return true;
+}
+
 void qwen4_stage_ple_embed_rows(
     FlyweightV2QwenRuntime& runtime, const std::uint32_t* tokens, int count,
     std::uint64_t destination
@@ -24949,6 +25009,29 @@ inline int kv_q8x_tile_tokens(
         tile*=2;
     }
 }
+// The same for `rows` consecutive rows in one launch
+// (kv_attention_gqa_q8x_rows_256_s8), the last of them over `tokens`
+// positions: the wave is shared, so each row gets its share of the tiles.
+inline int kv_q8x_rows_tile_tokens(
+    const FlyweightV2QwenRuntime& r,int tokens,int rows,int head_dim,int heads,int kv_heads
+){
+    if(rows<=0||!kv_q8x_tile_tokens(r,tokens,head_dim,heads,kv_heads)||
+       !flyweight_gpu_kernel_available("kv_attention_gqa_q8x_rows_256_s8")||
+       !flyweight_gpu_kernel_available("kv_attention_fused_merge_gate_rows256"))
+        return 0;
+    static const int sms=std::max(1,flyweight_gpu_multiprocessor_count());
+    const int blocks=std::max(1,sms*2/(kv_heads*rows));
+    int tile=std::max(64,((tokens+blocks-1)/blocks+15)/16*16);
+    const std::uint64_t stride=static_cast<std::uint64_t>(kv_fused_record_stride(256))*rows;
+    for(;;){
+        const std::uint64_t records=(static_cast<std::uint64_t>(tokens)+tile-1)/tile;
+        if(records<=512&&records*stride<=
+           static_cast<std::uint64_t>(r.options.context_limit))
+            return tile;
+        if(tile>=tokens)return 0;
+        tile*=2;
+    }
+}
 // A K/V pair of different types that the staging paths can still widen to f16
 // one side at a time: each side f16, q8_0 or turbo. Every other batched kernel
 // is instantiated for one cache type, so before this a mismatched pair (say
@@ -25532,6 +25615,99 @@ void qwen_mtp_dense_projection(
     throw std::runtime_error("native MTP dense projection failed");
 }
 
+// Keys of runtime.round_graphs, beside 1 + fold_rows * 16 + valid for a
+// rollback. The draft's and the append's first graphs read one of a few
+// hand-over slots, so each slot has its own.
+enum QwenRoundGraph : std::uint32_t {
+    kRoundSnapshot = 0,
+    kRoundRollback = 1,
+    kRoundDraftHead = 1024,
+    kRoundDraftTail = 1032,
+    kRoundAppendHead = 1040,
+};
+
+// Runs `enqueue` as one captured graph: a sequence of small launches costs
+// the host some 10 us each (WDDM), far more than the GPU needs for them.
+// `enqueue` must name runtime.stream for everything it queues, and queue the
+// same work every time for one `kind` and active sequence.
+extern "C++" {
+template <class Enqueue>
+static void qwen_replay_round_graph(
+    FlyweightV2QwenRuntime& runtime, std::uint32_t kind, const Enqueue& enqueue) {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("FLYWEIGHT_MTP_GRAPHS");
+        return !setting || setting[0] != '0';
+    }();
+    if (!enabled || !runtime.cuda_graphs || !runtime.graph_stream) {
+        enqueue();
+        return;
+    }
+    const auto key = (static_cast<std::uint64_t>(runtime.active_sequence) << 32) | kind;
+    auto entry = runtime.round_graphs.find(key);
+    if (entry == runtime.round_graphs.end()) {
+        std::uint64_t captured = 0;
+        if (flyweight_gpu_graph_begin(runtime.graph_stream) == 0) {
+            const auto live = std::exchange(runtime.stream, runtime.graph_stream);
+            bool enqueued = true;
+            try { enqueue(); } catch (...) { enqueued = false; }
+            runtime.stream = live;
+            const int status = flyweight_gpu_graph_end(runtime.graph_stream, &captured);
+            if (status != 0) captured = 0;
+            else if (!enqueued && captured) {
+                flyweight_gpu_graph_destroy(captured);
+                captured = 0;
+            }
+        }
+        if (captured) ++runtime.cuda_graph_builds;
+        else ++runtime.cuda_graph_fallbacks;
+        entry = runtime.round_graphs.emplace(key, captured).first;
+    }
+    if (entry->second) {
+        if (flyweight_gpu_graph_launch(entry->second, runtime.stream) == 0) {
+            ++runtime.cuda_graph_replays;
+            return;
+        }
+        flyweight_gpu_graph_destroy(entry->second);
+        entry->second = 0;
+        ++runtime.cuda_graph_fallbacks;
+    }
+    enqueue();
+}
+}
+
+// The grouped Q8 kernels a routed layer's experts run on the GPU.
+struct QwenDoorbellKernels { const char* swiglu; const char* down; bool scaled; };
+
+static QwenDoorbellKernels qwen_doorbell_kernels(
+    const FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
+    int hidden, int intermediate);
+
+// The draft experts' per-expert role scales on the GPU (gate at [expert], up
+// times down at [experts + expert]), built on the first draft.
+static void qwen4exp_mtp_role_scales(FlyweightV2QwenRuntime& runtime) {
+    const auto& layer = runtime.mtp_layer_plan;
+    const int experts = static_cast<int>(runtime.model->config.expert_count);
+    constexpr auto no_scale = std::numeric_limits<std::uint64_t>::max();
+    if (runtime.mtp_role_scales_host.empty() &&
+        (layer.expert_gate_scale != no_scale || layer.expert_up_scale != no_scale ||
+         layer.expert_down_scale != no_scale)) {
+        auto& scales = runtime.mtp_role_scales_host;
+        scales.resize(2 * static_cast<std::size_t>(experts));
+        for (int expert = 0; expert < experts; ++expert) {
+            scales[expert] =
+                qwen_expert_role_scale(runtime, layer.expert_gate_scale, expert);
+            scales[experts + expert] =
+                qwen_expert_role_scale(runtime, layer.expert_up_scale, expert) *
+                qwen_expert_role_scale(runtime, layer.expert_down_scale, expert);
+        }
+        const auto bytes = scales.size() * sizeof(float);
+        if (flyweight_gpu_alloc(bytes, &runtime.mtp_role_scales) != 0 ||
+            flyweight_gpu_upload(runtime.mtp_role_scales, scales.data(), bytes,
+                                 runtime.stream) != 0)
+            throw std::runtime_error("native qwen4exp MTP role scale upload failed");
+    }
+}
+
 // qwen4exp twin of qwen_mtp_append_pair: rebuild ONE draft-cache K/V entry from
 // a token and the target's streams. Only the key/value path is needed, so this
 // stops at the attention-boundary block input -- no inject gates, no MoE, no
@@ -25593,49 +25769,60 @@ void qwen4exp_mtp_append_pair(
                         const_cast<float*>(&epsilon), &one_centered};
         launch("rms_norm", 1, 1, args);
     };
-    rms_wide(embedding, runtime.device_tensors[runtime.mtp_special_tensors[1]],
-             normalized_embedding, hidden);
-    rms_wide(input_hidden, runtime.device_tensors[runtime.mtp_special_tensors[2]],
-             normalized_hidden, hc_wide_size);
-    for (int stream = 0; stream < hc_count; ++stream) {
-        const auto stream_hidden =
-            normalized_hidden + static_cast<std::uint64_t>(stream) * hidden * sizeof(float);
-        const auto stream_out =
-            hc_streams + static_cast<std::uint64_t>(stream) * hidden * sizeof(float);
-        void* concat_args[] = {const_cast<std::uint64_t*>(&normalized_embedding),
-                               const_cast<std::uint64_t*>(&stream_hidden),
-                               const_cast<std::uint64_t*>(&concatenated),
-                               const_cast<int*>(&hidden)};
-        launch("qwen_concat_pair", (hidden + 255) / 256, 1, concat_args);
-        qwen_mtp_dense_projection(runtime, runtime.mtp_special_tensors[0],
-                                  concatenated, stream_out, hidden * 2, hidden);
-    }
-    // Attention-boundary hc_pre, inject-less: only the block input is wanted.
-    {
-        auto norm_weights = runtime.device_tensors[layer.static_tensors[0]];
-        void* norm_args[] = {const_cast<std::uint64_t*>(&hc_streams), &norm_weights,
-                             const_cast<std::uint64_t*>(&hc_normed),
-                             const_cast<int*>(&hidden), const_cast<float*>(&epsilon)};
-        launch("qwen4_group_rms", hc_count, 1, norm_args);
-        qwen_mtp_dense_projection(runtime, layer.hc_attn_down, hc_normed, hc_low,
-                                  hc_wide_size, hc_low_rank);
-        float divisor = static_cast<float>(hc_count);
-        void* silu_args[] = {const_cast<std::uint64_t*>(&hc_low),
-                             const_cast<int*>(&hc_low_rank), &divisor};
-        launch("qwen4_silu_scale",
-               (static_cast<std::uint32_t>(hc_low_rank) + 255) / 256, 1, silu_args);
-        qwen_mtp_dense_projection(runtime, layer.hc_attn_up, hc_low, hc_wide,
-                                  hc_low_rank, hc_wide_size);
-        void* mix_args[] = {const_cast<std::uint64_t*>(&hc_normed),
-                            const_cast<std::uint64_t*>(&hc_wide),
-                            const_cast<std::uint64_t*>(&normalized),
-                            const_cast<int*>(&hc_count), const_cast<int*>(&hidden)};
-        launch("qwen4_hc_mix", (static_cast<std::uint32_t>(hidden) + 255) / 256, 1, mix_args);
-    }
-    qwen_mtp_dense_projection(runtime, layer.static_tensors[2], normalized,
-                              keys, hidden, kv_size);
-    qwen_mtp_dense_projection(runtime, layer.static_tensors[3], normalized,
-                              values, hidden, kv_size);
+    auto project = [&] {
+        rms_wide(embedding, runtime.device_tensors[runtime.mtp_special_tensors[1]],
+                 normalized_embedding, hidden);
+        rms_wide(input_hidden, runtime.device_tensors[runtime.mtp_special_tensors[2]],
+                 normalized_hidden, hc_wide_size);
+        for (int stream = 0; stream < hc_count; ++stream) {
+            const auto stream_hidden =
+                normalized_hidden + static_cast<std::uint64_t>(stream) * hidden * sizeof(float);
+            const auto stream_out =
+                hc_streams + static_cast<std::uint64_t>(stream) * hidden * sizeof(float);
+            void* concat_args[] = {const_cast<std::uint64_t*>(&normalized_embedding),
+                                   const_cast<std::uint64_t*>(&stream_hidden),
+                                   const_cast<std::uint64_t*>(&concatenated),
+                                   const_cast<int*>(&hidden)};
+            launch("qwen_concat_pair", (hidden + 255) / 256, 1, concat_args);
+            qwen_mtp_dense_projection(runtime, runtime.mtp_special_tensors[0],
+                                      concatenated, stream_out, hidden * 2, hidden);
+        }
+        // Attention-boundary hc_pre, inject-less: only the block input is wanted.
+        {
+            auto norm_weights = runtime.device_tensors[layer.static_tensors[0]];
+            void* norm_args[] = {const_cast<std::uint64_t*>(&hc_streams), &norm_weights,
+                                 const_cast<std::uint64_t*>(&hc_normed),
+                                 const_cast<int*>(&hidden), const_cast<float*>(&epsilon)};
+            launch("qwen4_group_rms", hc_count, 1, norm_args);
+            qwen_mtp_dense_projection(runtime, layer.hc_attn_down, hc_normed, hc_low,
+                                      hc_wide_size, hc_low_rank);
+            float divisor = static_cast<float>(hc_count);
+            void* silu_args[] = {const_cast<std::uint64_t*>(&hc_low),
+                                 const_cast<int*>(&hc_low_rank), &divisor};
+            launch("qwen4_silu_scale",
+                   (static_cast<std::uint32_t>(hc_low_rank) + 255) / 256, 1, silu_args);
+            qwen_mtp_dense_projection(runtime, layer.hc_attn_up, hc_low, hc_wide,
+                                      hc_low_rank, hc_wide_size);
+            void* mix_args[] = {const_cast<std::uint64_t*>(&hc_normed),
+                                const_cast<std::uint64_t*>(&hc_wide),
+                                const_cast<std::uint64_t*>(&normalized),
+                                const_cast<int*>(&hc_count), const_cast<int*>(&hidden)};
+            launch("qwen4_hc_mix", (static_cast<std::uint32_t>(hidden) + 255) / 256, 1, mix_args);
+        }
+        qwen_mtp_dense_projection(runtime, layer.static_tensors[2], normalized,
+                                  keys, hidden, kv_size);
+        qwen_mtp_dense_projection(runtime, layer.static_tensors[3], normalized,
+                                  values, hidden, kv_size);
+    };
+    // One graph per verified row the hand-over can come from.
+    const auto handover = runtime.state + runtime.mtp_verified_hidden_offset;
+    const auto row_bytes = static_cast<std::uint64_t>(hc_wide_size) * sizeof(float);
+    const auto row = input_hidden >= handover ? (input_hidden - handover) / row_bytes : 8;
+    if (row < 8 && input_hidden == handover + row * row_bytes)
+        qwen_replay_round_graph(
+            runtime, kRoundAppendHead + static_cast<std::uint32_t>(row), project);
+    else
+        project();
     const int rotary = std::min(
         static_cast<int>(config.rotary_dimension ? config.rotary_dimension : head_dim),
         static_cast<int>(head_dim));
@@ -25979,6 +26166,9 @@ std::uint32_t qwen4exp_mtp_draft(
     const auto draft_q8 = take(static_cast<std::uint64_t>(hidden_size));
     const auto draft_q8_scales =
         take((static_cast<std::uint64_t>(hidden_size) / 32 + 1) * sizeof(float));
+    const auto experts_q8 = take(static_cast<std::uint64_t>(top_k) * intermediate);
+    const auto experts_q8_scales =
+        take(static_cast<std::uint64_t>(top_k) * (intermediate / 32 + 1) * sizeof(float));
     const auto argmax_device = take(sizeof(std::uint64_t));
     const auto attention_scores = take(
         static_cast<std::uint64_t>(heads) * runtime.options.context_limit * sizeof(float));
@@ -26047,30 +26237,39 @@ std::uint32_t qwen4exp_mtp_draft(
                               const_cast<int*>(&hidden_size)};
     launch(qwen_embedding_kernel(qwen_device_type(runtime, runtime.token_embeddings), false),
            (hidden_size + 255) / 256, 1, embedding_args);
-    rms_wide(embedding, runtime.device_tensors[runtime.mtp_special_tensors[1]],
-             norm_embedding, hidden_size);
-    rms_wide(input_hidden, runtime.device_tensors[runtime.mtp_special_tensors[2]],
-             norm_hidden, hc_wide_size);
-    // eh_proj per stream, embedding half first and shared by every stream.
-    for (int stream = 0; stream < hc_count; ++stream) {
-        const auto stream_hidden =
-            norm_hidden + static_cast<std::uint64_t>(stream) * hidden_size * sizeof(float);
-        const auto stream_out =
-            hc_streams + static_cast<std::uint64_t>(stream) * hidden_size * sizeof(float);
-        void* concat_args[] = {const_cast<std::uint64_t*>(&norm_embedding),
-                               const_cast<std::uint64_t*>(&stream_hidden),
-                               const_cast<std::uint64_t*>(&concatenated),
-                               const_cast<int*>(&hidden_size)};
-        launch("qwen_concat_pair", (hidden_size + 255) / 256, 1, concat_args);
-        dense_index(runtime.mtp_special_tensors[0], concatenated, stream_out,
-                    hidden_size * 2, hidden_size);
-    }
+    auto project = [&] {
+        rms_wide(embedding, runtime.device_tensors[runtime.mtp_special_tensors[1]],
+                 norm_embedding, hidden_size);
+        rms_wide(input_hidden, runtime.device_tensors[runtime.mtp_special_tensors[2]],
+                 norm_hidden, hc_wide_size);
+        // eh_proj per stream, embedding half first and shared by every stream.
+        for (int stream = 0; stream < hc_count; ++stream) {
+            const auto stream_hidden =
+                norm_hidden + static_cast<std::uint64_t>(stream) * hidden_size * sizeof(float);
+            const auto stream_out =
+                hc_streams + static_cast<std::uint64_t>(stream) * hidden_size * sizeof(float);
+            void* concat_args[] = {const_cast<std::uint64_t*>(&norm_embedding),
+                                   const_cast<std::uint64_t*>(&stream_hidden),
+                                   const_cast<std::uint64_t*>(&concatenated),
+                                   const_cast<int*>(&hidden_size)};
+            launch("qwen_concat_pair", (hidden_size + 255) / 256, 1, concat_args);
+            dense_index(runtime.mtp_special_tensors[0], concatenated, stream_out,
+                        hidden_size * 2, hidden_size);
+        }
 
-    // --- attention (dense) -------------------------------------------------
-    hc_pre(tensor(0), layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject);
-    dense(1, normalized, first, hidden_size, q_size);
-    dense(2, normalized, second, hidden_size, kv_size);
-    dense(3, normalized, third, hidden_size, kv_size);
+        // --- attention (dense) -------------------------------------------------
+        hc_pre(tensor(0), layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject);
+        dense(1, normalized, first, hidden_size, q_size);
+        dense(2, normalized, second, hidden_size, kv_size);
+        dense(3, normalized, third, hidden_size, kv_size);
+    };
+    const auto target_hidden = runtime.state + runtime.mtp_target_hidden_offset;
+    const auto drafted_hidden = runtime.state + runtime.mtp_draft_hidden_offset;
+    if (input_hidden == target_hidden || input_hidden == drafted_hidden)
+        qwen_replay_round_graph(
+            runtime, kRoundDraftHead + (input_hidden == target_hidden ? 0 : 1), project);
+    else
+        project();
     const int rotary = std::min(
         static_cast<int>(config.rotary_dimension ? config.rotary_dimension : head_dim),
         static_cast<int>(head_dim));
@@ -26106,43 +26305,60 @@ std::uint32_t qwen4exp_mtp_draft(
     std::uint64_t attended = second;
     int tokens = position + 1;
     float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    void* score_args[] = {&queries, &cache_keys, const_cast<std::uint64_t*>(&attention_scores),
-                          const_cast<int*>(&heads), const_cast<int*>(&kv_heads),
-                          const_cast<int*>(&head_dim), &tokens, &capacity, &scale};
-    launch(kv_scores_kernel(runtime), heads, (tokens + 255) / 256, score_args);
-    void* value_args[] = {const_cast<std::uint64_t*>(&attention_scores), &cache_values,
-                          &attended, const_cast<int*>(&heads), const_cast<int*>(&kv_heads),
-                          const_cast<int*>(&head_dim), &tokens, &capacity};
-    launch(kv_values_kernel(runtime), heads, 1, value_args);
-    std::uint64_t gated = third;
-    int elements = heads * head_dim;
-    void* gate_args[] = {&attended, &gates, &gated, &elements};
-    launch("qwen_attention_gate", (elements + 255) / 256, 1, gate_args);
-    dense(4, gated, block_output, elements, hidden_size);
-    hc_post(block_output);
-
-    // --- MoE ---------------------------------------------------------------
-    hc_pre(tensor(7), layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject);
+    auto attention_launch = [&](const char* name, std::uint32_t gx, std::uint32_t gy,
+                                std::uint32_t block, void** args) {
+        if (flyweight_gpu_launch_named(name, gx, gy, block, 0, runtime.stream, args) != 0)
+            throw std::runtime_error(
+                std::string("native qwen4exp MTP CUDA kernel failed: ") + name);
+    };
+    // The decode step's dispatch; `first` is free, its roped key is stored.
+    qwen_decode_attention_full(runtime, attention_launch, queries, first, cache_keys,
+                               cache_values, attention_scores, attended, heads, kv_heads,
+                               head_dim, tokens, capacity, 0, scale);
+    // The rest needs neither the position nor the host, short of reading the
+    // result: one graph, when the routed experts are on the GPU. What it
+    // allocates has to exist before a capture.
     auto* staging = static_cast<std::uint8_t*>(runtime.host_staging);
-    dense(8, normalized, router_logits, hidden_size, experts);
-    if (flyweight_gpu_route_topk(router_logits, selected_device, route_weights,
-                               experts, top_k, runtime.stream) != 0)
-        throw std::runtime_error("native qwen4exp MTP routing failed");
-    auto shared_expert = [&] {
-        auto up_half = first + static_cast<std::uint64_t>(intermediate) * sizeof(float);
-        dense(9, normalized, first, hidden_size, intermediate);
-        dense(10, normalized, up_half, hidden_size, intermediate);
-        int count = intermediate;
-        void* silu_args[] = {const_cast<std::uint64_t*>(&first),
-                             const_cast<std::uint64_t*>(&second), &count};
-        launch("silu_mul", (static_cast<std::uint32_t>(count) + 255) / 256, 1, silu_args);
-        dense(11, second, third, intermediate, hidden_size);
-        auto shared_gate = tensor(12);
-        const auto sg_type = runtime.model->tensors[layer.static_tensors.at(12)].type;
-        void* shared_args[] = {const_cast<std::uint64_t*>(&normalized), &shared_gate,
-                               const_cast<std::uint64_t*>(&third),
-                               const_cast<int*>(&hidden_size)};
-        launch(sg_type == 30 ? "qwen_shared_scale_bf16" : "qwen_shared_scale", 1, 1, shared_args);
+    int vocabulary = static_cast<int>(config.vocabulary_size);
+    if (runtime.mtp_gpu_experts) qwen4exp_mtp_role_scales(runtime);
+    if (probability) {
+        if (!runtime.mtp_draft_logits &&
+            flyweight_gpu_alloc(static_cast<std::uint64_t>(vocabulary) * sizeof(float),
+                                &runtime.mtp_draft_logits) != 0)
+            throw std::runtime_error("native qwen4exp MTP draft logits allocation failed");
+        if (!runtime.mtp_draft_top &&
+            flyweight_gpu_alloc(2 * sizeof(std::uint32_t), &runtime.mtp_draft_top) != 0)
+            throw std::runtime_error("native qwen4exp MTP draft top allocation failed");
+    }
+    auto finish = [&] {
+        std::uint64_t gated = third;
+        int elements = heads * head_dim;
+        void* gate_args[] = {&attended, &gates, &gated, &elements};
+        launch("qwen_attention_gate", (elements + 255) / 256, 1, gate_args);
+        dense(4, gated, block_output, elements, hidden_size);
+        hc_post(block_output);
+
+        // --- MoE ---------------------------------------------------------------
+        hc_pre(tensor(7), layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject);
+        dense(8, normalized, router_logits, hidden_size, experts);
+        if (flyweight_gpu_route_topk(router_logits, selected_device, route_weights,
+                                   experts, top_k, runtime.stream) != 0)
+            throw std::runtime_error("native qwen4exp MTP routing failed");
+        auto shared_expert = [&] {
+            auto up_half = first + static_cast<std::uint64_t>(intermediate) * sizeof(float);
+            dense(9, normalized, first, hidden_size, intermediate);
+            dense(10, normalized, up_half, hidden_size, intermediate);
+            int count = intermediate;
+            void* silu_args[] = {const_cast<std::uint64_t*>(&first),
+                                 const_cast<std::uint64_t*>(&second), &count};
+            launch("silu_mul", (static_cast<std::uint32_t>(count) + 255) / 256, 1, silu_args);
+            dense(11, second, third, intermediate, hidden_size);
+            auto shared_gate = tensor(12);
+            const auto sg_type = runtime.model->tensors[layer.static_tensors.at(12)].type;
+            void* shared_args[] = {const_cast<std::uint64_t*>(&normalized), &shared_gate,
+                                   const_cast<std::uint64_t*>(&third),
+                                   const_cast<int*>(&hidden_size)};
+            launch(sg_type == 30 ? "qwen_shared_scale_bf16" : "qwen_shared_scale", 1, 1, shared_args);
     };
     if (runtime.mtp_gpu_experts) {
         // Resident experts: tables from the device routes, grouped SwiGLU,
@@ -26166,15 +26382,50 @@ std::uint32_t qwen4exp_mtp_draft(
         unsigned long long up_stride = up_t.size / experts;
         unsigned long long down_stride = down_t.size / experts;
         int count = top_k;
+        int expert_total = experts;
         void* table_args[] = {const_cast<std::uint64_t*>(&selected_device),
                               &gate_base, &up_base, &down_base,
                               &gate_stride, &up_stride, &down_stride,
                               &gate_table, &up_table, &down_table,
-                              &gate_scales, &up_scales, &count};
+                              &gate_scales, &up_scales, &count,
+                              &runtime.mtp_role_scales, &expert_total};
         if (flyweight_gpu_launch_named("expert_tables_from_routes", 1, 1, 32, 0,
                                        runtime.stream, table_args) != 0)
             throw std::runtime_error("native qwen4exp MTP expert tables failed");
         std::uint64_t activated_rows = activated;
+        const auto kernels = qwen_doorbell_kernels(runtime, layer, hidden_size, intermediate);
+        if (kernels.swiglu && kernels.down) {
+            // The Q8 pair the decode step runs on its cached experts.
+            std::uint64_t input = normalized, input_q8 = draft_q8,
+                          input_scales = draft_q8_scales, rows_q8 = experts_q8,
+                          rows_scales = experts_q8_scales, weights = route_weights,
+                          output = third, no_counts = 0;
+            int input_size = hidden_size, expert_size = intermediate, one_row = 1;
+            int input_stride = (hidden_size / 32) * 2, expert_stride = (intermediate / 32) * 2;
+            auto run = [&](const char* name, std::uint32_t gx, std::uint32_t gy,
+                           std::uint32_t block, void** args) {
+                if (flyweight_gpu_launch_named(name, gx, gy, block, 0, runtime.stream, args) != 0)
+                    throw std::runtime_error(
+                        std::string("native qwen4exp MTP expert kernel failed: ") + name);
+            };
+            void* input_args[] = {&input, &input_q8, &input_scales, &input_size, &input_stride};
+            run("quantize_q8_blocks_rows", (hidden_size + 255) / 256, 1, 256, input_args);
+            void* swiglu_args[] = {&gate_table, &up_table, &input_q8, &input_scales,
+                                   &activated_rows, &input_size, &expert_size, &count,
+                                   &no_counts, &count, &one_row, &input_stride,
+                                   &gate_scales, &up_scales};
+            run(kernels.swiglu, intermediate, top_k, qwen_q8_grouped_block(hidden_size),
+                swiglu_args);
+            void* rows_args[] = {&activated_rows, &rows_q8, &rows_scales, &expert_size,
+                                 &expert_stride};
+            run("quantize_q8_blocks_rows", (intermediate + 255) / 256, top_k, 256, rows_args);
+            void* down_args[] = {&down_table, &rows_q8, &rows_scales, &output, &weights,
+                                 &no_counts, &expert_size, &input_size, &count, &count,
+                                 &expert_stride};
+            run(kernels.down, kernels.scaled ? hidden_size / kNvfp4DownTileRows : hidden_size, 1,
+                kernels.scaled ? qwen_nvfp4_down_block(intermediate, top_k)
+                               : qwen_q8_grouped_block(intermediate), down_args);
+        } else {
         void* gate_up_args[] = {&gate_table, &up_table,
                                 const_cast<std::uint64_t*>(&normalized), &activated_rows,
                                 const_cast<int*>(&hidden_size),
@@ -26190,6 +26441,7 @@ std::uint32_t qwen4exp_mtp_draft(
                                            activated_rows, third, route_weights,
                                            intermediate, hidden_size, top_k) != 0)
             throw std::runtime_error("native qwen4exp MTP grouped down failed");
+        }
     } else {
     auto* selected_host = reinterpret_cast<std::int32_t*>(staging);
     const auto weights_offset = device_align(top_k * sizeof(std::int32_t));
@@ -26260,20 +26512,12 @@ std::uint32_t qwen4exp_mtp_draft(
         hc_pre(runtime.device_tensors[runtime.output_hc_norm],
                runtime.output_hc_down, runtime.output_hc_up,
                std::numeric_limits<std::uint64_t>::max());
-    int vocabulary = static_cast<int>(config.vocabulary_size);
     auto lm_head = runtime.device_tensors[runtime.lm_head];
     // The confidence gate needs the distribution, which the fused argmax head
     // never writes: project the full logits with the group-decode matvec the
     // temperature path uses, then reduce them to the argmax and its
     // probability in one pass.
     if (probability) {
-        if (!runtime.mtp_draft_logits &&
-            flyweight_gpu_alloc(static_cast<std::uint64_t>(vocabulary) * sizeof(float),
-                                &runtime.mtp_draft_logits) != 0)
-            throw std::runtime_error("native qwen4exp MTP draft logits allocation failed");
-        if (!runtime.mtp_draft_top &&
-            flyweight_gpu_alloc(2 * sizeof(std::uint32_t), &runtime.mtp_draft_top) != 0)
-            throw std::runtime_error("native qwen4exp MTP draft top allocation failed");
         // The sampler's projection order: the group-decode Q8 matvec where
         // the head's format has one, else the per-type float kernels.
         int projected = -1;
@@ -26307,15 +26551,7 @@ std::uint32_t qwen4exp_mtp_draft(
         if (flyweight_gpu_launch_named("qwen_logits_top_prob", 1, 1, 1024,
                                        0, runtime.stream, top_args) != 0)
             throw std::runtime_error("native qwen4exp MTP draft confidence failed");
-        auto* top = reinterpret_cast<std::uint32_t*>(staging);
-        if (flyweight_gpu_download(top, runtime.mtp_draft_top, 2 * sizeof(std::uint32_t),
-                                   runtime.stream) != 0
-            || flyweight_gpu_stream_sync(runtime.stream) != 0)
-            throw std::runtime_error("native qwen4exp MTP output synchronization failed");
-        std::memcpy(probability, &top[1], sizeof(float));
-        ++runtime.mtp_cache_tokens;
-        ++runtime.mtp_draft_tokens;
-        return top[0];
+        return;
     }
     if (flyweight_gpu_memset(argmax_device, 0, sizeof(std::uint64_t), runtime.stream) != 0)
         throw std::runtime_error("native qwen4exp MTP argmax reset failed");
@@ -26339,6 +26575,22 @@ std::uint32_t qwen4exp_mtp_draft(
                                const_cast<std::uint64_t*>(&argmax_device),
                                const_cast<int*>(&hidden_size), &vocabulary};
         launch(qwen_lm_head_argmax_kernel(runtime.lm_head_type), (vocabulary + 7) / 8, 1, argmax_args);
+    }
+    };
+    if (runtime.mtp_gpu_experts)
+        qwen_replay_round_graph(runtime, kRoundDraftTail + (probability ? 1 : 0), finish);
+    else
+        finish();
+    if (probability) {
+        auto* top = reinterpret_cast<std::uint32_t*>(staging);
+        if (flyweight_gpu_download(top, runtime.mtp_draft_top, 2 * sizeof(std::uint32_t),
+                                   runtime.stream) != 0
+            || flyweight_gpu_stream_sync(runtime.stream) != 0)
+            throw std::runtime_error("native qwen4exp MTP output synchronization failed");
+        std::memcpy(probability, &top[1], sizeof(float));
+        ++runtime.mtp_cache_tokens;
+        ++runtime.mtp_draft_tokens;
+        return top[0];
     }
     auto* packed_winner = reinterpret_cast<std::uint64_t*>(staging);
     if (flyweight_gpu_download(packed_winner, argmax_device, sizeof(*packed_winner),
@@ -27274,6 +27526,39 @@ struct QwenPrefillLend {
     QwenPrefillLend& operator=(const QwenPrefillLend&) = delete;
 };
 
+// The decode doorbell, for the verify passes in v2_mtp_verifier.inc; defined
+// with the decode step below.
+extern "C++" {
+// The device tables qwen_doorbell_publish compacts a layer's hits into, and
+// the grouped kernels read them from; and the GPU's sequence count.
+struct QwenDoorbellHits {
+    std::uint64_t gate_ptrs, up_ptrs, down_ptrs, weights, count, gate_scales, up_scales,
+        seq;
+    explicit QwenDoorbellHits(std::uint64_t base)
+        : gate_ptrs(base), up_ptrs(base + 512), down_ptrs(base + 1024),
+          weights(base + 1536), count(base + 1792), gate_scales(base + 2048),
+          up_scales(base + 2304), seq(base + 2560) {}
+};
+
+static bool qwen_doorbell_rows(
+    FlyweightV2QwenRuntime& runtime,
+    const flyweight::v2::ExpertExecutionPolicy& policy, int top_k, int rows);
+static void qwen_doorbell_begin_token(
+    FlyweightV2QwenRuntime& runtime, int top_k, int hidden);
+static void qwen_doorbell_post(
+    FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
+    std::uint32_t layer_number, int rows = 1);
+static void qwen_doorbell_settle(
+    FlyweightV2QwenRuntime& runtime,
+    const flyweight::v2::ExpertExecutionPolicy& policy);
+static void qwen_doorbell_end_token(FlyweightV2QwenRuntime& runtime);
+template <class Launch>
+static void qwen_doorbell_publish_layer(
+    FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
+    std::uint32_t layer_number, int top_k, int hidden, int intermediate, int experts,
+    std::uint64_t selected_device, std::uint64_t route_weights,
+    std::uint64_t normalized, Launch& launch, int rows = 1);
+}
 #include "v2_mtp_verifier.inc"
 #include "v2_raon_prefill.inc"
 #include "v2_vision.inc"
@@ -28364,6 +28649,7 @@ struct QwenCpuMoeWorker {
         const QwenLayerPlan* layer = nullptr;
         std::uint32_t layer_number = 0;
         std::uint32_t target = 0;
+        int rows = 1;
     };
     struct DoorbellResult {
         std::uint32_t layer_number = 0;
@@ -28488,48 +28774,58 @@ struct QwenCpuMoeWorker {
         if (ok) {
             const int top_k = doorbell_top_k;
             const auto result_index = index - doorbell_base;
-            std::array<std::int32_t, QwenDoorbellState::kMaxRoutes> selected{};
-            std::array<float, QwenDoorbellState::kMaxRoutes> cpu_weights{};
-            int count = 0;
             const int experts = static_cast<int>(runtime.model->config.expert_count);
             try {
                 DoorbellResult* result = result_index < doorbell_results.size()
                     ? &doorbell_results[result_index] : nullptr;
                 if (result) {
                     result->layer_number = job.layer_number;
-                    result->count = top_k;
+                    result->count = job.rows * top_k;
                 }
-                for (int rank = 0; rank < top_k; ++rank) {
-                    const int expert = ids[rank];
-                    const int slot = slots[rank];
-                    if (result) {
-                        result->ids[rank] = expert;
-                        result->slots[rank] = slot;
+                // A verify pass's rows run one after the other, each exactly
+                // as a decode step would: the same misses give the same bits
+                // whether a token was drafted or not.
+                for (int row = 0; row < job.rows; ++row) {
+                    std::array<std::int32_t, QwenDoorbellState::kMaxRoutes> selected{};
+                    std::array<float, QwenDoorbellState::kMaxRoutes> cpu_weights{};
+                    int count = 0;
+                    for (int rank = 0; rank < top_k; ++rank) {
+                        const int route = row * top_k + rank;
+                        const int expert = ids[route];
+                        const int slot = slots[route];
+                        if (result) {
+                            result->ids[route] = expert;
+                            result->slots[route] = slot;
+                        }
+                        if (expert < 0 || expert >= experts)
+                            throw std::runtime_error("native doorbell: the router selected an invalid expert");
+                        if (slot >= 0) continue;
+                        if (qwen_route_tail_skip() > 0 && rank >= qwen_route_tail_skip()) continue;
+                        selected[count] = expert;
+                        // qwen_cpu_moe applies the gate/up role scales itself; the
+                        // down scale rides in the weight, as in the host split.
+                        cpu_weights[count] = weights[route] *
+                            qwen_expert_role_scale(runtime, job.layer->expert_down_scale, expert);
+                        ++count;
                     }
-                    if (expert < 0 || expert >= experts)
-                        throw std::runtime_error("native doorbell: the router selected an invalid expert");
-                    if (slot >= 0) continue;
-                    if (qwen_route_tail_skip() > 0 && rank >= qwen_route_tail_skip()) continue;
-                    selected[count] = expert;
-                    // qwen_cpu_moe applies the gate/up role scales itself; the
-                    // down scale rides in the weight, as in the host split.
-                    cpu_weights[count] = weights[rank] *
-                        qwen_expert_role_scale(runtime, job.layer->expert_down_scale, expert);
-                    ++count;
+                    float* row_output = output + static_cast<std::size_t>(row) * hidden;
+                    if (count)
+                        qwen_cpu_moe(runtime, *job.layer, selected.data(), cpu_weights.data(),
+                                     count, input + static_cast<std::size_t>(row) * hidden,
+                                     doorbell_activated.data(), row_output);
+                    else
+                        std::memset(row_output, 0, static_cast<std::size_t>(hidden) * sizeof(float));
                 }
-                if (count) {
-                    qwen_cpu_moe(runtime, *job.layer, selected.data(), cpu_weights.data(),
-                                 count, input, doorbell_activated.data(), output);
-                    computed = true;
-                }
+                computed = true;
             } catch (...) {
                 record_error(std::current_exception());
                 computed = false;
             }
         }
-        // No misses, a failure or an abort all hand the GPU a zero sum: its
-        // wait has to end whatever happened here.
-        if (!computed) std::memset(output, 0, static_cast<std::size_t>(hidden) * sizeof(float));
+        // A failure or an abort hands the GPU a zero sum: its wait has to end
+        // whatever happened here.
+        if (!computed)
+            std::memset(output, 0, static_cast<std::size_t>(job.rows) * hidden * sizeof(float));
         std::atomic_thread_fence(std::memory_order_seq_cst);
         *flag = job.target;
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -29483,7 +29779,6 @@ static void qwen_run_hybrid_experts(
 // The doorbell's hit kernels for a layer: NVFP4's scaled pair, which takes
 // the role scales qwen_doorbell_publish compacts, or the K-quant/codebook
 // pair, which takes none. Null when the layer has neither.
-struct QwenDoorbellKernels { const char* swiglu; const char* down; bool scaled; };
 static QwenDoorbellKernels qwen_doorbell_kernels(
     const FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
     int hidden, int intermediate) {
@@ -29567,6 +29862,22 @@ static bool qwen_doorbell_token(
     return bell.layers_ok == 1;
 }
 
+// Whether a verify pass of `rows` rows runs on the doorbell: what a decode
+// step needs, and routes that fit the published block.
+// FLYWEIGHT_DOORBELL_VERIFY=0 keeps the host split for A/B.
+static bool qwen_doorbell_rows(
+    FlyweightV2QwenRuntime& runtime,
+    const flyweight::v2::ExpertExecutionPolicy& policy, int top_k, int rows) {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("FLYWEIGHT_DOORBELL_VERIFY");
+        return !setting || setting[0] != '0';
+    }();
+    return enabled && rows >= 1 && rows <= QwenDoorbellState::kMaxRows &&
+        rows * top_k <= QwenDoorbellState::kMaxRoutes &&
+        qwen_doorbell_token(runtime, policy, top_k) &&
+        flyweight_gpu_kernel_available("qwen_doorbell_publish_rows");
+}
+
 static void qwen_doorbell_touch(QwenDoorbellState& bell, std::int32_t index) {
     if (bell.dirty_mark[static_cast<std::size_t>(index)] == bell.dirty_generation) return;
     bell.dirty_mark[static_cast<std::size_t>(index)] = bell.dirty_generation;
@@ -29581,17 +29892,6 @@ static std::int64_t qwen_doorbell_index(
     if (layer >= runtime.layers.size() || expert >= experts) return -1;
     return static_cast<std::int64_t>(layer * experts + expert);
 }
-
-// The device tables qwen_doorbell_publish compacts a layer's hits into, and
-// the grouped kernels read them from; and the GPU's sequence count.
-struct QwenDoorbellHits {
-    std::uint64_t gate_ptrs, up_ptrs, down_ptrs, weights, count, gate_scales, up_scales,
-        seq;
-    explicit QwenDoorbellHits(std::uint64_t base)
-        : gate_ptrs(base), up_ptrs(base + 512), down_ptrs(base + 1024),
-          weights(base + 1536), count(base + 1792), gate_scales(base + 2048),
-          up_scales(base + 2304), seq(base + 2560) {}
-};
 
 // Allocates on first use, brings the device table in line with the cache's
 // slots, and readies the worker. Called before the token enqueues anything.
@@ -29609,9 +29909,10 @@ static void qwen_doorbell_begin_token(
     if (!bell.host) {
         bell.hidden = hidden;
         bell.input_offset = 1024;
-        bell.output_offset = (bell.input_offset +
-            static_cast<std::uint64_t>(hidden) * sizeof(float) + 255) / 256 * 256;
-        const auto bytes = bell.output_offset + static_cast<std::uint64_t>(hidden) * sizeof(float);
+        const auto vectors = static_cast<std::uint64_t>(QwenDoorbellState::kMaxRows) *
+            hidden * sizeof(float);
+        bell.output_offset = (bell.input_offset + vectors + 255) / 256 * 256;
+        const auto bytes = bell.output_offset + vectors;
         void* pointer = nullptr;
         if (flyweight_gpu_host_alloc_mapped(bytes, &pointer, &bell.device) != 0)
             throw std::runtime_error("native doorbell: mapped allocation failed");
@@ -29769,6 +30070,12 @@ static void qwen_doorbell_begin_token(
             for (auto& graph : layer.doorbell_graphs) flyweight_gpu_graph_destroy(graph);
             layer.doorbell_graphs.clear();
             layer.doorbell_attempted.clear();
+            for (auto& graph : layer.verify_graphs) flyweight_gpu_graph_destroy(graph);
+            layer.verify_graphs.clear();
+            layer.verify_attempted.clear();
+            for (auto& graph : layer.verify_head_graphs) flyweight_gpu_graph_destroy(graph);
+            layer.verify_head_graphs.clear();
+            layer.verify_head_attempted.clear();
         }
     }
     auto* worker = qwen_cpu_moe_worker(runtime);
@@ -29796,9 +30103,9 @@ static void qwen_doorbell_begin_token(
 // Hands the worker a layer whose publish is enqueued.
 static void qwen_doorbell_post(
     FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
-    std::uint32_t layer_number) {
+    std::uint32_t layer_number, int rows) {
     auto& bell = runtime.doorbell;
-    runtime.cpu_worker->post_doorbell({&layer, layer_number, ++bell.seq});
+    runtime.cpu_worker->post_doorbell({&layer, layer_number, ++bell.seq, rows});
     ++bell.layers;
 }
 
@@ -29812,7 +30119,7 @@ static void qwen_doorbell_publish_layer(
     FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
     std::uint32_t layer_number, int top_k, int hidden, int intermediate, int experts,
     std::uint64_t selected_device, std::uint64_t route_weights,
-    std::uint64_t normalized, Launch& launch) {
+    std::uint64_t normalized, Launch& launch, int rows) {
     auto& bell = runtime.doorbell;
     const auto& gate_tensor = runtime.model->tensors[layer.expert_tensors[0]];
     const auto& up_tensor = runtime.model->tensors[layer.expert_tensors[1]];
@@ -29835,8 +30142,10 @@ static void qwen_doorbell_publish_layer(
         &up_offset, &down_offset, &hits.gate_ptrs, &hits.up_ptrs, &hits.down_ptrs,
         &hits.weights, &hits.count, &host_ids, &host_weights, &host_slots, &host_input,
         &host_seq, &hits.seq, &top_k, &hidden, &experts, &role_scales, &hits.gate_scales,
-        &hits.up_scales};
-    launch("qwen_doorbell_publish", 1, 1, 256, publish_args);
+        &hits.up_scales, &rows};
+    // The one-row kernel reads no `rows`.
+    launch(rows > 1 ? "qwen_doorbell_publish_rows" : "qwen_doorbell_publish", 1, 1, 256,
+           publish_args);
 }
 
 // The rest of the routed layer: the hits on the GPU, then the wait for the
@@ -35107,10 +35416,12 @@ static void qwen_mtp_commit_true_cache(
     };
     if (flyweight_gpu_launch_named(
             "qwen_copy_vector", (hidden + 255) / 256, 1, 256, 0,
-            runtime.stream, final_copy_args) != 0 ||
-        flyweight_gpu_stream_sync(runtime.stream) != 0) {
+            runtime.stream, final_copy_args) != 0) {
         throw std::runtime_error("native MTP true-cache commit failed");
     }
+    // Nothing here is read back, so the next round's draft queues up behind
+    // it. WDDM holds launches until something submits them.
+    if (flyweight_gpu_wddm()) (void)flyweight_gpu_stream_query(runtime.stream);
 }
 
 // One MTP draft-and-verify round for the active sequence: draft `wanted` tokens
@@ -35220,6 +35531,10 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
     uint32_t draft_input=next_token;
     std::uint64_t draft_hidden=runtime.state+runtime.mtp_target_hidden_offset;
     const auto draft_started=std::chrono::steady_clock::now();
+    // The state a rejection goes back to. Nothing below touches it before the
+    // verify pass, so the copies go out first: the GPU makes them while the
+    // host is still enqueueing the first draft.
+    qwen_replay_round_graph(runtime,kRoundSnapshot,[&]{qwen_snapshot_delta_state(runtime,false);});
     if(preset_drafts){
         for(uint32_t index=0;index<wanted;++index)drafts[index]=preset_drafts[index];
         runtime.mtp_draft_tokens+=wanted;
@@ -35285,7 +35600,6 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
     runtime.mtp_fold_capture=fold_enabled&&runtime.mtp_delta_layers&&!ple_blocks_fold;
     runtime.mtp_fold_valid=fold_enabled&&!ple_blocks_fold;
     runtime.mtp_fold_rows=rows;
-    qwen_snapshot_delta_state(runtime,false);
     const auto batch_started=std::chrono::steady_clock::now();
     std::uint64_t batch_hidden=0;
     qwen_verify_target_rows(runtime,inputs.data(),static_cast<int>(rows),verified.data(),&batch_hidden);
@@ -35344,8 +35658,10 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
         // accepted tokens (a no-op for attention-only models) instead of
         // re-running the whole forward.
         const auto rollback_started=std::chrono::steady_clock::now();
-        qwen_snapshot_delta_state(runtime,true);
-        qwen_mtp_fold_delta_state(runtime,static_cast<int>(valid));
+        qwen_replay_round_graph(runtime,kRoundRollback+runtime.mtp_fold_rows*16+valid,[&]{
+            qwen_snapshot_delta_state(runtime,true);
+            qwen_mtp_fold_delta_state(runtime,static_cast<int>(valid));
+        });
         if(std::getenv("FLYWEIGHT_MTP_FOLD_CHECK"))
             qwen_mtp_fold_check(runtime,inputs.data(),valid);
         qwen_mtp_commit_true_cache(
@@ -35428,61 +35744,8 @@ static bool qwen_mtp_adaptive_enabled(){
     return !setting||setting[0]!='0';
 }
 
-// Adaptive drafting is a running A/B rather than a one-off trial. The
-// preferred mode runs in long windows; after each one the other mode runs a
-// short window, and the pair -- measured back to back, so in the same thermal
-// state, on the same stretch of content -- decides the next preference.
-//
-// What it replaced: a trial of 8 ordinary tokens against 4 rounds at the start
-// of the first request, kept for 2048 tokens behind a 1.25x bar. Served, that
-// was wrong in both directions. On the 27B (steady state 19.2 ms/token
-// speculative vs 24.5 ordinary) it measured 25.1 vs 24.3 and switched drafting
-// off; on the 35B-A3B it read an ordinary baseline of 18-20 ms/token against a
-// 12.5 steady state and kept drafting that ran 13% slower. Sixteen rounds were
-// no better: acceptance alone varies ~8% over that few, and a wrong verdict
-// then stood for two thousand tokens. The bar threw away the 1.09-1.18x
-// drafting gains at temperature 0.8.
-//
-// Both modes are timed the same way, sampling included (the engine stops the
-// ordinary decode timer after the sampler, as the round's timer does).
-// Window sizes are in rounds for drafting and tokens for ordinary decode; the
-// first units after a switch are not timed, because each mode inherits the
-// other's expert-cache state, and a request boundary drops the partial
-// window and skips the tokens right after the prefill (kQwenMtpBoundarySkip).
-// A short drafting window flatters an MoE: it runs on the expert cache
-// ordinary decode shaped, and only a long one lets the verify rows churn it
-// to drafting's real steady state (served on the 35B-A3B: 10-11.5 ms/token
-// over 16 rounds after ordinary decode, 14-16.7 over 128). So drafting is
-// taken up on a short win but has to hold through a long window to stay, and
-// every time it fails that -- or ordinary decode wins a probe outright --
-// ordinary decode's window doubles. A model drafting cannot help pays a
-// shrinking share of trial windows; one it helps resets the backoff by
-// surviving a long window.
-static constexpr std::uint32_t kQwenMtpLongRounds=128;
-static constexpr std::uint32_t kQwenMtpShortRounds=16;
-static constexpr std::uint32_t kQwenMtpLongDecodeMin=32;
-static constexpr std::uint32_t kQwenMtpLongDecodeMax=4096;
-static constexpr std::uint32_t kQwenMtpShortDecode=16;
-static constexpr std::uint32_t kQwenMtpUntimedRounds=1;
-static constexpr std::uint32_t kQwenMtpUntimedDecode=4;
-// The first tokens after a prefill run far slower than steady state (cold
-// expert residency for the new prompt, clocks); neither mode is timed there.
-static constexpr std::uint32_t kQwenMtpBoundarySkip=8;
-// Hysteresis: drafting has to win by this to be taken up, and is dropped only
-// once it is slower outright, so a verdict at the edge does not flap.
-static constexpr std::uint64_t kQwenMtpAdoptPercent=95;
-
-static bool qwen_mtp_gate_drafting(const FlyweightV2QwenRuntime&runtime){
-    const auto&gate=runtime.mtp_gate;
-    return gate.exploring?!gate.prefer_mtp:gate.prefer_mtp;
-}
-
 static void qwen_mtp_note_request_boundary(FlyweightV2QwenRuntime&runtime){
-    auto&gate=runtime.mtp_gate;
-    gate.skip_tokens=kQwenMtpBoundarySkip;
-    gate.units=0;
-    gate.window_nanoseconds=0;
-    gate.window_tokens=0;
+    runtime.mtp_gate.request_boundary();
 }
 
 static bool qwen_mtp_should_draft(const FlyweightV2QwenRuntime&runtime){
@@ -35491,70 +35754,27 @@ static bool qwen_mtp_should_draft(const FlyweightV2QwenRuntime&runtime){
     // draft block's, and its windows would only measure rounds that the match
     // test had already admitted.
     if(!runtime.options.mtp_drafts)return runtime.lookup_drafts!=0;
-    if(!qwen_mtp_adaptive_enabled())return true;
-    if(runtime.options.mtp_drafts<2)return false;
-    // The skip runs whichever mode is current, so a preferred mode is not
-    // interrupted at every request; only its timing waits.
-    return qwen_mtp_gate_drafting(runtime);
+    return !qwen_mtp_adaptive_enabled()||runtime.mtp_gate.drafting();
 }
 
+// Both modes are timed the same way, sampling included: the engine stops the
+// ordinary decode timer after the sampler, as the round's timer does.
 static void qwen_mtp_gate_record(
     FlyweightV2QwenRuntime&runtime,bool drafted,std::uint64_t nanoseconds,
     std::uint64_t tokens
 ){
-    if(!qwen_mtp_adaptive_enabled()||runtime.options.mtp_drafts<2)return;
-    auto&gate=runtime.mtp_gate;
-    if(!gate.decode_window)gate.decode_window=kQwenMtpLongDecodeMin;
-    // A unit of the other mode -- an ordinary token at the tail of a request
-    // with no room for a round -- belongs to neither window.
-    if(drafted!=qwen_mtp_gate_drafting(runtime))return;
-    if(gate.skip_tokens){
-        gate.skip_tokens-=static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(gate.skip_tokens,tokens));
-        return;
-    }
-    const std::uint32_t untimed=drafted?kQwenMtpUntimedRounds:kQwenMtpUntimedDecode;
-    if(gate.units++>=untimed){
-        gate.window_nanoseconds+=nanoseconds;
-        gate.window_tokens+=tokens;
-    }
-    const std::uint32_t length=drafted
-        ?(gate.exploring?kQwenMtpShortRounds:kQwenMtpLongRounds)
-        :(gate.exploring?kQwenMtpShortDecode:gate.decode_window);
-    if(gate.units<untimed+length)return;
-    const auto window_ns=gate.window_nanoseconds,window_tokens=gate.window_tokens;
-    gate.units=0;
-    gate.window_nanoseconds=0;
-    gate.window_tokens=0;
-    if(!gate.exploring){
-        gate.long_nanoseconds=window_ns;
-        gate.long_tokens=window_tokens;
-        gate.exploring=true;
-        return;
-    }
-    gate.exploring=false;
-    if(!window_tokens||!gate.long_tokens)return;
-    const auto preferred=gate.long_nanoseconds/gate.long_tokens;
-    const auto other=window_ns/window_tokens;
-    const auto drafting=gate.prefer_mtp?preferred:other;
-    const auto ordinary=gate.prefer_mtp?other:preferred;
-    const bool want=gate.prefer_mtp
-        ?drafting<=ordinary
-        :drafting*100<ordinary*kQwenMtpAdoptPercent;
-    const bool changed=want!=gate.prefer_mtp;
-    if(want&&!changed)gate.decode_window=kQwenMtpLongDecodeMin;
-    else if(!want)gate.decode_window=std::min(gate.decode_window*2,kQwenMtpLongDecodeMax);
-    gate.prefer_mtp=want;
+    if(!qwen_mtp_adaptive_enabled()||!runtime.options.mtp_drafts)return;
+    flyweight::v2::mtp_gate::Verdict verdict;
+    if(!runtime.mtp_gate.record(drafted,nanoseconds,tokens,&verdict))return;
     // Every change is logged, and the first verdict either way, so a server
-    // that never takes drafting up still says why.
-    if(changed||!gate.reported){
+    // that never drafts, or never stops, still says why.
+    if(verdict.changed||!runtime.mtp_gate_reported){
         std::fprintf(stderr,
-            "[flyweight] MTP: %llu us/token speculative vs %llu us/token ordinary "
+            "[flyweight] MTP: %.0f us/token speculative vs %.0f us/token ordinary "
             "decode -- %s\n",
-            static_cast<unsigned long long>(drafting/1000),
-            static_cast<unsigned long long>(ordinary/1000),
-            want?"drafting":"ordinary decode");
-        gate.reported=true;
+            verdict.drafting_ns/1000,verdict.ordinary_ns/1000,
+            verdict.drafting?"drafting":"ordinary decode");
+        runtime.mtp_gate_reported=true;
     }
 }
 

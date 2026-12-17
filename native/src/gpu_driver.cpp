@@ -1916,6 +1916,7 @@ extern "C" int flyweight_gpu_compile(
              // (Qwen3.6 runs head_dim 256).
              "kv_attention_fused_f16_tiles256", "kv_attention_fused_bf16_tiles256",
              "kv_attention_fused_q8_tiles256", "kv_attention_fused_merge256",
+             "kv_attention_fused_merge_gate_rows256",
              "kv_attention_fused_f16_tiles512", "kv_attention_fused_bf16_tiles512",
              "kv_attention_fused_q8_tiles512", "kv_attention_fused_merge512",
              // Turbo twins: dot in the rotated domain against the quantized
@@ -1955,7 +1956,7 @@ extern "C" int flyweight_gpu_compile(
              "kv_attention_gqa_mma_turbo4_256_s6_t256", "kv_attention_gqa_mma_turbo4_256_s6_t512",
              "kv_attention_gqa_mma_turbo3_128_s4_t256", "kv_attention_gqa_mma_turbo3_128_s4_t512",
              "kv_attention_gqa_mma_turbo4_128_s4_t256", "kv_attention_gqa_mma_turbo4_128_s4_t512",
-             "kv_attention_gqa_q8x_256_s8",
+             "kv_attention_gqa_q8x_256_s8", "kv_attention_gqa_q8x_rows_256_s8",
              // Flash-Next: 256-dim heads, 12 query heads per KV head. One full
              // mma tile of 8 plus a partial tile of 4, sharing one cache load.
              // Turbo variants decode the codebook in that load.
@@ -2023,7 +2024,10 @@ extern "C" int flyweight_gpu_compile(
              "qwen4_hc_init", "qwen4_group_rms", "qwen4_silu_scale",
              "qwen4_hc_mix", "qwen4_hc_inject", "qwen4_hc_inject_rms_q8", "route_topk_publish", "qwen_flag_wait_add", "qwen_doorbell_wait_add", "qwen4_ple_gate",
              "qwen4_ple_gv", "qwen4_ple_conv_step", "qwen4_ple_add",
-             "qwen4_hc_init_rows", "qwen4_group_rms_rows", "qwen4_group_rms_q8_rows",
+             "qwen4_hc_init_rows", "qwen4_mtp_concat_rows",
+             "qwen4_hc_inject_rms_q8_rows", "qwen4_hc_down_inject_q8_rows",
+             "qwen4_hc_up_mix_q8_rows",
+             "qwen4_group_rms_rows", "qwen4_group_rms_q8_rows",
              "qwen4_hc_mix_rows", "qwen4_hc_inject_rows",
              "qwen4_ple_gate_rows", "qwen4_ple_gv_rows",
              "qwen4_ple_conv_sequence",
