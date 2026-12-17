@@ -5,6 +5,8 @@ the CPU worker through mapped memory. Two properties are exact:
 
 * With every expert resident there are no misses, and the GPU path is the
   host split's Q8 grouped kernels in the same rank order: the same tokens.
+  (Those runs warm up first: the doorbell sees the prompt's seeded experts
+  one step late, so its very first step has misses the host split has not.)
 * With a small cache, misses, admissions and evictions run every token.
   Admissions publish on a fixed lag, not when their copies happen to land,
   so residency follows the token history alone and a greedy run repeats
@@ -15,6 +17,14 @@ the CPU worker through mapped memory. Two properties are exact:
 Both hold for IQ4_NL experts and for NVFP4 ones whose per-expert
 weight_scale_2 sits out of line, where the GPU's hit tables carry each hit's
 role scales and the CPU folds the down scale into the miss's weight.
+
+A speculative verify pass runs on the doorbell too, its rows sharing one
+ring, and must give the tokens of the host-split verify pass. (Not those of
+plain decode: the row kernels round differently from the one-row ones, by
+some 1e-6, and that too flips a near-tie here. The CPU backend, where both
+round alike, pins drafting against plain decode; see
+test_v2_qwen4exp_mtp_plan.) The draft block is random, so most rounds reject
+and roll back.
 
 The switch is read once per process, so each run is a subprocess.
 """
@@ -34,6 +44,7 @@ from flyweight.v2 import V2Model
 from tests.qwen4exp_gguf_fixture import (
     GGML_IQ4_NL,
     GGML_NVFP4,
+    GGML_Q8_0,
     Qwen4ExpSpec,
     build_qwen4exp_gguf,
 )
@@ -47,15 +58,24 @@ _CHILD = r"""
 import json, sys
 from flyweight.v2 import V2Model
 path, prompt, n = sys.argv[1], json.loads(sys.argv[2]), int(sys.argv[3])
-budget_mib, seed = int(sys.argv[4]), int(sys.argv[5])
+budget_mib, seed, drafts = int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
+options = {"context_limit": 256, **json.loads(sys.argv[7])}
+warm = int(sys.argv[8])
 V2Model.select_backend("auto")
 out = []
 with V2Model(path) as model:
-    with model.native_qwen_runtime(context_limit=256, expert_mode="hybrid",
+    with model.native_qwen_runtime(expert_mode="hybrid",
                                    gpu_cache_bytes=budget_mib << 20,
-                                   prefill_cache_seed=seed) as runtime:
+                                   prefill_cache_seed=seed,
+                                   mtp_drafts=drafts, **options) as runtime:
         runtime.prepare()
+        if warm:
+            runtime.generate(prompt[::-1], warm, lambda t: True)
+            runtime.reset()
         runtime.generate(prompt, n, lambda t: (out.append(t) or len(out) < n))
+        info = runtime.info
+print(json.dumps({key: int(info[key]) for key in (
+    "mtp_draft_tokens", "mtp_accepted_tokens", "mtp_rejected_tokens")}))
 print(json.dumps(out))
 """
 
@@ -72,6 +92,11 @@ class _DoorbellCases:
     # same slot counts.
     expert_type: int
     expert_scales = False
+    spec: dict = SPEC
+    mixers: dict = {}
+    options: dict = {}
+    # What the base allocations take over the small shape's 40 MiB.
+    extra_mib = 0
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -79,33 +104,44 @@ class _DoorbellCases:
         cls.path = Path(cls._dir.name) / "model.gguf"
         quantize = {name: cls.expert_type for name in (
             "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")}
+        quantize.update(cls.mixers)
         extra = {"nvfp4_expert_scales": True} if cls.expert_scales else {}
-        build_qwen4exp_gguf(cls.path, Qwen4ExpSpec(**SPEC), quantize=quantize, **extra)
+        build_qwen4exp_gguf(cls.path, Qwen4ExpSpec(**cls.spec), quantize=quantize, **extra)
+        cls.draft_path = Path(cls._dir.name) / "model-mtp.gguf"
+        build_qwen4exp_gguf(cls.draft_path, Qwen4ExpSpec(**cls.spec), quantize=quantize,
+                            mtp=True, **extra)
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls._dir.cleanup()
 
     def _run(self, doorbell: bool, budget_mib: int, seed: int,
-             path: Path | None = None, graphs: bool = True) -> list[int]:
+             path: Path | None = None, graphs: bool = True, drafts: int = 0, warm: int = 0,
+             **environment: str) -> list[int]:
         # The budget covers the runtime's base allocations (some 40 MiB here,
         # with the prefill expert stream off) before any expert slot. IQ
         # experts reach the GPU cache only behind a seed.
         env = dict(os.environ, FLYWEIGHT_DOORBELL="1" if doorbell else "0",
                    FLYWEIGHT_DOORBELL_TRACE="1", FLYWEIGHT_PREFILL_EXPERT_STREAM_MIB="0",
-                   FLYWEIGHT_DOORBELL_GRAPH="1" if graphs else "0")
+                   FLYWEIGHT_DOORBELL_GRAPH="1" if graphs else "0",
+                   FLYWEIGHT_MTP_ADAPTIVE="0", FLYWEIGHT_MTP_MIN_P="0")
+        env.update(environment)
         done = subprocess.run(
             [sys.executable, "-c", _CHILD, str(path or self.path), json.dumps(PROMPT),
-             str(CONTINUATION), str(budget_mib), str(seed)],
+             str(CONTINUATION), str(budget_mib + self.extra_mib), str(seed), str(drafts),
+             json.dumps(self.options), str(warm)],
             env=env, capture_output=True, text=True, timeout=600)
         self.assertEqual(done.returncode, 0, done.stderr[-4000:])
         if doorbell:
             self.assertIn("doorbell decode", done.stderr,
                           "the doorbell did not engage:\n" + done.stderr[-4000:])
-        return json.loads(done.stdout.strip().splitlines()[-1])
+        counts, tokens = done.stdout.strip().splitlines()[-2:]
+        self.draft_counts = json.loads(counts)
+        self.trace = done.stderr
+        return json.loads(tokens)
 
     def test_all_resident_matches_the_host_split(self) -> None:
-        self.assertEqual(self._run(True, 80, 16), self._run(False, 80, 16))
+        self.assertEqual(self._run(True, 80, 16, warm=8), self._run(False, 80, 16, warm=8))
 
     def test_a_churning_cache_repeats_exactly(self) -> None:
         # Some 80 of 128 slots: a third of the routes miss and admit.
@@ -119,6 +155,32 @@ class _DoorbellCases:
             with self.subTest(budget_mib=budget_mib):
                 self.assertEqual(self._run(True, budget_mib, seed),
                                  self._run(True, budget_mib, seed, graphs=False))
+
+    def test_drafting_matches_the_host_split_verify(self) -> None:
+        # All resident, so both run every expert on the GPU.
+        for drafts in (1, 3):
+            with self.subTest(drafts=drafts):
+                bell = self._run(True, 90, 16, self.draft_path, drafts=drafts, warm=8)
+                self.assertGreater(self.draft_counts["mtp_rejected_tokens"], 0)
+                self.assertIn("64 tokens: hit", self.trace,
+                              "the verify passes did not take the doorbell")
+                self.assertEqual(bell, self._run(
+                    True, 90, 16, self.draft_path, drafts=drafts, warm=8,
+                    FLYWEIGHT_DOORBELL_VERIFY="0"))
+                self.assertNotIn("64 tokens: hit", self.trace)
+
+    def test_drafting_graphs_match_separate_launches(self) -> None:
+        for budget_mib, seed in ((90, 16), (50, 4)):
+            with self.subTest(budget_mib=budget_mib):
+                self.assertEqual(
+                    self._run(True, budget_mib, seed, self.draft_path, drafts=3),
+                    self._run(True, budget_mib, seed, self.draft_path, graphs=False,
+                              drafts=3, FLYWEIGHT_MTP_GRAPHS="0"))
+
+    def test_drafting_with_a_churning_cache_repeats_exactly(self) -> None:
+        first = self._run(True, 50, 4, self.draft_path, drafts=3)
+        for _ in range(2):
+            self.assertEqual(self._run(True, 50, 4, self.draft_path, drafts=3), first)
 
 
 @unittest.skipUnless(_gpu_present(), "needs a GPU")
@@ -145,6 +207,47 @@ class DoorbellNvfp4ScaledTests(_DoorbellCases, unittest.TestCase):
             "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")}
         build_qwen4exp_gguf(folded, Qwen4ExpSpec(**SPEC), quantize=quantize)
         self.assertEqual(self._run(True, 45, 4), self._run(True, 45, 4, folded))
+
+    def test_drafts_apply_the_expert_scales(self) -> None:
+        # Drafts are verified, so a drafter that skips its experts' scales
+        # still gives the right tokens, only fewer per round. The confidence
+        # gate shows it: the two files must draft the same number.
+        folded = Path(self._dir.name) / "folded-mtp.gguf"
+        quantize = {name: GGML_NVFP4 for name in (
+            "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")}
+        build_qwen4exp_gguf(folded, Qwen4ExpSpec(**SPEC), quantize=quantize, mtp=True)
+        for min_p in ("0.03", "0.05"):
+            with self.subTest(min_p=min_p):
+                scaled_tokens = self._run(True, 50, 4, self.draft_path, drafts=3,
+                                          FLYWEIGHT_MTP_MIN_P=min_p)
+                scaled_counts = self.draft_counts
+                folded_tokens = self._run(True, 50, 4, folded, drafts=3,
+                                          FLYWEIGHT_MTP_MIN_P=min_p)
+                self.assertEqual(scaled_counts, self.draft_counts)
+                self.assertEqual(scaled_tokens, folded_tokens)
+                self.assertGreater(scaled_counts["mtp_draft_tokens"], 0)
+
+
+@unittest.skipUnless(_gpu_present(), "needs a GPU")
+class DoorbellReleaseShapeTests(_DoorbellCases, unittest.TestCase):
+    # Qwen4-35B-A3B's attention (256-dim heads, eight to a KV head, over a
+    # q8_0 cache) and its Q8_0 mixers: the shapes the verify pass has its own
+    # rows kernels for. The run crosses two 64-token tiles, so some passes
+    # have a row whose last tile is empty.
+    expert_type = GGML_NVFP4
+    spec = dict(SPEC, heads=16, kv_heads=2, head_dim=256, hc_low_rank=256)
+    mixers = {f"hc_{kind}_{role}.weight": GGML_Q8_0
+              for kind in ("attn", "ffn") for role in ("down", "up", "inject")}
+    options = dict(context_limit=4096, cache_type_k="q8_0", cache_type_v="q8_0")
+    extra_mib = 194
+
+    def test_rows_attention_matches_row_by_row(self) -> None:
+        for drafts in (1, 3):
+            with self.subTest(drafts=drafts):
+                self.assertEqual(
+                    self._run(True, 90, 16, self.draft_path, drafts=drafts),
+                    self._run(True, 90, 16, self.draft_path, drafts=drafts,
+                              FLYWEIGHT_VERIFY_ATTENTION_ROWS="0"))
 
 
 if __name__ == "__main__":

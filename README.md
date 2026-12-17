@@ -589,7 +589,7 @@ which, listing sizes and marking cached ones; `--quant` or
 
 | Family | Mechanism |
 | --- | --- |
-| Qwen (all) | `--mtp-drafts N` with the checkpoint's draft block or a `--mtp-model` overlay. Drafting is trialled against plain decode and kept only when it wins. On Qwen3.8-Flash-Next the chain stops at the first draft the draft head gives less than 0.5 probability, and a round whose first draft is that unsure runs as a plain decode step (`FLYWEIGHT_MTP_MIN_P`, `0` drafts every round in full) |
+| Qwen (all) | `--mtp-drafts N` with the checkpoint's draft block or a `--mtp-model` overlay. Drafting is on from the first token, timed against plain decode now and then, and paused where it turns out slower. `1` measured fastest on Qwen4-35B-A3B NVFP4. The draft block takes its memory from the expert cache, which that timing cannot see: with a small `--gpu-cache-mib`, compare against a run without it. On Qwen3.8-Flash-Next the chain stops at the first draft the draft head gives less than 0.5 probability, and a round whose first draft is that unsure runs as a plain decode step (`FLYWEIGHT_MTP_MIN_P`, `0` drafts every round in full) |
 | DeepSeek-V4-Flash | `--mtp-model` pointing at the DSpark draft GGUF |
 | BailingMoE3 | draft block loads; the server does not drive it yet |
 | Qwen without a draft block | `FLYWEIGHT_LOOKUP_DRAFTS=N` (up to 7): prompt-lookup self-speculation, worth 10-15% on code, neutral on prose |

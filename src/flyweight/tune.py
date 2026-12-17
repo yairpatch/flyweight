@@ -113,7 +113,7 @@ def knobs_for(features: Features, skip: set[str] = frozenset()) -> list[Knob]:  
         found.append(Knob("kv", "kv_dtype", [None, "q8_0", "turbo4"], "--kv-dtype",
                           replaces=("cache_type_k", "cache_type_v")))
     if features.mtp:
-        found.append(Knob("mtp", "mtp_drafts", [0, 2, 3, 4], "--mtp-drafts", default=0))
+        found.append(Knob("mtp", "mtp_drafts", [0, 1, 2, 3, 4], "--mtp-drafts", default=0))
     if gpu and features.dense_bf16:
         found.append(Knob("requant", "dense_requant", ["off", "q8"], "--dense-requant",
                           default="off"))

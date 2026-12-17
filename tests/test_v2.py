@@ -315,33 +315,11 @@ class V2RuntimeTests(unittest.TestCase):
             runtime,
         )
 
-    def test_mtp_gate_compares_like_with_like_and_reaches_a_verdict(self):
-        """The running MTP gate must time both modes fairly and decide.
-
-        It replaced a one-off trial that timed its ordinary baseline on the
-        slowest tokens there are (right after prefill) and kept a wrong verdict
-        for 2048 tokens. These pin the properties that made the replacement
-        right rather than its exact window sizes.
-        """
+    def test_mtp_gate_hears_both_modes_and_reports(self):
+        """The gate's decisions are pinned by native/tests/qwen_mtp_gate_contract.cpp;
+        this pins how the runtime feeds it."""
         root = Path(__file__).resolve().parents[1]
         runtime = (root / "native/src/v2_runtime.cpp").read_text(encoding="utf-8")
-
-        # The post-prefill ramp is skipped before either mode is timed.
-        self.assertIn("kQwenMtpBoundarySkip=8", runtime)
-        boundary = runtime.split(
-            "static void qwen_mtp_note_request_boundary(FlyweightV2QwenRuntime&runtime){")[1]
-        self.assertIn("gate.skip_tokens=kQwenMtpBoundarySkip;", boundary.split("\n}")[0])
-
-        # The first units after a switch inherit the other mode's expert-cache
-        # state and are not timed.
-        self.assertIn("kQwenMtpUntimedRounds=1", runtime)
-        self.assertIn("kQwenMtpUntimedDecode=4", runtime)
-
-        # Hysteresis: drafting has to win clearly to be taken up, and is only
-        # dropped once it is slower outright.
-        self.assertIn("kQwenMtpAdoptPercent=95", runtime)
-        self.assertIn("drafting*100<ordinary*kQwenMtpAdoptPercent", runtime)
-        self.assertIn("?drafting<=ordinary", runtime)
 
         # Both recorders feed the one gate, so the verdict is reachable from
         # whichever mode fills the window.
@@ -350,11 +328,18 @@ class V2RuntimeTests(unittest.TestCase):
         record_round = runtime.split("static void qwen_mtp_record_round")[1]
         self.assertIn("qwen_mtp_gate_record(runtime,true,", record_round.split("\n}")[0])
 
+        # The slow tokens right after a prefill are kept out of both.
+        finish = runtime.split("static void qwen_prompt_finish(FlyweightV2QwenRuntime* runtime,")[1]
+        self.assertIn("qwen_mtp_note_request_boundary(*runtime);", finish.split("\n}")[0])
+
+        # One draft a round is worth drafting; only zero turns the gate off.
+        self.assertNotIn("mtp_drafts<2", runtime)
+
         # Every change is logged, and the first verdict either way: a gate that
         # wrongly keeps MTP used to be silent, which is the case that costs
         # throughput.
-        self.assertIn('want?"drafting":"ordinary decode"', runtime)
-        self.assertIn("if(changed||!gate.reported)", runtime)
+        self.assertIn('verdict.drafting?"drafting":"ordinary decode"', runtime)
+        self.assertIn("if(verdict.changed||!runtime.mtp_gate_reported)", runtime)
 
     def test_mtp_small_q8_batches_use_decode_matvecs(self):
         root = Path(__file__).resolve().parents[1]
