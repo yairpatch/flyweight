@@ -553,6 +553,22 @@ private:
 };
 
 // What one sequence carries from token to token on the host.
+// Rows that stand in for some tokens' embeddings (an image's, from the vision
+// tower): rows[i] replaces token at[i] of the call, counted from its first.
+// `at` is ascending. `first` is where the current chunk starts in the call.
+struct Embedded {
+    const std::uint32_t* at = nullptr;
+    const float* rows = nullptr;
+    std::uint32_t count = 0;
+
+    // The row for token `t` of a chunk that starts at `first`, or null.
+    const float* row(std::uint32_t first, std::uint32_t t, std::size_t width) const {
+        const auto* end = at + count;
+        const auto* hit = std::lower_bound(at, end, first + t);
+        return hit != end && *hit == first + t ? rows + (hit - at) * width : nullptr;
+    }
+};
+
 struct HostBlockState {
     std::vector<float> delta, q_window, k_window, v_window;
     std::vector<float> keys, values, index_keys;
@@ -606,7 +622,8 @@ public:
     }
 
     // Up to kChunk tokens. `logits`, when given, receives the last one's.
-    void run(std::uint32_t slot, const std::uint32_t* tokens, int count, float* logits) {
+    void run(std::uint32_t slot, const std::uint32_t* tokens, int count, float* logits,
+             const Embedded& embedded = {}, std::uint32_t first = 0) {
         const auto& g = w_.geometry;
         const std::size_t n = g.hidden, lane_floats = n * g.lanes;
         lanes_.resize(static_cast<std::size_t>(count) * lane_floats);
@@ -616,8 +633,9 @@ public:
         const auto stride = row_bytes(w_.embedding.type, n);
         for (int t = 0; t < count; ++t) {
             float* lanes = lanes_.data() + t * lane_floats;
-            row_decode(static_cast<const std::uint8_t*>(w_.embedding.data) + tokens[t] * stride,
-                       w_.embedding.type, n, lanes);
+            if (const float* row = embedded.row(first, t, n)) std::copy(row, row + n, lanes);
+            else row_decode(static_cast<const std::uint8_t*>(w_.embedding.data) + tokens[t] * stride,
+                            w_.embedding.type, n, lanes);
             for (std::uint32_t k = 1; k < g.lanes; ++k) std::copy(lanes, lanes + n, lanes + k * n);
         }
         auto& sequence = sequences_[slot];
@@ -913,8 +931,33 @@ int flyweight_v2_mistral5_position(const FlyweightV2Mistral5Runtime* runtime, st
 
 int flyweight_v2_mistral5_eval(FlyweightV2Mistral5Runtime* runtime, std::uint32_t slot,
                                const std::uint32_t* tokens, std::uint32_t count, float* logits) {
+    return flyweight_v2_mistral5_eval_embedded(runtime, slot, tokens, count, nullptr, nullptr, 0,
+                                               logits);
+}
+
+int flyweight_v2_mistral5_encode_image(FlyweightV2Mistral5Runtime* runtime, const float* pixels,
+                                       std::uint32_t height, std::uint32_t width, float* rows) {
+    return guarded([&] {
+        if (!runtime || !pixels || !rows) throw std::runtime_error("invalid mistral5 image arguments");
+        if (!runtime->device)
+            throw std::runtime_error("the mistral5 vision tower needs the GPU runtime");
+        runtime->device->encode_image(pixels, static_cast<int>(height), static_cast<int>(width), rows);
+        return 0;
+    });
+}
+
+int flyweight_v2_mistral5_eval_embedded(FlyweightV2Mistral5Runtime* runtime, std::uint32_t slot,
+                                        const std::uint32_t* tokens, std::uint32_t count,
+                                        const std::uint32_t* at, const float* rows,
+                                        std::uint32_t embedded_count, float* logits) {
     return guarded([&] {
         if (!runtime || !tokens || !count) throw std::runtime_error("invalid mistral5 eval arguments");
+        if (embedded_count && (!at || !rows))
+            throw std::runtime_error("invalid mistral5 embedded rows");
+        for (std::uint32_t i = 0; i < embedded_count; ++i)
+            if (at[i] >= count || (i && at[i] <= at[i - 1]))
+                throw std::runtime_error("mistral5 embedded positions must ascend within the tokens");
+        const flyweight::v2::mistral5::Embedded embedded{at, rows, embedded_count};
         runtime->check_slot(slot);
         if (runtime->broken[slot])
             throw std::runtime_error("this mistral5 sequence failed mid-evaluation; reset it first");
@@ -928,14 +971,14 @@ int flyweight_v2_mistral5_eval(FlyweightV2Mistral5Runtime* runtime, std::uint32_
                                      std::to_string(runtime->capacity));
         runtime->broken[slot] = 1;
         if (runtime->device) {
-            runtime->device->run(slot, tokens, static_cast<int>(count), logits);
+            runtime->device->run(slot, tokens, static_cast<int>(count), logits, embedded);
         } else {
             constexpr auto chunk = static_cast<std::uint32_t>(
                 flyweight::v2::mistral5::HostForward::kChunk);
             for (std::uint32_t at = 0; at < count; at += chunk) {
                 const auto take = std::min(chunk, count - at);
                 runtime->host->run(slot, tokens + at, static_cast<int>(take),
-                                   at + take == count ? logits : nullptr);
+                                   at + take == count ? logits : nullptr, embedded, at);
             }
         }
         runtime->broken[slot] = 0;
@@ -1024,6 +1067,7 @@ int flyweight_v2_mistral5_stats(const FlyweightV2Mistral5Runtime* runtime,
         if (!runtime || !out) throw std::runtime_error("invalid mistral5 runtime");
         *out = {};
         out->vocabulary = runtime->weights.geometry.vocab;
+        out->hidden = runtime->weights.geometry.hidden;
         out->chunk_tokens = flyweight::v2::mistral5::HostForward::kChunk;
         if (runtime->device) runtime->device->stats(*out);
         return 0;

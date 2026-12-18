@@ -1013,6 +1013,201 @@ void mistral5_q8_matvec(
         sum += __shfl_down_sync(0xffffffffu, sum, offset);
     if (lane == 0) output[row] = sum;
 }
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// ---- The vision tower (v2_mistral5_vision.inc) -------------------------------
+// Pixtral's design. Two forms of each step: bf16 rows in the tensor-core
+// GEMM's fragment slot order (diff_channel_slot, 16-column blocks), and plain
+// f32 rows for the tiled GEMM that runs where there are no tensor cores (and
+// on the CPU backend). `packed` picks the bf16 output, else `plain` is written.
+
+__device__ __forceinline__ void mistral5_vision_store(unsigned short* packed, float* plain,
+                                                     long long row_start, int column, float value) {
+    if (packed) packed[row_start + (column & ~15) + diff_channel_slot(column & 15)] = diff_f32_to_bf16(value);
+    else plain[row_start + column] = value;
+}
+
+// pixels [height][width][3] -> one row per patch, row-major over the patch
+// grid; column (c * patch + y) * patch + x, as patch_conv's [out][c][y][x]
+// flattens. Zero past 3 * patch^2, up to `stride` columns.
+extern "C" __global__
+void mistral5_vision_patches(const float* pixels, unsigned short* packed, float* plain,
+                             const int height, const int width, const int patch, const int stride) {
+    const int cols = width / patch, area = patch * patch;
+    const long long total = (long long)(height / patch) * cols * stride;
+    for (long long index = (long long)blockIdx.x * blockDim.x + threadIdx.x; index < total;
+         index += (long long)blockDim.x * gridDim.x) {
+        const int k = (int)(index % stride);
+        const long long p = index / stride;
+        float value = 0.0f;
+        if (k < 3 * area) {
+            const int c = k / area, y = (k % area) / patch, x = k % patch;
+            const int py = (int)(p / cols), px = (int)(p % cols);
+            value = pixels[(((long long)py * patch + y) * width + px * patch + x) * 3 + c];
+        }
+        mistral5_vision_store(packed, plain, p * stride, k, value);
+    }
+}
+
+// RMS norm of one row per block: x [rows][width] -> out, f32 or packed bf16.
+extern "C" __global__
+void mistral5_vision_norm(const float* x, const float* weight, unsigned short* packed, float* plain,
+                          const int width, const float epsilon) {
+    const long long start = (long long)blockIdx.x * width;
+    float partial = 0.0f;
+    for (int c = threadIdx.x; c < width; c += blockDim.x) partial += x[start + c] * x[start + c];
+    partial = block_reduce_sum(partial);
+    __shared__ float inverse;
+    if (threadIdx.x == 0) inverse = rsqrtf(partial / (float)width + epsilon);
+    __syncthreads();
+    for (int c = threadIdx.x; c < width; c += blockDim.x)
+        mistral5_vision_store(packed, plain, start, c, x[start + c] * inverse * weight[c]);
+}
+
+// Pixtral's 2D rope on a head's pair (2i, 2i + 1): the first 32 pairs turn
+// with the patch's row, the rest with its column, at frequencies
+// theta^(-2j/128) for j = 2i, and j = 2(i - 32) + 1 respectively.
+__device__ __forceinline__ void mistral5_vision_rotate(float& a, float& b, int i, int row, int cols,
+                                                      float theta) {
+    const int j = i < 32 ? 2 * i : 2 * (i - 32) + 1;
+    const int position = i < 32 ? row / cols : row % cols;
+    const float angle = (float)position * powf(theta, -(float)(2 * j) / 128.0f);
+    const float c = cosf(angle), s = sinf(angle);
+    const float x = a * c - b * s, y = a * s + b * c;
+    a = x; b = y;
+}
+
+// qkv [rows][3 * heads * 128] -> q, k, v as diff_flash_attention_bf16 reads
+// them ([heads][rows][128] bf16), q and k rotated, q scaled by `q_scale`.
+extern "C" __global__
+void mistral5_vision_pack_qkv(const float* qkv, unsigned short* q, unsigned short* k, unsigned short* v,
+                              const int rows, const int cols, const int heads, const float q_scale,
+                              const float theta) {
+    const long long per = (long long)heads * rows * 64;
+    for (long long index = (long long)blockIdx.x * blockDim.x + threadIdx.x; index < 3 * per;
+         index += (long long)blockDim.x * gridDim.x) {
+        const int section = (int)(index / per);
+        const long long local = index % per;
+        const int i = (int)(local % 64);
+        const int row = (int)((local / 64) % rows), head = (int)(local / 64 / rows);
+        const float* source = qkv + (long long)row * 3 * heads * 128 + section * heads * 128 + head * 128 + 2 * i;
+        float a = source[0], b = source[1];
+        if (section < 2) mistral5_vision_rotate(a, b, i, row, cols, theta);
+        if (section == 0) { a *= q_scale; b *= q_scale; }
+        unsigned short* out = (section == 0 ? q : section == 1 ? k : v) + ((long long)head * rows + row) * 128 + 2 * i;
+        out[0] = diff_f32_to_bf16(a);
+        out[1] = diff_f32_to_bf16(b);
+    }
+}
+
+// The same rotation in place on f32 q and k, for diff_attention_rows.
+extern "C" __global__
+void mistral5_vision_rope(float* qkv, const int rows, const int cols, const int heads, const float theta) {
+    const long long per = (long long)heads * rows * 64;
+    for (long long index = (long long)blockIdx.x * blockDim.x + threadIdx.x; index < 2 * per;
+         index += (long long)blockDim.x * gridDim.x) {
+        const int section = (int)(index / per);
+        const long long local = index % per;
+        const int i = (int)(local % 64);
+        const int row = (int)((local / 64) % rows), head = (int)(local / 64 / rows);
+        float* pair = qkv + (long long)row * 3 * heads * 128 + section * heads * 128 + head * 128 + 2 * i;
+        mistral5_vision_rotate(pair[0], pair[1], i, row, cols, theta);
+    }
+}
+
+// 2x2 patch merging as torch's unfold orders it: merged token t (row-major
+// over the halved grid) is the row c * 4 + (y * 2 + x) for channel c of the
+// patch at offset (y, x) in its window.
+extern "C" __global__
+void mistral5_vision_merge(const float* x, unsigned short* packed, float* plain, const int rows,
+                           const int cols, const int width) {
+    const int merged_cols = cols / 2, merged_width = 4 * width;
+    const long long total = (long long)(rows / 2) * merged_cols * merged_width;
+    for (long long index = (long long)blockIdx.x * blockDim.x + threadIdx.x; index < total;
+         index += (long long)blockDim.x * gridDim.x) {
+        const int column = (int)(index % merged_width);
+        const long long t = index / merged_width;
+        const int c = column >> 2, offset = column & 3;
+        const int py = (int)(t / merged_cols) * 2 + (offset >> 1), px = (int)(t % merged_cols) * 2 + (offset & 1);
+        mistral5_vision_store(packed, plain, t * merged_width, column,
+                              x[((long long)py * cols + px) * width + c]);
+    }
+}
+
+// output[rows][out] (=, or += when `accumulate`) input[rows][in] x W^T, both
+// bf16 in fragment slot order, W as [out][in]. diff_q8_bf16_gemm's tiling:
+// 128 x 128 per 256-thread block, k in slabs of 64, the next slab fetched
+// while this one multiplies. `input_size` must be a multiple of 64.
+// Grid: (ceil(out / 128), ceil(rows / 128)).
+extern "C" __global__ __launch_bounds__(256)
+void mistral5_vision_gemm(const unsigned short* matrix, const unsigned short* input, float* output,
+                          const int input_size, const int output_size, const int rows,
+                          const int accumulate) {
+    __shared__ uint4 a4[128][9];
+    __shared__ uint4 b4[128][9];
+    unsigned short (*a_tile)[72] = (unsigned short (*)[72])a4;
+    unsigned short (*b_tile)[72] = (unsigned short (*)[72])b4;
+    const int row_base = blockIdx.y * 128, col_base = blockIdx.x * 128;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int quad = lane >> 2, pair = lane & 3;
+    const int wm = warp >> 1, wn = warp & 1;
+    float acc[2][8][4];
+    for (int m = 0; m < 2; ++m) for (int n = 0; n < 8; ++n) for (int i = 0; i < 4; ++i) acc[m][n][i] = 0.0f;
+    uint4 a_next[4], b_next[4];
+    auto fetch = [&](int slab) {
+        for (int i = 0; i < 4; ++i) {
+            const int index = threadIdx.x + i * 256;
+            const int r = index >> 3, c = (index & 7) * 8;
+            const int row = row_base + r, n = col_base + r;
+            a_next[i] = row < rows ? *(const uint4*)(input + (long long)row * input_size + slab * 64 + c)
+                                   : make_uint4(0u, 0u, 0u, 0u);
+            b_next[i] = n < output_size ? *(const uint4*)(matrix + (long long)n * input_size + slab * 64 + c)
+                                        : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    const int slabs = input_size >> 6;
+    fetch(0);
+    for (int slab = 0; slab < slabs; ++slab) {
+        for (int i = 0; i < 4; ++i) {
+            const int index = threadIdx.x + i * 256;
+            a4[index >> 3][index & 7] = a_next[i];
+            b4[index >> 3][index & 7] = b_next[i];
+        }
+        __syncthreads();
+        if (slab + 1 < slabs) fetch(slab + 1);
+        for (int ks = 0; ks < 4; ++ks) {
+            unsigned int a[2][4];
+            for (int m = 0; m < 2; ++m) {
+                const int r = wm * 32 + m * 16 + quad, k = ks * 16 + pair * 4;
+                const uint2 low = *(const uint2*)&a_tile[r][k];
+                const uint2 high = *(const uint2*)&a_tile[r + 8][k];
+                a[m][0] = low.x;  a[m][2] = low.y;
+                a[m][1] = high.x; a[m][3] = high.y;
+            }
+            for (int n = 0; n < 8; ++n) {
+                const int c = wn * 64 + n * 8 + quad, k = ks * 16 + pair * 4;
+                const uint2 bits = *(const uint2*)&b_tile[c][k];
+                unsigned int b[2] = {bits.x, bits.y};
+                for (int m = 0; m < 2; ++m) kv_mma_m16n8k16(acc[m][n], a[m], b, (const __nv_bfloat16*)0);
+            }
+        }
+        __syncthreads();
+    }
+    for (int m = 0; m < 2; ++m)
+        for (int n = 0; n < 8; ++n) {
+            const int col = col_base + wn * 64 + n * 8 + pair * 2;
+            if (col >= output_size) continue;
+            const int row0 = row_base + wm * 32 + m * 16 + quad, row1 = row0 + 8;
+            for (int half = 0; half < 2; ++half) {
+                const int row = half ? row1 : row0;
+                if (row >= rows) continue;
+                float2* out = (float2*)(output + (long long)row * output_size + col);
+                float2 value = make_float2(acc[m][n][2 * half], acc[m][n][2 * half + 1]);
+                if (accumulate) { const float2 old = *out; value.x += old.x; value.y += old.y; }
+                *out = value;
+            }
+        }
+}
 )FLYWEIGHT_CUDA";
 
 }  // namespace flyweight::v2

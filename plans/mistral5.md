@@ -5,7 +5,8 @@
 > calls. Target checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Preview` (63 GB as
 > published). **Not tried**: ROCm, NemoChonk-Flash-422B, a whole published GGUF
 > other than ox-ox's, and Linux beyond the build and the native contract test,
-> which pass in CI. Not supported: MTP drafts, image input.
+> which pass in CI. Image input on the GPU since 2026-12-18
+> (`plans/mistral5-vision.md`). Not supported: MTP drafts.
 
 ## What the checkpoint is
 
@@ -190,6 +191,5 @@ context, 128 tokens decoded, warm page cache, ~1770 experts cached.
 ## Next
 
 1. MTP: one attention + MoE block, drafting up to three tokens.
-2. The vision tower.
-3. The first prompt pays for paging the experts in; a background pre-read would
+2. The first prompt pays for paging the experts in; a background pre-read would
    hide that.

@@ -6,12 +6,17 @@ here without a GPU.
 """
 from __future__ import annotations
 
+import io
+import types
+
 import numpy as np
 import pytest
 
 from flyweight.v2 import Mistral5Runtime, V2Error, V2Model
+from flyweight.vision import ImageInput
 from tests.mistral5_gguf_fixture import (
-    make_spec, reference_logits, truncate_to_bf16, write_checkpoint, write_gguf,
+    make_spec, make_vision, reference_logits, reference_vision_rows, truncate_to_bf16,
+    write_checkpoint, write_gguf,
 )
 
 EXACT = 3e-5      # float32 arithmetic against float64
@@ -187,3 +192,160 @@ def test_a_restored_sequence_continues_identically(tmp_path, cache):
 def test_the_host_runs_the_model_by_default_on_the_cpu_backend(tmp_path):
     with Mistral5Runtime(_open(tmp_path, make_spec()), capacity=16) as runtime:
         assert not runtime.uses_gpu
+
+
+@pytest.mark.parametrize("mode", ["gpu", "cpu"])
+def test_embedded_rows_replace_token_embeddings(tmp_path, mode):
+    """What an image's rows go through: they stand in for some tokens'
+    embeddings, across chunk boundaries, on either path."""
+    spec = make_spec(pattern="MEM-ME")   # no attention: its device caches are f16
+    tokens = _tokens(spec, 90)
+    rng = np.random.default_rng(4)
+    at = [3, 4, 5, 31, 32, 33, 63, 64, 88]
+    rows = (rng.standard_normal((len(at), spec.hidden)) * 0.5).astype(np.float32)
+    expected = reference_logits(spec, tokens, embedded=(at, rows))
+    plain = reference_logits(spec, tokens)
+    assert _error(plain[-1], expected[-1]) > 1e-3   # the rows matter
+    with Mistral5Runtime(_open(tmp_path, spec), capacity=128, mode=mode, chunk_tokens=32) as runtime:
+        assert runtime.hidden_size == spec.hidden
+        # In pieces too, so positions are counted from each call's start.
+        runtime.eval_into(tokens[:30], embedded=([3, 4, 5], rows[:3]))
+        logits = runtime.eval(tokens[30:], embedded=([p - 30 for p in at[3:]], rows[3:]))
+        assert _error(logits, expected[-1]) < EXACT
+        runtime.reset()
+        runtime.set_progress(lambda done, total: True)   # one native call per chunk
+        assert _error(runtime.eval(tokens, embedded=(at, rows)), expected[-1]) < EXACT
+
+
+def test_embedded_rows_are_checked(tmp_path):
+    spec = make_spec(pattern="M-")
+    with Mistral5Runtime(_open(tmp_path, spec), capacity=32, mode="cpu") as runtime:
+        row = np.zeros((2, spec.hidden), dtype=np.float32)
+        with pytest.raises(ValueError, match="ascend"):
+            runtime.eval([41, 42, 43], embedded=([2, 1], row))
+        with pytest.raises(ValueError, match="ascend"):
+            runtime.eval([41, 42, 43], embedded=([1, 3], row))
+        with pytest.raises(ValueError, match="one row per position"):
+            runtime.eval([41, 42, 43], embedded=([0, 1], np.zeros(5, dtype=np.float32)))
+
+
+def _picture(height, width, seed=2):
+    """[height][width][3], as the runtime takes it."""
+    return np.random.default_rng(seed).uniform(-1.8, 2.1, (height, width, 3)).astype(np.float32)
+
+
+def test_the_vision_tower_matches_the_reference(tmp_path):
+    """Patch embedding, blocks with 2D rope, 2x2 merge and adapter, on the
+    f32 path the CPU backend runs; from Mistral's folder, and from a GGUF
+    with the folder beside it, as ox-ox's has no tower."""
+    spec = make_spec(pattern="M-")
+    vision = make_vision(spec)
+    folder = write_checkpoint(tmp_path / "nemo", spec, vision=vision)
+    pixels = _picture(56, 84)
+    expected = reference_vision_rows(vision, pixels.transpose(2, 0, 1), spec.epsilon)
+    assert expected.shape == (6, spec.hidden)
+    for model, source in ((V2Model(folder), None),
+                          (V2Model(write_gguf(tmp_path / "m.gguf", spec)), V2Model(folder))):
+        with Mistral5Runtime(model, capacity=64, mode="gpu", image_max_tokens=8,
+                             vision_model=source) as runtime:
+            assert runtime.stats["image_max_tokens"] == 8
+            assert runtime.stats["vision_bytes"] > 0
+            rows = runtime.encode_image(pixels, 56, 84)
+            assert rows.shape == expected.shape
+            assert _error(rows, expected) < 1e-4
+            # Not where it could be confused with a different picture.
+            assert _error(runtime.encode_image(_picture(56, 84, seed=3), 56, 84), expected) > 1e-2
+
+
+def test_the_vision_tower_refuses_what_it_cannot_take(tmp_path):
+    spec = make_spec(pattern="M-")
+    folder = write_checkpoint(tmp_path / "nemo", spec, vision=make_vision(spec))
+    with Mistral5Runtime(V2Model(folder), capacity=64, mode="gpu") as runtime:
+        assert runtime.stats["image_max_tokens"] == 0
+        with pytest.raises(V2Error, match="without the vision tower"):
+            runtime.encode_image(_picture(28, 28), 28, 28)
+    with Mistral5Runtime(V2Model(folder), capacity=64, mode="gpu", image_max_tokens=2) as runtime:
+        with pytest.raises(V2Error, match="sized for 2"):
+            runtime.encode_image(_picture(56, 56), 56, 56)
+        with pytest.raises(V2Error, match="multiples of 28"):
+            runtime.encode_image(_picture(28, 42), 28, 42)
+    with pytest.raises(V2Error, match="no vision tower"):
+        Mistral5Runtime(V2Model(write_gguf(tmp_path / "m.gguf", spec)), capacity=64, mode="gpu",
+                        image_max_tokens=4)
+
+
+def _png(width, height, seed):
+    from PIL import Image
+
+    rng = np.random.default_rng(seed)
+    pixels = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
+    buffer = io.BytesIO()
+    Image.fromarray(pixels).save(buffer, format="PNG")
+    return ImageInput.of(buffer.getvalue())
+
+
+def test_a_served_picture_reaches_the_model_and_keys_the_cache(tmp_path):
+    """Tokenizer, engine and tower together: a picture's tokens follow
+    Mistral's layout, its rows reach the model, and a different picture of
+    the same size (the same tokens) never reuses the first one's caches."""
+    pytest.importorskip("PIL")
+    from flyweight.v2_server import (
+        BailingEngine, NativeV2InferenceService, NativeV2Tokenizer, _GREEDY,
+    )
+    from flyweight.vision import IMAGE_PLACEHOLDER
+
+    # No attention: its device caches are f16. Text from a GGUF, the tower
+    # from Mistral's folder, as for ox-ox's GGUF and --mmproj.
+    spec = make_spec(pattern="MEM-ME")
+    vision = make_vision(spec)
+    model = _open(tmp_path, spec)
+    source = V2Model(write_checkpoint(tmp_path / "nemo", spec, vision=vision))
+    tokenizer = NativeV2Tokenizer(model)
+    runtime = Mistral5Runtime(model, capacity=256, mode="gpu", image_max_tokens=8,
+                              vision_model=source)
+    tokenizer.attach_mistral5_vision(8)
+    seen: list[np.ndarray] = []
+
+    def sample(config=None, generated=None):
+        seen.append(np.frombuffer(runtime._logits, dtype=np.float32).copy())
+        return 0
+
+    runtime.sample = sample
+    engine = BailingEngine(runtime)
+    engine._SNAPSHOT_PREFILL_THRESHOLD = 1
+
+    def ask(picture):
+        messages = [{"role": "user", "content": f"look {IMAGE_PLACEHOLDER} here",
+                     "images": [picture]}]
+        prompt = tokenizer.encode_messages(messages, enable_thinking=False)
+        images = tokenizer.prompt_images(messages, prompt)
+        _, queue = engine.submit(prompt, 1, (0,), _GREEDY, images=images)
+        while queue.get(timeout=60)[0] not in ("done", "error"):
+            pass
+        return prompt, images[0]
+
+    try:
+        for seed in (1, 2, 1):
+            # 56 x 40 px: two tokens across, two down (sides round up to 28 px).
+            prompt, image = ask(_png(56, 40, seed))
+            layout = [10, 10, 12, 10, 10, 13]
+            assert prompt[image.token_offset : image.token_offset + 6] == layout
+            pixels = np.frombuffer(image.pixels, dtype="<f4").reshape(image.height, image.width, 3)
+            rows = reference_vision_rows(vision, pixels.transpose(2, 0, 1), spec.epsilon)
+            at = [image.token_offset + p for p in (0, 1, 3, 4)]
+            expected = reference_logits(spec, prompt, embedded=(at, rows.astype(np.float32)))
+            assert _error(seen[-1], expected[-1]) < 1e-3
+        # The third request was the first again, and only it could reuse.
+        assert engine.reused_tokens == len(prompt) - 1
+        # /health says so, which is what the web UI offers attachments on.
+        service = NativeV2InferenceService.__new__(NativeV2InferenceService)
+        service.mistral5_runtime, service.architecture = runtime, "mistral5"
+        service.expert_mode, service.model_name, service.loaded_at = "hybrid", "m", 0
+        service._active_requests, service.max_concurrent_requests = 0, 1
+        service.context_window = 256
+        service.generator = types.SimpleNamespace(tokenizer=tokenizer)
+        vision = service.health()["execution"]["vision"]
+        assert vision["image_max_tokens"] == 8 and vision["tower"] == "mistral5"
+    finally:
+        engine.close()
+        runtime.close()

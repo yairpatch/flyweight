@@ -497,8 +497,108 @@ for _side, _name in (("attn", "attention_connection"), ("ffn", "ffn_connection")
     OFFICIAL[f"{_side}_retain.weight"] = f"{_name}.writer.discount.retention_logit"
 
 
+@dataclass
+class VisionSpec:
+    """A small Pixtral tower in Mistral's names; values already BF16-exact."""
+    config: dict
+    tensors: dict[str, np.ndarray]
+
+
+def make_vision(spec: Mistral5Spec, seed: int = 11, layers: int = 2, width: int = 128,
+                intermediate: int = 96) -> VisionSpec:
+    rng = np.random.default_rng(seed)
+
+    def weight(*shape: int, scale: float | None = None) -> np.ndarray:
+        values = rng.standard_normal(shape) * (scale or 1.0 / np.sqrt(shape[-1]))
+        return _from_bf16(_bf16(values))
+
+    def norm(n: int) -> np.ndarray:
+        return _from_bf16(_bf16(1.0 + 0.1 * rng.standard_normal(n)))
+
+    tensors = {
+        "vision_encoder.patch_conv.weight": weight(width, 3, 14, 14, scale=0.05),
+        "vision_encoder.ln_pre.weight": norm(width),
+        "pre_mm_projector_norm.weight": norm(width),
+        "patch_merger.merging_layer.weight": weight(width, 4 * width),
+        "vision_language_adapter.w_in.weight": weight(spec.hidden, width),
+        "vision_language_adapter.w_out.weight": weight(spec.hidden, spec.hidden),
+    }
+    for layer in range(layers):
+        p = f"vision_encoder.transformer.layers.{layer}."
+        for name in ("wq", "wk", "wv", "wo"):
+            tensors[p + f"attention.{name}.weight"] = weight(width, width)
+        tensors[p + "feed_forward.w1.weight"] = weight(intermediate, width)
+        tensors[p + "feed_forward.w3.weight"] = weight(intermediate, width)
+        tensors[p + "feed_forward.w2.weight"] = weight(width, intermediate)
+        tensors[p + "attention_norm.weight"] = norm(width)
+        tensors[p + "ffn_norm.weight"] = norm(width)
+    config = {
+        "image_token_id": 10, "image_break_token_id": 12, "image_end_token_id": 13,
+        "intermediate_size": intermediate, "num_hidden_layers": layers,
+        "num_attention_heads": width // 128, "mm_projector_id": "patch_merge",
+        "spatial_merge_size": 2, "hidden_size": width, "num_channels": 3, "image_size": 1540,
+        "max_image_size": 1540, "patch_size": 14, "rope_theta": 10000.0,
+        "add_pre_mm_projector_layer_norm": True, "adapter_bias": False,
+        "projector_gelu_tanh_approximate": True,
+    }
+    return VisionSpec(config, tensors)
+
+
+def _from_bf16(bits: np.ndarray) -> np.ndarray:
+    return (bits.astype(np.uint32) << 16).view(np.float32)
+
+
+def reference_vision_rows(vision: VisionSpec, pixels: np.ndarray, epsilon: float) -> np.ndarray:
+    """float64 Pixtral tower: pixels [3][H][W] -> [(H/28) * (W/28)][hidden]."""
+    w = {name: values.astype(np.float64) for name, values in vision.tensors.items()}
+    c = vision.config
+    width, heads, patch = c["hidden_size"], c["num_attention_heads"], c["patch_size"]
+    _, height, wide = pixels.shape
+    rows, cols = height // patch, wide // patch
+    grid = pixels.astype(np.float64).reshape(3, rows, patch, cols, patch).transpose(1, 3, 0, 2, 4)
+    x = grid.reshape(rows * cols, -1) @ w["vision_encoder.patch_conv.weight"].reshape(width, -1).T
+
+    def rms(v, weight, eps=1e-5):
+        return v / np.sqrt((v * v).mean(-1, keepdims=True) + eps) * weight
+
+    freqs = 1.0 / c["rope_theta"] ** (np.arange(0, 128, 2) / 128)
+    py, px = np.divmod(np.arange(rows * cols), cols)
+    angles = np.concatenate([py[:, None] * freqs[::2][None], px[:, None] * freqs[1::2][None]], 1)
+
+    def rope(t):   # [n, heads, 128], consecutive pairs
+        a, b = t[..., 0::2], t[..., 1::2]
+        cos, sin = np.cos(angles)[:, None], np.sin(angles)[:, None]
+        out = np.empty_like(t)
+        out[..., 0::2], out[..., 1::2] = a * cos - b * sin, a * sin + b * cos
+        return out
+
+    x = rms(x, w["vision_encoder.ln_pre.weight"])
+    for layer in range(c["num_hidden_layers"]):
+        p = f"vision_encoder.transformer.layers.{layer}."
+        h = rms(x, w[p + "attention_norm.weight"])
+        q = rope((h @ w[p + "attention.wq.weight"].T).reshape(-1, heads, 128))
+        k = rope((h @ w[p + "attention.wk.weight"].T).reshape(-1, heads, 128))
+        v = (h @ w[p + "attention.wv.weight"].T).reshape(-1, heads, 128)
+        scores = np.einsum("qhd,khd->hqk", q, k) / np.sqrt(128)
+        scores = np.exp(scores - scores.max(-1, keepdims=True))
+        scores /= scores.sum(-1, keepdims=True)
+        x = x + np.einsum("hqk,khd->qhd", scores, v).reshape(-1, width) @ w[p + "attention.wo.weight"].T
+        h = rms(x, w[p + "ffn_norm.weight"])
+        gate = h @ w[p + "feed_forward.w1.weight"].T
+        x = x + (gate / (1 + np.exp(-gate)) * (h @ w[p + "feed_forward.w3.weight"].T)) \
+            @ w[p + "feed_forward.w2.weight"].T
+    h = rms(x, w["pre_mm_projector_norm.weight"], epsilon).reshape(rows, cols, width)
+    # torch's unfold: channel-major, then the window's (y, x).
+    windows = h.reshape(rows // 2, 2, cols // 2, 2, width).transpose(0, 2, 4, 1, 3)
+    merged = windows.reshape(-1, 4 * width) @ w["patch_merger.merging_layer.weight"].T
+    hidden = merged @ w["vision_language_adapter.w_in.weight"].T
+    hidden = 0.5 * hidden * (1 + np.tanh(0.7978845608028654 * (hidden + 0.044715 * hidden ** 3)))
+    return hidden @ w["vision_language_adapter.w_out.weight"].T
+
+
 def write_checkpoint(directory: Path | str, spec: Mistral5Spec, *, shards: int = 2,
-                     params_overrides: dict | None = None) -> Path:
+                     params_overrides: dict | None = None,
+                     vision: VisionSpec | None = None) -> Path:
     """The layout of mistralai/NemoChonk-*: no config.json, MXFP4 planes as U8."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -539,6 +639,9 @@ def write_checkpoint(directory: Path | str, spec: Mistral5Spec, *, shards: int =
             entries[stem + OFFICIAL[tail].replace(".weight", ".qscale_weight")] = (
                 "U8", (values.shape[0], values.shape[1] // 32),
                 bytes(values.shape[0] * (values.shape[1] // 32)))
+
+    for name, values in (vision.tensors.items() if vision else ()):
+        add(name, values)
 
     names = sorted(entries)
     index = {}
@@ -581,6 +684,8 @@ def write_checkpoint(directory: Path | str, spec: Mistral5Spec, *, shards: int =
             "retention": {"init": 0.999, "max_forget": spec.max_forget}}},
         "converted": {"PackMxfp4RoutedExperts": True},
     }
+    if vision:
+        params["vision_encoder"] = vision.config
     params.update(params_overrides or {})
     (directory / "params.json").write_text(json.dumps(params))
     pieces = [bytes([value]) for value in range(256)] + list(spec.words)
@@ -634,12 +739,17 @@ def cached(rows: np.ndarray, cache_type: str) -> np.ndarray:
 
 
 def reference_logits(
-    spec: Mistral5Spec, tokens: list[int], cache_types: tuple[str, str] = ("f32", "f32")
+    spec: Mistral5Spec, tokens: list[int], cache_types: tuple[str, str] = ("f32", "f32"),
+    embedded: tuple[list[int], np.ndarray] | None = None,
 ) -> np.ndarray:
-    """float64 logits for every position: [tokens, vocabulary]."""
+    """float64 logits for every position: [tokens, vocabulary]. `embedded`,
+    (positions, rows), replaces those tokens' embeddings."""
     w = {name: values.astype(np.float64) for name, values in spec.tensors.items()}
     count = len(tokens)
-    lanes = np.repeat(w["token_embd.weight"][tokens][None], spec.lanes, axis=0)
+    inputs = w["token_embd.weight"][tokens]
+    if embedded is not None:
+        inputs[list(embedded[0])] = np.asarray(embedded[1], dtype=np.float32).astype(np.float64)
+    lanes = np.repeat(inputs[None], spec.lanes, axis=0)
 
     def read(logits):
         return np.einsum("k,ktn->tn", _sigmoid(logits), lanes)

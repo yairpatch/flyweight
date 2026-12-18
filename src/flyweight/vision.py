@@ -262,3 +262,156 @@ def image_token_offsets(tokens: Sequence[int], pad_id: int,
         offsets.append(index)
         index += run
     return offsets
+
+
+# Mistral 5 (Pixtral-style tower). mistral_common's ImageEncoder is the
+# reference: scale down to fit `max_image` px, round each side up to whole
+# merged tokens of 28 px, resize with OpenCV's float bicubic and normalize
+# with CLIP's mean/std. Its prompt layout is a row of [IMG] per token row,
+# each row closed by [IMG_BREAK] and the last by [IMG_END].
+MISTRAL5_IMAGE_MEAN = (0.48145466, 0.4578275, 0.40821073)
+MISTRAL5_IMAGE_STD = (0.26862954, 0.26130258, 0.27577711)
+MISTRAL5_IMAGE_TOKENS = ("[IMG]", "[IMG_BREAK]", "[IMG_END]")
+
+
+def mistral5_image_grid(width: int, height: int, *, max_image: int = 1540,
+                        token_px: int = 28, max_tokens: int = 0) -> tuple[int, int]:
+    """(columns, rows) of merged tokens a ``width`` x ``height`` picture takes.
+
+    mistral_common's rule, then, when that is over ``max_tokens``, the same
+    rule on a picture scaled down until it fits: the tower's workspace is
+    sized for that many tokens at load.
+    """
+    def grid(scale: float) -> tuple[int, int]:
+        w, h = float(width), float(height)
+        if scale > 1:
+            w, h = round(w / scale), round(h / scale)
+        return (max(1, (int(w) - 1) // token_px + 1),
+                max(1, (int(h) - 1) // token_px + 1))
+
+    scale = max(width / max_image, height / max_image)
+    columns, rows = grid(scale)
+    if max_tokens <= 0 or columns * rows <= max_tokens:
+        return columns, rows
+    scale = max(scale, 1.0)
+    while columns * rows > max_tokens:
+        if columns == 1 and rows == 1:
+            break
+        # The ratio overshoots by the rounding up of each side; step until it fits.
+        scale *= max(1.01, (columns * rows / max_tokens) ** 0.5)
+        columns, rows = grid(scale)
+    return columns, rows
+
+
+def mistral5_image_tokens(columns: int, rows: int, ids: Sequence[int]) -> list[int]:
+    """The prompt tokens of one picture: ``ids`` is ([IMG], [IMG_BREAK], [IMG_END])."""
+    image, line_break, end = ids
+    out = ([image] * columns + [line_break]) * rows
+    out[-1] = end
+    return out
+
+
+def _cubic_taps(source: int, target: int) -> tuple[Any, Any]:
+    """OpenCV's INTER_CUBIC taps along one axis: indices [target][4], weights [target][4].
+
+    Centers map as (d + 0.5) * scale - 0.5, A = -0.75, edges replicate, and
+    nothing widens when shrinking (OpenCV does not antialias).
+    """
+    import numpy as np
+
+    scale = source / target
+    position = (np.arange(target, dtype=np.float64) + 0.5) * scale - 0.5
+    base = np.floor(position)
+    fraction = (position - base).astype(np.float32)
+    a = np.float32(-0.75)
+    x = fraction
+    weights = np.stack([
+        ((a * (x + 1) - 5 * a) * (x + 1) + 8 * a) * (x + 1) - 4 * a,
+        ((a + 2) * x - (a + 3)) * x * x + 1,
+        ((a + 2) * (1 - x) - (a + 3)) * (1 - x) * (1 - x) + 1,
+        np.zeros_like(x),
+    ], axis=1).astype(np.float32)
+    weights[:, 3] = 1 - weights[:, 0] - weights[:, 1] - weights[:, 2]
+    index = base.astype(np.int64)[:, None] + np.arange(-1, 3)[None, :]
+    return np.clip(index, 0, source - 1), weights
+
+
+def resize_bicubic_like_opencv(rgb: Any, width: int, height: int) -> Any:
+    """``cv2.resize(float32 HWC, (width, height), INTER_CUBIC)`` in numpy."""
+    import numpy as np
+
+    image = np.asarray(rgb, dtype=np.float32)
+    if image.shape[1] == width and image.shape[0] == height:
+        return image.copy()
+    columns, column_weights = _cubic_taps(image.shape[1], width)
+    rows, row_weights = _cubic_taps(image.shape[0], height)
+    # Horizontal first, as OpenCV does, then vertical; both in float32.
+    across = np.zeros((image.shape[0], width, image.shape[2]), dtype=np.float32)
+    for k in range(4):
+        across += image[:, columns[:, k], :] * column_weights[:, k, None]
+    out = np.zeros((height, width, image.shape[2]), dtype=np.float32)
+    for k in range(4):
+        out += across[rows[:, k], :, :] * row_weights[:, k, None, None]
+    return out
+
+
+class Mistral5ImagePreprocessor:
+    """Decode, resize and normalize images for Mistral 5's tower, cached by
+    content digest as ImagePreprocessor is. ``tokens`` of a result counts
+    the tower's rows (the [IMG] positions), ``grid_w`` x ``grid_h``."""
+
+    def __init__(self, *, max_tokens: int, max_image: int = 1540, token_px: int = 28,
+                 capacity: int = 32):
+        self.max_tokens = int(max_tokens)
+        self.max_image = int(max_image)
+        self.token_px = int(token_px)
+        self._cache: OrderedDict[str, PreparedImage] = OrderedDict()
+        self._capacity = capacity
+
+    available = True
+
+    def prepare(self, image: ImageInput) -> PreparedImage:
+        cached = self._cache.get(image.digest)
+        if cached is not None:
+            self._cache.move_to_end(image.digest)
+            return cached
+        try:
+            import numpy as np
+            from PIL import Image
+        except ImportError:
+            raise ImageError(
+                "image input needs Pillow and numpy: pip install 'flyweight-llm[vision]'"
+            ) from None
+        try:
+            with Image.open(io.BytesIO(image.data)) as opened:
+                opened.load()
+                if opened.mode == "RGB":
+                    picture = opened.copy()
+                else:
+                    # As mistral_common does: transparency over white.
+                    rgba = opened.convert("RGBA")
+                    picture = Image.new("RGBA", rgba.size, "WHITE")
+                    picture.paste(rgba, (0, 0), rgba)
+                    picture = picture.convert("RGB")
+        except Exception:  # noqa: BLE001 - reported to the client
+            raise ImageError(
+                "could not decode image: not a supported image format"
+            ) from None
+        columns, rows = mistral5_image_grid(
+            picture.width, picture.height, max_image=self.max_image,
+            token_px=self.token_px, max_tokens=self.max_tokens)
+        width, height = columns * self.token_px, rows * self.token_px
+        resized = resize_bicubic_like_opencv(
+            np.asarray(picture, dtype=np.float32), width, height)
+        mean = np.asarray(MISTRAL5_IMAGE_MEAN, dtype=np.float32)
+        std = np.asarray(MISTRAL5_IMAGE_STD, dtype=np.float32)
+        pixels = ((resized / np.float32(255.0) - mean) / std).astype("<f4").tobytes()
+        prepared = PreparedImage(
+            pixels=pixels, width=width, height=height, tokens=columns * rows,
+            grid_h=rows, grid_w=columns,
+            hash=int.from_bytes(hashlib.blake2b(pixels, digest_size=8).digest(), "little"),
+        )
+        self._cache[image.digest] = prepared
+        while len(self._cache) > self._capacity:
+            self._cache.popitem(last=False)
+        return prepared

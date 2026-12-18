@@ -2035,10 +2035,11 @@ class _Mistral5Options(ctypes.Structure):
         ("device", ctypes.c_int32),
         ("device_mode", ctypes.c_int32),
         ("chunk_tokens", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
+        ("image_max_tokens", ctypes.c_uint32),
         ("expert_cache_bytes", ctypes.c_uint64),
         ("cache_type_k", ctypes.c_int32),
         ("cache_type_v", ctypes.c_int32),
+        ("vision_model", ctypes.c_void_p),
     ]
 
 
@@ -2049,17 +2050,54 @@ class _Mistral5Stats(ctypes.Structure):
         ("chunk_tokens", ctypes.c_uint32),
         ("expert_slots", ctypes.c_uint32),
         ("expert_total", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
+        ("hidden", ctypes.c_uint32),
         ("dense_bytes", ctypes.c_uint64),
         ("sequence_bytes", ctypes.c_uint64),
         ("expert_cache_bytes", ctypes.c_uint64),
         ("expert_hits", ctypes.c_uint64),
         ("expert_misses", ctypes.c_uint64),
         ("expert_uploads", ctypes.c_uint64),
+        ("image_max_tokens", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("vision_bytes", ctypes.c_uint64),
     ]
 
 
 MISTRAL5_CACHE_TYPES = ("f16", "q8_0")
+
+
+def is_mistral5_folder(path: "str | Path | None") -> bool:
+    """Mistral's own checkpoint folder (params.json beside the shards):
+    what ``--mmproj`` names to give a Mistral 5 GGUF its vision tower."""
+    return path is not None and Path(path).is_dir() and (Path(path) / "params.json").is_file()
+
+
+def mistral5_has_vision(model: "V2Model") -> bool:
+    return any(tensor.get("name") == "v.patch_embd.weight" for tensor in model.tensors())
+
+
+def open_mistral5_vision(
+    model: "V2Model", mmproj: "str | Path | None"
+) -> "tuple[bool, V2Model | None]":
+    """Where a Mistral 5 runtime's vision tower comes from: (tower available,
+    a separate model to read it from). The text checkpoint's own tensors when
+    it has them (Mistral's folder); else Mistral's folder by ``--mmproj``,
+    since the GGUFs published so far carry no tower."""
+    if mmproj is None:
+        return mistral5_has_vision(model), None
+    if not is_mistral5_folder(mmproj):
+        raise V2Error(f"--mmproj for Mistral 5 is Mistral's checkpoint folder "
+                      f"(with params.json), not {mmproj}")
+    source = V2Model(mmproj)
+    try:
+        if not mistral5_has_vision(source):
+            raise V2Error(f"{mmproj} has no vision tower")
+        if str(source.info["architecture"]) != "mistral5":
+            raise V2Error(f"{mmproj} is not a Mistral 5 checkpoint")
+    except BaseException:
+        source.close()
+        raise
+    return True, source
 
 
 def mistral5_cache_types(
@@ -2100,6 +2138,7 @@ class Mistral5Runtime:
         self, model: "V2Model", capacity: int = 4096, slots: int = 1, *,
         device: int = 0, mode: str = "auto", chunk_tokens: int = 0,
         expert_cache_bytes: int = 0, cache_type_k: str = "f16", cache_type_v: str = "f16",
+        image_max_tokens: int = 0, vision_model: "V2Model | None" = None,
     ):
         if mode not in self._DEVICE_MODES:
             raise ValueError(f"mode must be one of {sorted(self._DEVICE_MODES)}")
@@ -2116,6 +2155,11 @@ class Mistral5Runtime:
             (lib.flyweight_v2_mistral5_position, [handle, u32, ctypes.POINTER(u32)]),
             (lib.flyweight_v2_mistral5_eval, [
                 handle, u32, ctypes.POINTER(u32), u32, ctypes.POINTER(ctypes.c_float)]),
+            (lib.flyweight_v2_mistral5_encode_image, [
+                handle, ctypes.c_void_p, u32, u32, ctypes.c_void_p]),
+            (lib.flyweight_v2_mistral5_eval_embedded, [
+                handle, u32, ctypes.POINTER(u32), u32, ctypes.POINTER(u32), ctypes.c_void_p, u32,
+                ctypes.POINTER(ctypes.c_float)]),
             (lib.flyweight_v2_mistral5_state_size, [handle, u32, ctypes.POINTER(u64)]),
             (lib.flyweight_v2_mistral5_state_save, [handle, u32, ctypes.c_void_p, u64]),
             (lib.flyweight_v2_mistral5_state_load, [handle, u32, ctypes.c_char_p, u64]),
@@ -2132,7 +2176,11 @@ class Mistral5Runtime:
             expert_cache_bytes=int(expert_cache_bytes),
             cache_type_k=CACHE_TYPE_CODES[cache_type_k],
             cache_type_v=CACHE_TYPE_CODES[cache_type_v],
+            image_max_tokens=max(0, int(image_max_tokens)),
+            vision_model=vision_model._handle.value if vision_model is not None else None,
         )
+        # The tower reads its tensors from this model for as long as it runs.
+        self._vision_model = vision_model
         self._check(self._lib.flyweight_v2_mistral5_create(
             model._handle, ctypes.byref(options), ctypes.byref(self._handle)))
         stats = self.stats
@@ -2170,25 +2218,76 @@ class Mistral5Runtime:
     def set_progress(self, callback: Any) -> None:
         self._progress = callback
 
-    def eval_into(self, tokens: Sequence[int], slot: int = 0) -> None:
+    def eval_into(
+        self, tokens: Sequence[int], slot: int = 0,
+        embedded: "tuple[Sequence[int], Any] | None" = None,
+    ) -> None:
+        """Append tokens. `embedded`, (positions, rows), puts rows of the
+        model's hidden width (float32, row-major, anything with the buffer
+        protocol) in place of the embeddings of the tokens at those ascending
+        positions: an image's rows from the vision tower."""
         if not tokens:
             raise ValueError("eval needs at least one token")
         total = len(tokens)
+        positions: list[int] = []
+        rows: Any = None
+        width = 0
+        if embedded is not None and len(embedded[0]):
+            positions = [int(p) for p in embedded[0]]
+            if any(b <= a for a, b in zip(positions, positions[1:])) or positions[-1] >= total \
+                    or positions[0] < 0:
+                raise ValueError("embedded positions must ascend within the tokens")
+            view = memoryview(embedded[1]).cast("B")
+            if view.nbytes % (4 * len(positions)):
+                raise ValueError("embedded rows do not split into one row per position")
+            width = view.nbytes // (4 * len(positions))
+            rows = (ctypes.c_uint8 * view.nbytes).from_buffer_copy(view)
         # One native call per chunk when someone is watching, so a long prompt
         # reports as it goes and can be abandoned between chunks.
         step = self._chunk if self._progress is not None and self._chunk else total
+        taken = 0
         for offset in range(0, total, step):
             piece = tokens[offset : offset + step]
             end = offset + len(piece)
             buffer = (ctypes.c_uint32 * len(piece))(*piece)
-            self._check(self._lib.flyweight_v2_mistral5_eval(
-                self._handle, slot, buffer, len(piece),
-                self._logits if end == total else None))
+            logits = self._logits if end == total else None
+            here = taken
+            while taken < len(positions) and positions[taken] < end:
+                taken += 1
+            if taken > here:
+                at = (ctypes.c_uint32 * (taken - here))(*(p - offset for p in positions[here:taken]))
+                self._check(self._lib.flyweight_v2_mistral5_eval_embedded(
+                    self._handle, slot, buffer, len(piece), at,
+                    ctypes.addressof(rows) + here * width * 4, taken - here, logits))
+            else:
+                self._check(self._lib.flyweight_v2_mistral5_eval(
+                    self._handle, slot, buffer, len(piece), logits))
             if self._progress is not None and self._progress(end, total) is False:
                 raise V2Error("prefill cancelled")
 
-    def eval(self, tokens: Sequence[int], slot: int = 0) -> Any:
-        self.eval_into(tokens, slot)
+    @property
+    def hidden_size(self) -> int:
+        return int(self.stats["hidden"])
+
+    def encode_image(self, pixels: Any, height: int, width: int) -> Any:
+        """The vision tower: pixels [height][width][3] (float32, normalized,
+        sides multiples of 28) -> (height / 28) * (width / 28) rows of the
+        hidden width, float32, for ``eval``'s ``embedded``."""
+        view = memoryview(pixels).cast("B")
+        if view.nbytes != 3 * height * width * 4:
+            raise ValueError("pixels must be float32 [height][width][3]")
+        source = (ctypes.c_uint8 * view.nbytes).from_buffer_copy(view)
+        count = (height // 28) * (width // 28) * self.hidden_size
+        rows = (ctypes.c_float * count)()
+        self._check(self._lib.flyweight_v2_mistral5_encode_image(
+            self._handle, ctypes.addressof(source), height, width, ctypes.addressof(rows)))
+        if _numpy is not None:
+            return _numpy.frombuffer(rows, dtype=_numpy.float32).reshape(-1, self.hidden_size).copy()
+        return rows
+
+    def eval(self, tokens: Sequence[int], slot: int = 0,
+             embedded: "tuple[Sequence[int], Any] | None" = None) -> Any:
+        self.eval_into(tokens, slot, embedded)
         if _numpy is not None:
             return _numpy.frombuffer(self._logits, dtype=_numpy.float32).copy()
         return list(self._logits)

@@ -120,15 +120,22 @@ typedef struct FlyweightV2Mistral5Options {
     uint32_t context_limit, slots;
     int32_t device, device_mode;
     uint32_t chunk_tokens;        /* prefill chunk on the GPU; 0 = automatic */
-    uint32_t reserved;
+    /* The vision tower, for pictures of up to this many tokens (4 patches
+       each); 0 = none. Its workspace is reserved before the expert cache. */
+    uint32_t image_max_tokens;
     uint64_t expert_cache_bytes;  /* GPU expert cache; 0 = what is left over */
     /* GPU attention cache: 1=f16 or 3=q8_0. The host's is always f32. */
     int32_t cache_type_k, cache_type_v;
+    /* Where the tower's tensors are: Mistral's folder opened on its own, for
+       a GGUF that has none. Null = the model itself. */
+    const FlyweightV2Model* vision_model;
 } FlyweightV2Mistral5Options;
 typedef struct FlyweightV2Mistral5Stats {
-    uint32_t vocabulary, uses_gpu, chunk_tokens, expert_slots, expert_total, reserved;
+    uint32_t vocabulary, uses_gpu, chunk_tokens, expert_slots, expert_total, hidden;
     uint64_t dense_bytes, sequence_bytes, expert_cache_bytes;
     uint64_t expert_hits, expert_misses, expert_uploads;
+    uint32_t image_max_tokens, reserved;   /* the vision tower; 0 = none */
+    uint64_t vision_bytes;
 } FlyweightV2Mistral5Stats;
 FLYWEIGHT_V2_API int flyweight_v2_mistral5_create(const FlyweightV2Model* model, const FlyweightV2Mistral5Options* options, FlyweightV2Mistral5Runtime** out);
 FLYWEIGHT_V2_API void flyweight_v2_mistral5_destroy(FlyweightV2Mistral5Runtime* runtime);
@@ -137,6 +144,15 @@ FLYWEIGHT_V2_API int flyweight_v2_mistral5_position(const FlyweightV2Mistral5Run
 /* Append `count` tokens to a sequence; `logits` (one float per vocabulary
    entry, or null) receives the last token's. */
 FLYWEIGHT_V2_API int flyweight_v2_mistral5_eval(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, const uint32_t* tokens, uint32_t count, float* logits);
+/* The same, with `embedded_count` rows of the model's hidden width (`rows`,
+   row-major) standing in for the embeddings of tokens at[0..embedded_count),
+   positions within `tokens` in ascending order: an image's, from the vision
+   tower. */
+/* The vision tower (image_max_tokens > 0, GPU runtimes): pixels [height]
+   [width][3], normalized, each side a multiple of 28 -> `rows`, (height / 28) *
+   (width / 28) rows of the model's hidden width, for eval_embedded. */
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_encode_image(FlyweightV2Mistral5Runtime* runtime, const float* pixels, uint32_t height, uint32_t width, float* rows);
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_eval_embedded(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, const uint32_t* tokens, uint32_t count, const uint32_t* at, const float* rows, uint32_t embedded_count, float* logits);
 FLYWEIGHT_V2_API int flyweight_v2_mistral5_state_size(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, uint64_t* bytes);
 FLYWEIGHT_V2_API int flyweight_v2_mistral5_state_save(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, void* buffer, uint64_t bytes);
 FLYWEIGHT_V2_API int flyweight_v2_mistral5_state_load(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, const void* buffer, uint64_t bytes);

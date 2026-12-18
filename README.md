@@ -28,7 +28,7 @@ toolkit needed. **[Download it](#the-easy-way-download-the-app)**, or run
 | LFM2 / LFM2-MoE (LFM2.5) | GGUF | Gated short-conv + GQA hybrid; native pythonic tool calls; no speculative decoding |
 | Nemotron 3.5 Bolt (`nemotron_h_moe`) | GGUF | Mamba-2 + GQA + latent-MoE hybrid; routed experts on the CPU; no speculative decoding |
 | Inkling 2 Mini (`inkling2`) | GGUF | Loopable MoE transformer with SiTU experts, relative-position attention and short convolutions. Runs on its own CPU runtime; prefill is one token at a time |
-| Mistral 5 Nano "NemoChonk" (`mistral5`, `nemochonk`) | GGUF; Mistral's own checkpoint folder | Gated DeltaNet + sparse attention + latent-MoE hybrid on its own runtime, with a GPU cache for routed experts. Loads the published MXFP4 weights without converting them. Pick an MXFP4 GGUF: experts of any other type all run on the CPU. Native reasoning and tool calls; no speculative decoding or image input yet |
+| Mistral 5 Nano "NemoChonk" (`mistral5`, `nemochonk`) | GGUF; Mistral's own checkpoint folder | Gated DeltaNet + sparse attention + latent-MoE hybrid on its own runtime, with a GPU cache for routed experts. Loads the published MXFP4 weights without converting them. Pick an MXFP4 GGUF: experts of any other type all run on the CPU. Native reasoning and tool calls; image input on the GPU (the tower from Mistral's folder, `--mmproj` for a GGUF); no speculative decoding yet |
 
 Image generation with [Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo)
 or [Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) (RGBA out)
@@ -492,6 +492,18 @@ one token per 32x32 block), counted as prompt tokens, and never re-encoded
 when it sits inside a reused prefix. Without a tower an image part degrades
 to a visible `[image omitted]` note rather than failing the request.
 
+Mistral 5 reads its tower from Mistral's own checkpoint folder: served from
+that folder it is there already, and a GGUF (none published so far carries the
+tower) takes the folder as `--mmproj`. The tower runs on the GPU only, with
+its weights streamed from the host; `--image-max-tokens` (one token per 28x28
+block here) sizes the GPU memory it reserves at load, 563 MiB for the default
+1024, and `0` leaves it out:
+
+~~~bash
+flyweight serve NemoChonk-Nano-95B-A7B-Preview-BF16-MXFP4-00001-of-00002.gguf \
+    --mmproj NemoChonk-Nano-95B-A7B-Preview/
+~~~
+
 ### Images out
 
 `--image-model DIR` loads a diffusers snapshot of
@@ -658,7 +670,8 @@ when serving.
 - Qwen3.8-Flash-Next's MTP needs a release with a draft block (the Q4_K_XL
   builds) or the standalone MTP file.
 - Vision covers still images through a GGUF `mmproj` on the Qwen 3.5 family
-  and Flash-Next. The safetensors loader drops the tower. Towers with
+  and Flash-Next, and through Mistral's folder on Mistral 5 (GPU only). The
+  Qwen safetensors loader drops the tower. Towers with
   deepstack layers are refused.
 - Gemma 4 has no MTP and its routed experts must be Q4_0 (the QAT release).
 - BailingMoE3 interleaves its slots rather than batching them, so

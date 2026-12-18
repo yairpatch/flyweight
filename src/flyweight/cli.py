@@ -612,12 +612,15 @@ def _add_runtime_options(
         placement, "--mmproj", type=Path, metavar="PATH",
         help="vision tower (llama.cpp mmproj-*.gguf, qwen3vl_merger projector) "
              "for image input on Qwen 3.5-family and Qwen3.8-Flash-Next "
-             "checkpoints",
+             "checkpoints; for a Mistral 5 GGUF, Mistral's own checkpoint "
+             "folder, whose tower it reads",
     )
     add(
         placement, "--image-max-tokens", type=int, default=1024, metavar="N",
         help="largest merged-token budget an image is resized to (each token "
-             "covers a 32x32 pixel block; default 1024)",
+             "covers a 32x32 pixel block, 28x28 on Mistral 5; default 1024; "
+             "Mistral 5 reserves its tower's GPU memory for it at load, 0 "
+             "leaves the tower out)",
     )
     add(
         placement, "--image-urls", choices=("allow", "deny"), default="allow",
@@ -1638,8 +1641,12 @@ def _plan(args: argparse.Namespace) -> int:
 
     _validate_runtime_args(args)
     _select_backend(args)
+    from .v2 import is_mistral5_folder, open_mistral5_vision
+
     mmproj = getattr(args, "mmproj", None)
-    with V2Model(args.model, mtp_model=args.mtp_model, mmproj=mmproj,
+    mistral5_vision = mmproj if is_mistral5_folder(mmproj) else None
+    with V2Model(args.model, mtp_model=args.mtp_model,
+                 mmproj=None if mistral5_vision is not None else mmproj,
                  ple=getattr(args, "ple", None)) as model:
         if str(model.config["architecture"]) == "raon1":
             from .v2 import RaonRuntime
@@ -1669,14 +1676,23 @@ def _plan(args: argparse.Namespace) -> int:
             from .v2 import Mistral5Runtime
 
             cache_type_k, cache_type_v = _mistral5_cache_types(args, args.context_window)
-            with Mistral5Runtime(
-                model, capacity=args.context_window,
-                slots=getattr(args, "parallel_sequences", 1),
-                device=getattr(args, "device", 0),
-                expert_cache_bytes=getattr(args, "gpu_cache_mib", 0) * 1024**2,
-                cache_type_k=cache_type_k, cache_type_v=cache_type_v,
-            ) as mistral5:
-                stats, cache_types = mistral5.stats, mistral5.cache_types
+            image_tokens = max(0, int(getattr(args, "image_max_tokens", 1024)))
+            has_vision, vision_source = (
+                open_mistral5_vision(model, mistral5_vision) if image_tokens else (False, None))
+            try:
+                with Mistral5Runtime(
+                    model, capacity=args.context_window,
+                    slots=getattr(args, "parallel_sequences", 1),
+                    device=getattr(args, "device", 0),
+                    expert_cache_bytes=getattr(args, "gpu_cache_mib", 0) * 1024**2,
+                    cache_type_k=cache_type_k, cache_type_v=cache_type_v,
+                    image_max_tokens=image_tokens if has_vision else 0,
+                    vision_model=vision_source,
+                ) as mistral5:
+                    stats, cache_types = mistral5.stats, mistral5.cache_types
+            finally:
+                if vision_source is not None:
+                    vision_source.close()
             print(json.dumps({**stats, "cache_type_k": cache_types[0],
                               "cache_type_v": cache_types[1]}, indent=2) if args.json
                   else format_mistral5_placement(stats, cache_types))
