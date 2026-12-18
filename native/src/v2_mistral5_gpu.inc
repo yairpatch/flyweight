@@ -82,6 +82,22 @@ public:
 
     void run(std::uint32_t slot, const std::uint32_t* tokens, int count, float* logits,
              const Embedded& embedded = {}) {
+        if (lend_max_ && count > base_chunk_) {
+            const int rows = std::min(lend_max_, (count + kMicro - 1) / kMicro * kMicro);
+            lend(rows);
+            struct GiveBack {
+                DeviceForward& self;
+                ~GiveBack() {
+                    try { self.give_back(); } catch (...) {}
+                }
+            } give_back_after{*this};
+            for (int at = 0; at < count; at += rows) {
+                const int take = std::min(rows, count - at);
+                forward(sequences_[slot], tokens + at, take, at + take == count ? logits : nullptr,
+                        embedded, static_cast<std::uint32_t>(at));
+            }
+            return;
+        }
         for (int at = 0; at < count; at += chunk_) {
             const int take = std::min(chunk_, count - at);
             forward(sequences_[slot], tokens + at, take, at + take == count ? logits : nullptr,
@@ -130,7 +146,7 @@ public:
             out.image_max_tokens = vision_->max_tokens();
             out.vision_bytes = vision_->bytes();
         }
-        out.chunk_tokens = static_cast<std::uint32_t>(chunk_);
+        out.chunk_tokens = static_cast<std::uint32_t>(lend_max_ ? lend_max_ : chunk_);
         out.expert_slots = cache_slots_;
         out.expert_total = static_cast<std::uint32_t>(slot_of_.size());
         out.dense_bytes = dense_bytes_;
@@ -188,6 +204,11 @@ private:
     // stored as the keys are, or as Q8_0 beside turbo keys.
     const std::int32_t key_type_, value_type_, index_type_;
     int chunk_ = 0, micro_ = 0, query_rows_ = 0;
+    // Lending: the chunk buffers live in base_region_ for base_chunk_ rows;
+    // a longer read carves them for up to lend_max_ rows out of the expert
+    // arena's last lent_slots_ slots instead, and gives them back after.
+    int base_chunk_ = 0, lend_max_ = 0, lent_slots_ = 0;
+    std::uint64_t base_region_ = 0;
     int max_inputs_ = 0, raw_width_ = 0;
     bool tensor_cores_ = false, vision_tensor_cores_ = false;
     std::uint64_t stream_ = 0, copy_stream_ = 0, routed_event_ = 0;
@@ -274,6 +295,7 @@ private:
     static constexpr std::int32_t kCacheF32 = 0, kCacheF16 = 1, kCacheBF16 = 2, kCacheQ8 = 3,
                                   kCacheTurbo3 = 4, kCacheTurbo4 = 5;
     static constexpr int kMicro = 512;
+    static constexpr std::uint32_t kMaxChunk = 16384;
     // The most pieces a few query rows' attention values are split into.
     static constexpr int kValueSplits = 32;
     static constexpr int kRing = 32, kRingBatch = 8;
@@ -525,15 +547,18 @@ private:
 
     // The scratch a chunk of `chunk` tokens needs. Assigns the pointers when
     // `commit` is set; only adds the sizes up otherwise.
-    std::uint64_t workspace(int chunk, bool commit) {
+    // The device buffers of a chunk of `chunk` rows: their size, and with
+    // `commit` their addresses, each allocated, or carved in order from
+    // `carve` (which re-carving with the same chunk reproduces exactly).
+    std::uint64_t workspace(int chunk, bool commit, std::uint64_t carve = 0) {
         const auto& g = w_.geometry;
         const auto& d = g.delta;
         const std::uint64_t T = chunk, M = std::min(chunk, kMicro), n = g.hidden, F = sizeof(float);
         std::uint64_t total = 0;
         const auto take = [&](std::uint64_t& pointer, std::uint64_t bytes) {
             bytes = align(std::max<std::uint64_t>(bytes, 256));
+            if (commit) pointer = carve ? carve + total : alloc(bytes);
             total += bytes;
-            if (commit) pointer = alloc(bytes);
         };
         std::uint64_t raw = 0, convolved = 0, mixed = 0, wide = 0, inputs = n, experts = 0, used = 0, latent = 0, hidden = 0;
         bool attends = false;
@@ -611,18 +636,166 @@ private:
             max_inputs_ = static_cast<int>(inputs);
             batch_routes_ = batch;
             table_bytes_ = tables;
-            stage_embedding_ = alloc_host<float>(T * n);
-            stage_logits_ = alloc_host<float>(g.vocab);
-            if (experts) {
-                stage_ids_ = alloc_host<std::int32_t>(T * used);
-                stage_weights_ = alloc_host<float>(T * used);
-                stage_latents_ = alloc_host<float>(T * latent);
-                stage_sums_ = alloc_host<float>(T * latent);
-                stage_mask_ = alloc_host<std::uint8_t>(T * used);
-                stage_tables_ = alloc_host<std::uint8_t>(tables);
-            }
         }
         return total;
+    }
+
+    // The pinned host side of the widest chunk this runtime reads.
+    void stage_host(int chunk) {
+        const auto& g = w_.geometry;
+        const std::uint64_t T = chunk, n = g.hidden;
+        std::uint64_t experts = 0, used = 0, latent = 0;
+        for (const auto& block : w_.blocks) {
+            if (block.layout.feed != Feed::experts) continue;
+            experts = std::max<std::uint64_t>(experts, block.experts.count);
+            used = std::max<std::uint64_t>(used, block.experts.used);
+            latent = std::max<std::uint64_t>(latent, block.experts.latent);
+        }
+        stage_embedding_ = alloc_host<float>(T * n);
+        stage_logits_ = alloc_host<float>(g.vocab);
+        if (experts) {
+            stage_ids_ = alloc_host<std::int32_t>(T * used);
+            stage_weights_ = alloc_host<float>(T * used);
+            stage_latents_ = alloc_host<float>(T * latent);
+            stage_sums_ = alloc_host<float>(T * latent);
+            stage_mask_ = alloc_host<std::uint8_t>(T * used);
+            stage_tables_ = alloc_host<std::uint8_t>(T * used * 32 + (experts + 64) * 1024);
+        }
+    }
+
+    // --- Lending ------------------------------------------------------------------
+
+    // Carve a chunk of `rows` rows out of the arena's last slots. Whatever
+    // occupies them moves out first: a ring entry to another slot, a cached
+    // expert over the weakest one elsewhere when it scores higher (else it
+    // goes), so the cache loses its least used experts.
+    void lend(int rows) {
+        const std::uint64_t bytes = workspace(rows, false);
+        const int total = static_cast<int>(cache_slots_) + kRing;
+        const int count = static_cast<int>((bytes + slot_bytes_ - 1) / slot_bytes_);
+        const int first = total - count;
+        // Nothing queued may still read or write a slot that moves.
+        for (const auto stream : {stream_, copy_stream_, expert_stream_})
+            check(flyweight_gpu_stream_sync(stream), "finish before lending");
+        std::fill(pending_.begin(), pending_.end(), 0);
+        std::vector<int> spare;
+        for (const int slot : free_slots_)
+            if (slot < first) spare.push_back(slot);
+        std::vector<int> outside;   // residents outside, weakest last
+        for (const int key : resident_)
+            if (slot_of_[key] < first) outside.push_back(key);
+        std::sort(outside.begin(), outside.end(),
+                  [&](int a, int b) { return score_[a] > score_[b]; });
+        const auto evict = [&](int key) {
+            slot_of_[key] = -1;
+            const int at = resident_at_[key];
+            resident_[at] = resident_.back();
+            resident_at_[resident_[at]] = at;
+            resident_.pop_back();
+            resident_at_[key] = -1;
+        };
+        // A slot outside for something that has to leave: a spare one, or the
+        // weakest resident's when `score` beats it (a ring entry always does).
+        const auto room = [&](double score) {
+            if (!spare.empty()) {
+                const int slot = spare.back();
+                spare.pop_back();
+                return slot;
+            }
+            if (outside.empty() || score_[outside.back()] >= score) return -1;
+            const int key = outside.back();
+            outside.pop_back();
+            const int slot = slot_of_[key];
+            evict(key);
+            return slot;
+        };
+        for (auto& entry : ring_) {
+            if (entry.slot < first) continue;
+            entry.slot = room(std::numeric_limits<double>::infinity());
+            if (entry.slot < 0) throw std::runtime_error("mistral5 cannot lend the expert ring's slots");
+        }
+        std::vector<int> inside;    // residents inside, strongest first
+        for (const int key : resident_)
+            if (slot_of_[key] >= first) inside.push_back(key);
+        std::sort(inside.begin(), inside.end(), [&](int a, int b) { return score_[a] > score_[b]; });
+        for (const int key : inside) {
+            const int slot = room(score_[key]);
+            if (slot < 0) {
+                evict(key);
+                continue;
+            }
+            check(flyweight_gpu_copy_device(arena_ + static_cast<std::uint64_t>(slot) * slot_bytes_,
+                                            arena_ + static_cast<std::uint64_t>(slot_of_[key]) * slot_bytes_,
+                                            slot_bytes_, stream_), "move an expert");
+            slot_of_[key] = slot;
+        }
+        free_slots_ = std::move(spare);
+        lent_slots_ = count;
+        workspace(rows, true, arena_ + static_cast<std::uint64_t>(first) * slot_bytes_);
+    }
+
+    // The lent slots back to the cache and the chunk buffers back to
+    // base_region_, then the slots filled.
+    void give_back() {
+        if (!lent_slots_) return;
+        for (const auto stream : {stream_, copy_stream_, expert_stream_})
+            check(flyweight_gpu_stream_sync(stream), "finish before giving back");
+        const int total = static_cast<int>(cache_slots_) + kRing;
+        for (int slot = total - lent_slots_; slot < total; ++slot) free_slots_.push_back(slot);
+        lent_slots_ = 0;
+        workspace(base_chunk_, true, base_region_);
+        refill();
+    }
+    // Fill the free slots with the best scored experts not cached. Left
+    // empty, they would be filled by decoding instead, an upload in the way
+    // of each token that misses.
+    void refill() {
+        std::vector<int> keys;
+        for (int key = 0; key < static_cast<int>(slot_of_.size()); ++key)
+            if (slot_of_[key] < 0 && score_[key] > 0) keys.push_back(key);
+        const auto stronger = [&](int a, int b) { return score_[a] > score_[b]; };
+        if (keys.size() > free_slots_.size()) {
+            std::nth_element(keys.begin(), keys.begin() + free_slots_.size(), keys.end(), stronger);
+            keys.resize(free_slots_.size());
+        }
+        std::sort(keys.begin(), keys.end(), stronger);
+        const double mark = timing_.on ? now() : 0.0;
+        const int experts = static_cast<int>(expert_layers_[0]->count);
+        constexpr int kParts = 8;
+        RingEntry* entries[kRing];
+        for (std::size_t next = 0; next < keys.size(); next += kRing) {
+            const int count = static_cast<int>(std::min<std::size_t>(kRing, keys.size() - next));
+            const int* batch = keys.data() + next;
+            for (int i = 0; i < count; ++i) {
+                entries[i] = &ring_[ring_next_];
+                ring_next_ = (ring_next_ + 1) % ring_.size();
+                if (entries[i]->upload_recorded)
+                    check(flyweight_gpu_event_sync(entries[i]->uploaded), "wait for staging");
+            }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(matvec_threads())
+#endif
+            for (int task = 0; task < count * kParts; ++task)
+                stage_expert(*expert_layers_[batch[task / kParts] / experts], batch[task / kParts] % experts,
+                             entries[task / kParts]->stage, task % kParts, kParts);
+            for (int i = 0; i < count; ++i) {
+                auto& entry = *entries[i];
+                const int key = batch[i], slot = free_slots_.back();
+                free_slots_.pop_back();
+                check(flyweight_gpu_upload(arena_ + static_cast<std::uint64_t>(slot) * slot_bytes_,
+                                           entry.stage, slot_bytes_, copy_stream_), "upload an expert");
+                check(flyweight_gpu_event_record(entry.uploaded, copy_stream_), "record event");
+                entry.upload_recorded = true;
+                pending_[slot] = entry.uploaded;
+                slot_of_[key] = slot;
+                resident_at_[key] = static_cast<int>(resident_.size());
+                resident_.push_back(key);
+            }
+        }
+        uploads_ += keys.size();
+        if (timing_.on)
+            std::fprintf(stderr, "[flyweight] mistral5: refilled %zu experts in %.3f s (staging)\n",
+                         keys.size(), now() - mark);
     }
 
     void prepare(const FlyweightV2Mistral5Options& options, std::uint32_t slots) {
@@ -704,8 +877,14 @@ private:
                                                options.image_max_tokens, vision_tensor_cores_);
         const std::uint64_t fixed = dense + sequence_bytes_ + ring + margin + vision;
         // A chunk of any size needs most of the experts, so a prompt is faster
-        // the fewer chunks it takes.
-        int chunk = options.chunk_tokens ? static_cast<int>(std::min(options.chunk_tokens, 8192u)) : 8192;
+        // the fewer chunks it takes. Unless a chunk size is given (or
+        // FLYWEIGHT_MISTRAL5_LEND=0), only a micro-batch's buffers stay: a
+        // longer read borrows its chunk from the expert cache (lend()).
+        const char* lend_setting = std::getenv("FLYWEIGHT_MISTRAL5_LEND");
+        const bool lending = device_experts_ && !options.chunk_tokens &&
+            !(lend_setting && lend_setting[0] == '0');
+        int chunk = options.chunk_tokens ? static_cast<int>(std::min(options.chunk_tokens, kMaxChunk))
+                                         : lending ? kMicro : 8192;
         chunk = std::max(1, std::min(chunk, static_cast<int>(capacity_)));
         const int floor = std::min(chunk, 256);
         // An automatic chunk may take at most a fifth of what could hold experts.
@@ -720,7 +899,13 @@ private:
                 std::to_string(slots) + " x " + std::to_string(capacity_) + " tokens, and " +
                 std::to_string(free >> 20) + " MiB is free");
 
-        workspace(chunk, true);
+        base_chunk_ = chunk;
+        if (lending) {
+            base_region_ = alloc(scratch);
+            workspace(chunk, true, base_region_);
+        } else {
+            workspace(chunk, true);
+        }
         load_weights();
         load_sequences(slots);
         if (options.image_max_tokens)
@@ -728,14 +913,28 @@ private:
                                                     w_.geometry.norm_epsilon, options.image_max_tokens,
                                                     vision_tensor_cores_);
         if (device_experts_) load_cache(options, free - fixed - scratch);
+        // The widest lent chunk: up to kMaxChunk rows in steps of a
+        // micro-batch, its buffers at most a third of the cache
+        // (FLYWEIGHT_MISTRAL5_LEND_PERCENT, up to 90).
+        if (lending) {
+            int percent = 33;
+            if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_LEND_PERCENT"))
+                percent = std::clamp(std::atoi(setting), 0, 90);
+            const std::uint64_t budget = static_cast<std::uint64_t>(cache_slots_) * slot_bytes_ * percent / 100;
+            int rows = std::min(static_cast<int>(kMaxChunk), static_cast<int>(capacity_)) / kMicro * kMicro;
+            while (rows > chunk && workspace(rows, false) > budget) rows -= kMicro;
+            lend_max_ = rows > chunk ? rows : 0;
+        }
+        stage_host(std::max(chunk, lend_max_));
         std::fprintf(stderr,
                      "[flyweight] mistral5: GPU ready (dense %.1f GiB, %u sequence(s) %.2f GiB with "
-                     "%s keys and %s values, room for %u of %zu experts, %.1f GiB, chunk %d)\n",
+                     "%s keys and %s values, room for %u of %zu experts, %.1f GiB, chunk %d in %.2f GiB, "
+                     "up to %d lent)\n",
                      static_cast<double>(dense_bytes_) / (1ull << 30), slots,
                      static_cast<double>(sequence_bytes_) / (1ull << 30), type_name(key_type_),
                      type_name(value_type_), cache_slots_,
                      slot_of_.size(), static_cast<double>(cache_slots_ * slot_bytes_) / (1ull << 30),
-                     chunk_);
+                     chunk_, static_cast<double>(scratch) / (1ull << 30), lend_max_);
         if (!device_experts_ && !expert_layers_.empty())
             std::fprintf(stderr, "[flyweight] mistral5: the GPU caches MXFP4 experts only; this "
                                  "checkpoint's all run on the CPU\n");

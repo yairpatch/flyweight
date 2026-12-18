@@ -226,6 +226,31 @@ def test_a_restored_sequence_continues_identically(tmp_path, cache):
             runtime.load_state(snapshot[:-2], slot=1)
 
 
+def test_long_reads_borrow_their_chunk_from_the_expert_cache(tmp_path, monkeypatch):
+    # Experts big enough for a chunk's buffers to fit in the cache, which holds
+    # 120 of the 192. The first read (under the 512 rows of a micro-batch, so
+    # not lent) admits experts by swapping them into the upload ring's slots,
+    # the arena's last, which the next read then lends: those experts have to
+    # move out first, the ring too. Giving the slots back fills them again.
+    # The decoded tokens read moved and refilled experts.
+    monkeypatch.setenv("FLYWEIGHT_MISTRAL5_LEND_PERCENT", "90")
+    spec = make_spec(latent=128, expert_hidden=1024, experts=64)
+    tokens = _tokens(spec, 1710)
+    expected = reference_logits(spec, tokens)
+    # An f32 cache leaves nothing to round: any expert in the wrong place shows.
+    with Mistral5Runtime(_open(tmp_path, spec), capacity=1792, mode="gpu",
+                         expert_cache_bytes=16 << 20, cache_type_k="f32",
+                         cache_type_v="f32") as runtime:
+        assert runtime.stats["chunk_tokens"] == 1024
+        assert runtime.stats["expert_slots"] == 120
+        # Not lent, lent, decoded, lent, decoded.
+        for size in (500, 600, 2, 600) + (1,) * 8:
+            at = runtime.position()
+            logits = runtime.eval(tokens[at : at + size])
+            assert _error(logits, expected[at + size - 1]) < EXACT, at
+        assert runtime.stats["expert_slots"] == 120
+
+
 def test_the_host_runs_the_model_by_default_on_the_cpu_backend(tmp_path):
     with Mistral5Runtime(_open(tmp_path, make_spec()), capacity=16) as runtime:
         assert not runtime.uses_gpu
