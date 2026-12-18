@@ -69,6 +69,23 @@ def test_steps_and_batches_match_the_reference(tmp_path, shape, tolerance):
             assert _error(logits, expected[at + size - 1]) < tolerance, at
 
 
+@pytest.mark.parametrize("value_dim", [64, 40])
+@pytest.mark.parametrize("fewest", ["32", "1"], ids=["long-reads", "every-read"])
+def test_the_chunked_delta_product_matches_the_reference(tmp_path, monkeypatch, value_dim, fewest):
+    """128-wide keys take the WY kernels for reads of `fewest` rows or more;
+    the state they leave carries on into the sequential kernel and back."""
+    monkeypatch.setenv("FLYWEIGHT_MISTRAL5_DELTA_WY", fewest)
+    spec = make_spec(pattern="M-MEM", delta_heads=2, key_dim=128, value_dim=value_dim)
+    tokens = _tokens(spec, 300)
+    expected = reference_logits(spec, tokens)
+    with Mistral5Runtime(_open(tmp_path, spec), capacity=320, mode="gpu", chunk_tokens=128) as runtime:
+        # Over a chunk, under the window, single steps, and a partial WY chunk.
+        for size in (150, 2, 1, 1, 40, 3, 70, 1):
+            at = runtime.position()
+            logits = runtime.eval(tokens[at : at + size])
+            assert _error(logits, expected[at + size - 1]) < EXACT, (at, size)
+
+
 @pytest.mark.parametrize("cache_slots", [1, 5, 1000])
 @pytest.mark.parametrize("host_routes", ["0", "4", "1000"], ids=["stream", "mixed", "host"])
 def test_where_an_expert_runs_does_not_change_the_answer(

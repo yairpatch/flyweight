@@ -233,6 +233,15 @@ private:
     std::uint64_t lanes_ = 0;                                    // T
     std::uint64_t input_ = 0, update_ = 0, second_ = 0;          // M x hidden
     std::uint64_t raw_ = 0, convolved_ = 0, mixed_ = 0, hidden_ = 0;   // M
+    // The chunked delta product (see mistral5_delta_expand): M x updates
+    // steps in the WY kernels' layout, their intermediates, and a padded
+    // state. wy_constants_ holds Qwen's per-head decay factor and bias, -1
+    // and 0. Off (wy_ false) the sequential kernel walks the tokens.
+    bool wy_ = false;
+    int wy_min_rows_ = 32;
+    std::uint64_t wy_rows_ = 0, wy_beta_logits_ = 0, wy_decay_logits_ = 0, wy_attn_ = 0, wy_pmat_ = 0;
+    std::uint64_t wy_gcum_ = 0, wy_beta_ = 0, wy_qinv_ = 0, wy_kinv_ = 0, wy_w_ = 0, wy_u_ = 0;
+    std::uint64_t wy_core_ = 0, wy_state_ = 0, wy_constants_ = 0;
     std::uint64_t q8_ = 0, q8_scales_ = 0;                       // M
     std::uint64_t index_queries_ = 0, scores_ = 0, selected_ = 0, attention_logits_ = 0;
     std::uint64_t attention_parts_ = 0;                          // kValueSplits x one row's heads
@@ -493,7 +502,9 @@ private:
         for (const char* name : {
                  "mistral5_lane_init", "mistral5_lane_read", "mistral5_lane_write",
                  "mistral5_activate", "mistral5_layer_norm", "mistral5_delta_convolve",
-                 "mistral5_delta_chunk",
+                 "mistral5_delta_chunk", "mistral5_delta_expand", "mistral5_delta_state_copy",
+                 "mistral5_delta_finish", "mistral5_delta_history", "qwen_delta_wy_scores",
+                 "qwen_delta_wy_solve", "qwen_delta_state_pass",
                  "mistral5_attention_append", "mistral5_rotate_heads", "mistral5_index_scores", "mistral5_index_select",
                  "mistral5_attention_scores", "mistral5_attention_values", "mistral5_route",
                  "mistral5_expert_rows", "mistral5_expert_tile", "mistral5_expert_combine",
@@ -589,6 +600,16 @@ private:
         take(raw_, M * raw * F);
         take(convolved_, M * convolved * F);
         take(mixed_, M * mixed * F);
+        if (wy_) {
+            const std::uint64_t R = M * d.updates, H = d.heads, chunks = (R + 63) / 64;
+            take(wy_rows_, R * 3 * H * 128 * F);
+            for (auto* pointer : {&wy_beta_logits_, &wy_decay_logits_, &wy_gcum_, &wy_beta_, &wy_qinv_, &wy_kinv_})
+                take(*pointer, R * H * F);
+            take(wy_attn_, chunks * H * 64 * 64 * F);
+            take(wy_pmat_, chunks * H * 64 * 64 * F);
+            for (auto* pointer : {&wy_w_, &wy_u_, &wy_core_}) take(*pointer, R * H * 128 * F);
+            take(wy_state_, H * 128 * 128 * F);
+        }
         take(hidden_, M * wide * F);
         take(q8_, M * inputs);
         take(q8_scales_, M * (inputs / 32 + 2) * F);
@@ -880,6 +901,15 @@ private:
         // the fewer chunks it takes. Unless a chunk size is given (or
         // FLYWEIGHT_MISTRAL5_LEND=0), only a micro-batch's buffers stay: a
         // longer read borrows its chunk from the expert cache (lend()).
+        // FLYWEIGHT_MISTRAL5_DELTA_WY=0 keeps the sequential delta kernel;
+        // a number sets the fewest rows the chunked form takes (32).
+        const auto& d = w_.geometry.delta;
+        const char* wy_setting = std::getenv("FLYWEIGHT_MISTRAL5_DELTA_WY");
+        wy_ = d.key_dim == 128 && d.value_dim <= 128 && d.updates > 0 &&
+              std::any_of(w_.blocks.begin(), w_.blocks.end(),
+                          [](const auto& block) { return block.layout.mixer == Mixer::delta; }) &&
+              !(wy_setting && wy_setting[0] == '0');
+        if (wy_setting && std::atoi(wy_setting) > 0) wy_min_rows_ = std::atoi(wy_setting);
         const char* lend_setting = std::getenv("FLYWEIGHT_MISTRAL5_LEND");
         const bool lending = device_experts_ && !options.chunk_tokens &&
             !(lend_setting && lend_setting[0] == '0');
@@ -907,6 +937,13 @@ private:
             workspace(chunk, true);
         }
         load_weights();
+        if (wy_) {
+            std::vector<float> constants(d.heads, -1.0f);
+            constants.resize(2 * d.heads, 0.0f);
+            wy_constants_ = alloc(constants.size() * sizeof(float));
+            check(flyweight_gpu_upload_sync(wy_constants_, constants.data(), constants.size() * sizeof(float)),
+                  "upload delta constants");
+        }
         load_sequences(slots);
         if (options.image_max_tokens)
             vision_ = std::make_unique<VisionTower>(*vision_source, vision_source->config.mistral5.vision,
@@ -1258,11 +1295,38 @@ private:
         const int channels = static_cast<int>(d.query_size() + d.key_size() + d.value_size());
         launch("mistral5_delta_convolve", tiles(channels, 256), rows, 256, 0, raw_, cache.history,
                block.taps, convolved_, block.mixer_in.outputs, channels, static_cast<int>(g.conv));
-        launch("mistral5_delta_chunk", d.heads, 1, 256, 0, raw_, convolved_, cache.history, cache.delta,
-               block.rates, block.gain, mixed_, rows, block.mixer_in.outputs,
-               static_cast<int>(d.heads), static_cast<int>(d.key_dim), static_cast<int>(d.value_dim),
-               static_cast<int>(d.updates), static_cast<int>(d.update_major),
-               static_cast<int>(g.conv), g.decay_lower_bound, g.norm_epsilon);
+        const int heads = static_cast<int>(d.heads), key_dim = static_cast<int>(d.key_dim);
+        const int value_dim = static_cast<int>(d.value_dim), updates = static_cast<int>(d.updates);
+        const int stride = block.mixer_in.outputs;
+        if (wy_ && rows >= wy_min_rows_) {
+            const int steps = rows * updates;
+            const std::uint64_t factors = wy_constants_, zeros = wy_constants_ + d.heads * sizeof(float);
+            launch("mistral5_delta_expand", steps, heads, 128, 0, raw_, convolved_, block.rates, wy_rows_,
+                   wy_beta_logits_, wy_decay_logits_, stride, heads, key_dim, value_dim, updates,
+                   static_cast<int>(d.update_major), g.decay_lower_bound);
+            launch("mistral5_delta_state_copy", heads * key_dim, 1, 128, 0, cache.delta, wy_state_,
+                   key_dim, value_dim, 1);
+            const int chunks = static_cast<int>(tiles(steps, 64));
+            launch("qwen_delta_wy_scores", chunks, heads, 256, 0, wy_rows_, wy_beta_logits_,
+                   wy_decay_logits_, factors, zeros, wy_attn_, wy_pmat_, wy_gcum_, wy_beta_, wy_qinv_,
+                   wy_kinv_, steps, heads, heads);
+            launch("qwen_delta_wy_solve", chunks, heads, 256, 0, wy_rows_, wy_attn_, wy_gcum_, wy_beta_,
+                   wy_kinv_, wy_w_, wy_u_, steps, heads, heads);
+            // Value tiles of 32 past value_dim would only carry the padding.
+            launch("qwen_delta_state_pass", heads, tiles(value_dim, 32), 256, 0, wy_rows_, wy_pmat_, wy_gcum_,
+                   wy_qinv_, wy_kinv_, wy_w_, wy_u_, wy_state_, wy_core_, steps, heads, heads);
+            launch("mistral5_delta_state_copy", heads * key_dim, 1, 128, 0, cache.delta, wy_state_,
+                   key_dim, value_dim, 0);
+            launch("mistral5_delta_finish", rows, heads, 128, 0, wy_core_, raw_, block.gain, mixed_,
+                   stride, heads, key_dim, value_dim, updates, g.norm_epsilon);
+            launch("mistral5_delta_history", tiles(channels, 256), 1, 256, 0, raw_, cache.history, rows,
+                   stride, channels, static_cast<int>(g.conv));
+        } else {
+            launch("mistral5_delta_chunk", d.heads, 1, 256, 0, raw_, convolved_, cache.history, cache.delta,
+                   block.rates, block.gain, mixed_, rows, stride, heads, key_dim, value_dim, updates,
+                   static_cast<int>(d.update_major), static_cast<int>(g.conv), g.decay_lower_bound,
+                   g.norm_epsilon);
+        }
         project(block.mixer_out, mixed_, update_, rows);
     }
 

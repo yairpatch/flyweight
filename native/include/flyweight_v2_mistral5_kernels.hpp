@@ -321,6 +321,111 @@ void mistral5_delta_chunk(
 }
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
+// --- The delta product in chunked form ---------------------------------------
+//
+// A token's `updates` corrections are the steps of a gated delta rule over a
+// sequence `updates` times as long: step u of token t is row t * updates + u,
+// with the token's decay on its first step and none on the others, and the
+// query read after the last. That is what the WY kernels shared with Qwen
+// (qwen_delta_wy_scores, _solve, qwen_delta_state_pass) compute, with a
+// chunk's steps as matrix work instead of one token after another. They want
+// 128-wide heads laid out q | k | v with Qwen's decay, so these kernels expand
+// a chunk into that form, zero-padding the values to 128, and read the result
+// back.
+
+// Grid (rows * updates, heads), block 128. `expanded` rows are
+// q | k | v at 128 per head; the betas and decay logits are [row][head].
+// Qwen's pass takes the log decay as -softplus(logit): the logit handed over
+// is the one whose softplus is this model's (clamped) exponent, negated.
+extern "C" __global__
+void mistral5_delta_expand(
+    const float* raw, const float* mixed, const float* rates, float* expanded,
+    float* beta_logits, float* decay_logits,
+    int stride, int heads, int key_dim, int value_dim, int updates, int update_major,
+    float lower_bound
+) {
+    const int step = blockIdx.x, head = blockIdx.y, i = threadIdx.x;
+    const int t = step / updates, u = step - t * updates;
+    const int query_size = heads * key_dim, key_size = query_size * updates;
+    const int channels = query_size + key_size + heads * value_dim * updates;
+    const int entry = (update_major ? head : head * updates) + u * (update_major ? heads : 1);
+    const float* now = mixed + (long long)t * channels;
+    const int width = heads * 128;
+    float* out = expanded + (long long)step * 3 * width + head * 128;
+    out[i] = u == updates - 1 ? now[head * key_dim + i] : 0.0f;
+    out[width + i] = now[query_size + entry * key_dim + i];
+    out[2 * width + i] = i < value_dim ? now[query_size + key_size + entry * value_dim + i] : 0.0f;
+    if (i != 0) return;
+    const float* row = raw + (long long)t * stride + channels + heads * value_dim;
+    beta_logits[(long long)step * heads + head] = row[entry];
+    float logit = -1.0e30f;   // no decay: softplus(logit) is 0
+    if (u == 0) {
+        const float z = row[heads * updates + head] + rates[head * 2 + 1];
+        const float softplus = z > 20.0f ? z : log1pf(expf(z));
+        float exponent = -rates[head * 2] * softplus;
+        if (lower_bound < 0.0f) exponent = fmaxf(exponent, lower_bound);
+        const float y = -exponent;
+        logit = y > 20.0f ? y : logf(expm1f(y));
+    }
+    decay_logits[(long long)step * heads + head] = logit;
+}
+
+// A head's [key_dim][value_dim] state to or from the WY kernels'
+// [128][128]. Grid (heads * key_dim), block 128.
+extern "C" __global__
+void mistral5_delta_state_copy(float* state, float* padded, int key_dim, int value_dim, int to_padded) {
+    const int at = blockIdx.x, c = threadIdx.x;   // at = head * key_dim + key
+    const int head = at / key_dim, key = at - head * key_dim;
+    float* wide = padded + ((long long)head * 128 + key) * 128 + c;
+    if (to_padded) *wide = c < value_dim ? state[(long long)at * value_dim + c] : 0.0f;
+    else if (c < value_dim) state[(long long)at * value_dim + c] = *wide;
+}
+
+// The read after each token's last step, gated and normalized as
+// mistral5_delta_chunk ends a token. Grid (rows, heads), block 128.
+extern "C" __global__
+void mistral5_delta_finish(
+    const float* core, const float* raw, const float* gain, float* output,
+    int stride, int heads, int key_dim, int value_dim, int updates, float epsilon
+) {
+    __shared__ float powers[4];
+    const int t = blockIdx.x, head = blockIdx.y, c = threadIdx.x;
+    const int channels = heads * key_dim * (1 + updates) + heads * value_dim * updates;
+    float result = 0.0f;
+    if (c < value_dim) {
+        const float sum = core[((long long)(t * updates + updates - 1) * heads + head) * 128 + c];
+        const float gate = raw[(long long)t * stride + channels + head * value_dim + c];
+        result = sum * gate * mistral5_sigmoid(gate);
+    }
+    float power = result * result;
+    for (int offset = 16; offset > 0; offset >>= 1)
+        power += __shfl_down_sync(0xffffffff, power, offset);
+    if ((c & 31) == 0) powers[c >> 5] = power;
+    __syncthreads();
+    if (c >= value_dim) return;
+    const float total = powers[0] + powers[1] + powers[2] + powers[3];
+    const int at = head * value_dim + c;
+    output[(long long)t * heads * value_dim + at] =
+        result * rsqrtf(total / (float)value_dim + epsilon) * gain[at];
+}
+
+// The last conv-1 raw q | k | v rows, as mistral5_delta_chunk leaves them.
+// Grid (channels / 256), block 256.
+extern "C" __global__
+void mistral5_delta_history(const float* raw, float* history, int rows, int stride, int channels, int conv) {
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= channels) return;
+    // Ascending, because a chunk shorter than the window shifts the old rows
+    // down in place.
+    for (int j = 0; j < conv - 1; ++j) {
+        const int from = rows - (conv - 1) + j;
+        history[(long long)j * channels + channel] = from >= 0
+            ? raw[(long long)from * stride + channel]
+            : history[(long long)(conv - 1 + from) * channels + channel];
+    }
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // --- Sparse attention --------------------------------------------------------
 //
 // `raw` rows hold q | k | v | index key | index mix. `first` is how many
