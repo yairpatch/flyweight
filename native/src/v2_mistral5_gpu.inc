@@ -237,7 +237,7 @@ private:
     // steps in the WY kernels' layout, their intermediates, and a padded
     // state. wy_constants_ holds Qwen's per-head decay factor and bias, -1
     // and 0. Off (wy_ false) the sequential kernel walks the tokens.
-    bool wy_ = false;
+    bool wy_ = false, attention_mma_ = false;
     int wy_min_rows_ = 32;
     std::uint64_t wy_rows_ = 0, wy_beta_logits_ = 0, wy_decay_logits_ = 0, wy_attn_ = 0, wy_pmat_ = 0;
     std::uint64_t wy_gcum_ = 0, wy_beta_ = 0, wy_qinv_ = 0, wy_kinv_ = 0, wy_w_ = 0, wy_u_ = 0;
@@ -513,7 +513,8 @@ private:
                  "mistral5_attention_scores", "mistral5_attention_values", "mistral5_route",
                  "mistral5_expert_rows", "mistral5_expert_tile", "mistral5_expert_combine",
                  "mistral5_q8_matvec", "mistral5_attention_reduce", "mistral5_expert_mmq",
-                 "mistral5_expert_mmq64", "mistral5_expert_mmq128",
+                 "mistral5_expert_mmq64", "mistral5_expert_mmq128", "mistral5_attention_mma",
+                 "mistral5_attention_merge",
                  "mistral5_activate_q8",
                  "f32_matmul_tiled64", "bf16_matmul_tiled64", "qwen_f16_matmul_rows",
                  "q8_matmul_tiled", "quantize_q8_blocks_rows"})
@@ -849,6 +850,8 @@ private:
         // FLYWEIGHT_MISTRAL5_EXPERT_MMQ=0 keeps batched experts on the float kernel.
         const char* mmq_setting = std::getenv("FLYWEIGHT_MISTRAL5_EXPERT_MMQ");
         expert_mmq_ = tensor_cores_ && !(mmq_setting && mmq_setting[0] == '0');
+        const char* attention_setting = std::getenv("FLYWEIGHT_MISTRAL5_ATTENTION_MMA");
+        attention_mma_ = tensor_cores_ && !(attention_setting && attention_setting[0] == '0');
         if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_MMQ_SLOTS")) {
             const int slots = std::atoi(setting);
             if (slots == 32 || slots == 64 || slots == 128) mmq_width_ = slots;
@@ -1339,6 +1342,18 @@ private:
         project(block.mixer_out, mixed_, update_, rows);
     }
 
+    // Whether a batch of `queries` rows takes mistral5_attention_mma: f16 or
+    // bf16 keys and values of one type, up to 16 heads to a key head, and
+    // enough rows to fill the device (decoding keeps the split SIMT kernels).
+    // FLYWEIGHT_MISTRAL5_ATTENTION_MMA=0 turns it off.
+    bool attention_mma(int queries) const {
+        const auto& g = w_.geometry;
+        const int head_dim = static_cast<int>(g.head_dim);
+        return attention_mma_ && queries >= 16 && key_type_ == value_type_ &&
+               (key_type_ == 1 || key_type_ == 2) && g.heads / g.kv_heads <= 16 &&
+               (head_dim == 64 || head_dim == 128 || head_dim == 256);
+    }
+
     void attention(const DeviceBlock& block, const BlockCache& cache, int position, int rows) const {
         const auto& g = w_.geometry;
         const int stride = block.mixer_in.outputs, n = static_cast<int>(g.hidden);
@@ -1380,6 +1395,22 @@ private:
                        score_stride, top_k);
                 selected = selected_;
             }
+            const std::uint64_t mixed = mixed_ + static_cast<std::uint64_t>(at) * query_size * sizeof(float);
+            if (attention_mma(queries)) {
+                // Enough blocks for about three a multiprocessor, as far as
+                // the parts fit where the SIMT path keeps its scores.
+                const int visible = std::min(first + queries - 1, top_k);
+                const int splits = std::clamp(
+                    static_cast<int>(tiles(3 * multiprocessors_, queries * kv_heads)), 1,
+                    std::max(1, std::min(top_k / (head_dim + 2), static_cast<int>(tiles(visible, 32)))));
+                launch("mistral5_attention_mma", queries, splits * kv_heads, 128, 0, raw, cache.keys,
+                       cache.values, selected, mixed, attention_logits_, key_stride, value_stride, key_type,
+                       stride, heads, kv_heads, head_dim, first, top_k, splits);
+                if (splits > 1)
+                    launch("mistral5_attention_merge", queries, heads, head_dim, 0, attention_logits_, mixed,
+                           splits, heads, head_dim);
+                continue;
+            }
             const int position_tiles = static_cast<int>(tiles(std::min(first + queries - 1, top_k), 64));
             launch("mistral5_attention_scores", position_tiles * kv_heads * tiles(per_kv, 16), queries,
                    256, 0, raw, cache.keys, selected, attention_logits_, key_stride, key_type, stride,
@@ -1390,7 +1421,6 @@ private:
             const int visible = std::min(first + queries - 1, top_k);
             const int splits = std::max(1, std::min({kValueSplits / queries,
                 2 * multiprocessors_ / (groups * queries), static_cast<int>(tiles(visible, 64))}));
-            const std::uint64_t mixed = mixed_ + static_cast<std::uint64_t>(at) * query_size * sizeof(float);
             launch("mistral5_attention_values", groups * splits, queries, 256,
                    static_cast<std::uint32_t>(4 * tiles(top_k, splits) * sizeof(float)), attention_logits_,
                    cache.values, selected, mixed, value_stride, value_type, heads, kv_heads, head_dim, first,

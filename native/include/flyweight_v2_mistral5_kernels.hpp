@@ -321,6 +321,217 @@ void mistral5_delta_chunk(
 }
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
+// --- Attention of many queries on the tensor cores --------------------------
+//
+// One query row's heads that share a key head (at most 16, the MMA's rows)
+// against its selected positions, 32 at a time: the scores Q K^T and the sum
+// P V as f16 or bf16 MMAs with f32 sums, the softmax online between them, the
+// way flash attention does it. The positions differ from row to row, so a
+// block takes one row and gathers its keys and values into shared memory;
+// grid.y splits a row's positions so that a batch of rows fills the device.
+// With one split the block writes the row's output; with more it writes its
+// unnormalized sum, maximum and total to `parts` [row][split][head] for
+// mistral5_attention_merge. Grid (rows, splits x key heads), block 128.
+#define MISTRAL5_MMA_KEYS 32
+#define MISTRAL5_MMA_PITCH (256 + 8)                // halves per staged row
+#define MISTRAL5_MMA_P_PITCH (MISTRAL5_MMA_KEYS + 8)
+template <typename T, int HD>
+__device__ __forceinline__ void mistral5_attention_mma_t(
+    const float* raw, const unsigned char* keys, const unsigned char* values, const int* selected,
+    float* output, float* parts, int key_stride, int value_stride, int stride, int heads,
+    int kv_heads, int first, int top_k, int splits,
+    T* q_s, T* k_s, T* v_s, T* p_s, float (*reduce_s)[16]
+) {
+    constexpr int TILES = HD / 32;                  // a warp's 8-wide output tiles
+    const int row = blockIdx.x, split = blockIdx.y % splits, kv = blockIdx.y / splits;
+    const int thread = threadIdx.x, lane = thread & 31, warp = thread >> 5;
+    const int quad = lane >> 2, slot = lane & 3;
+    const int per_kv = heads / kv_heads, head_base = kv * per_kv;
+    const int count = min(first + row, top_k);
+    const int tiles = (count + MISTRAL5_MMA_KEYS - 1) / MISTRAL5_MMA_KEYS;
+    const int tile_begin = split * tiles / splits, tile_end = (split + 1) * tiles / splits;
+    const float* query = raw + (long long)row * stride;
+    for (int i = thread; i < 16 * HD / 2; i += blockDim.x) {
+        const int h = (2 * i) / HD, d = (2 * i) % HD;
+        const bool live = h < per_kv;
+        const float a = live ? query[(head_base + h) * HD + d] : 0.0f;
+        const float b = live ? query[(head_base + h) * HD + d + 1] : 0.0f;
+        *(unsigned int*)(q_s + h * MISTRAL5_MMA_PITCH + d) = kv_mma_pack<T>(a, b);
+    }
+    const float scale = rsqrtf((float)HD);
+    float best[2] = {-1.0e30f, -1.0e30f}, total[2] = {0.0f, 0.0f};
+    float o[TILES][4];
+    #pragma unroll
+    for (int j = 0; j < TILES; ++j)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) o[j][i] = 0.0f;
+    for (int tile = tile_begin; tile < tile_end; ++tile) {
+        const int base = tile * MISTRAL5_MMA_KEYS;
+        __syncthreads();   // the last tile's keys, values and P are read
+        for (int c = thread; c < MISTRAL5_MMA_KEYS * (HD / 8); c += blockDim.x) {
+            const int key = c / (HD / 8), chunk = (c % (HD / 8)) * 8;
+            const int place = base + key;
+            uint4 k8 = make_uint4(0, 0, 0, 0), v8 = make_uint4(0, 0, 0, 0);
+            if (place < count) {
+                const long long at = selected ? selected[(long long)row * top_k + place] : place;
+                const long long element = ((long long)kv * HD + chunk) * 2;
+                k8 = *(const uint4*)(keys + at * key_stride + element);
+                v8 = *(const uint4*)(values + at * value_stride + element);
+            }
+            *(uint4*)(k_s + key * MISTRAL5_MMA_PITCH + chunk) = k8;
+            *(uint4*)(v_s + key * MISTRAL5_MMA_PITCH + chunk) = v8;
+        }
+        __syncthreads();
+        // Scores: warp w takes positions 8w .. 8w + 7.
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int kk = 0; kk < HD / 32; ++kk) {
+            unsigned int b[4], a0[4], a1[4];
+            kv_mma_ldmatrix(b, k_s + (warp * 8 + (lane & 7)) * MISTRAL5_MMA_PITCH + kk * 32 + (lane >> 3) * 8);
+            kv_mma_ldmatrix(a0, q_s + (lane & 15) * MISTRAL5_MMA_PITCH + kk * 32 + (lane >> 4) * 8);
+            kv_mma_ldmatrix(a1, q_s + (lane & 15) * MISTRAL5_MMA_PITCH + kk * 32 + 16 + (lane >> 4) * 8);
+            kv_mma_m16n8k16(s, a0, b, (const T*)0);
+            kv_mma_m16n8k16(s, a1, b + 2, (const T*)0);
+        }
+        float most[2];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int place = base + warp * 8 + slot * 2 + (i & 1);
+            s[i] = place < count ? s[i] * scale : -1.0e30f;
+        }
+        most[0] = fmaxf(s[0], s[1]);
+        most[1] = fmaxf(s[2], s[3]);
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            most[r] = fmaxf(most[r], __shfl_xor_sync(0xffffffff, most[r], 1));
+            most[r] = fmaxf(most[r], __shfl_xor_sync(0xffffffff, most[r], 2));
+        }
+        if (slot == 0) {
+            reduce_s[warp][quad] = most[0];
+            reduce_s[warp][quad + 8] = most[1];
+        }
+        __syncthreads();
+        float alpha[2], sum[2];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int h = quad + 8 * r;
+            const float tile_most = fmaxf(fmaxf(reduce_s[0][h], reduce_s[1][h]),
+                                          fmaxf(reduce_s[2][h], reduce_s[3][h]));
+            const float next = fmaxf(best[r], tile_most);
+            alpha[r] = expf(best[r] - next);
+            best[r] = next;
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) s[i] = expf(s[i] - best[i >> 1]);
+        sum[0] = s[0] + s[1];
+        sum[1] = s[2] + s[3];
+        *(unsigned int*)(p_s + quad * MISTRAL5_MMA_P_PITCH + warp * 8 + slot * 2) = kv_mma_pack<T>(s[0], s[1]);
+        *(unsigned int*)(p_s + (quad + 8) * MISTRAL5_MMA_P_PITCH + warp * 8 + slot * 2) = kv_mma_pack<T>(s[2], s[3]);
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            sum[r] += __shfl_xor_sync(0xffffffff, sum[r], 1);
+            sum[r] += __shfl_xor_sync(0xffffffff, sum[r], 2);
+        }
+        __syncthreads();   // the maxima are read and P is written
+        if (slot == 0) {
+            reduce_s[warp][quad] = sum[0];
+            reduce_s[warp][quad + 8] = sum[1];
+        }
+        #pragma unroll
+        for (int j = 0; j < TILES; ++j) {
+            o[j][0] *= alpha[0]; o[j][1] *= alpha[0];
+            o[j][2] *= alpha[1]; o[j][3] *= alpha[1];
+        }
+        // P V: warp w takes dimensions w HD/4 .. (w + 1) HD/4.
+        #pragma unroll
+        for (int ks = 0; ks < MISTRAL5_MMA_KEYS / 16; ++ks) {
+            unsigned int a[4];
+            kv_mma_ldmatrix(a, p_s + (lane & 15) * MISTRAL5_MMA_P_PITCH + ks * 16 + (lane >> 4) * 8);
+            #pragma unroll
+            for (int j = 0; j < TILES; j += 2) {
+                unsigned int b[4];
+                const int d0 = warp * (HD / 4) + j * 8;
+                kv_mma_ldmatrix_trans(b, v_s + (ks * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * MISTRAL5_MMA_PITCH
+                                             + d0 + (lane >> 4) * 8);
+                kv_mma_m16n8k16(o[j], a, b, (const T*)0);
+                kv_mma_m16n8k16(o[j + 1], a, b + 2, (const T*)0);
+            }
+        }
+        __syncthreads();   // the totals are written
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int h = quad + 8 * r;
+            total[r] = total[r] * alpha[r] + reduce_s[0][h] + reduce_s[1][h] + reduce_s[2][h] + reduce_s[3][h];
+        }
+    }
+    const int query_size = heads * HD;
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int h = quad + 8 * r;
+        if (h >= per_kv) continue;
+        const long long part = ((long long)row * splits + split) * heads + head_base + h;
+        const float inverse = splits == 1 ? 1.0f / total[r] : 1.0f;
+        #pragma unroll
+        for (int j = 0; j < TILES; ++j) {
+            const int d = warp * (HD / 4) + j * 8 + slot * 2;
+            const float x = o[j][2 * r] * inverse, y = o[j][2 * r + 1] * inverse;
+            float* to = splits == 1 ? output + (long long)row * query_size + (head_base + h) * HD + d
+                                    : parts + part * (HD + 2) + d;
+            to[0] = x;
+            to[1] = y;
+        }
+        if (splits > 1 && warp == 0 && slot == 0) {
+            parts[part * (HD + 2) + HD] = best[r];
+            parts[part * (HD + 2) + HD + 1] = total[r];
+        }
+    }
+}
+extern "C" __global__ __launch_bounds__(128)
+void mistral5_attention_mma(
+    const float* raw, const unsigned char* keys, const unsigned char* values, const int* selected,
+    float* output, float* parts, int key_stride, int value_stride, int type, int stride, int heads,
+    int kv_heads, int head_dim, int first, int top_k, int splits
+) {
+    __shared__ uint4 q_store[16 * MISTRAL5_MMA_PITCH / 8];
+    __shared__ uint4 k_store[MISTRAL5_MMA_KEYS * MISTRAL5_MMA_PITCH / 8];
+    __shared__ uint4 v_store[MISTRAL5_MMA_KEYS * MISTRAL5_MMA_PITCH / 8];
+    __shared__ uint4 p_store[16 * MISTRAL5_MMA_P_PITCH / 8];
+    __shared__ float reduce_s[4][16];
+    #define MISTRAL5_MMA_CASE(T, HD)                                                           \
+        mistral5_attention_mma_t<T, HD>(raw, keys, values, selected, output, parts, key_stride,  \
+            value_stride, stride, heads, kv_heads, first, top_k, splits, (T*)q_store, (T*)k_store,       \
+            (T*)v_store, (T*)p_store, reduce_s)
+    if (type == 2) {
+        if (head_dim == 256) MISTRAL5_MMA_CASE(__nv_bfloat16, 256);
+        else if (head_dim == 128) MISTRAL5_MMA_CASE(__nv_bfloat16, 128);
+        else MISTRAL5_MMA_CASE(__nv_bfloat16, 64);
+    } else {
+        if (head_dim == 256) MISTRAL5_MMA_CASE(__half, 256);
+        else if (head_dim == 128) MISTRAL5_MMA_CASE(__half, 128);
+        else MISTRAL5_MMA_CASE(__half, 64);
+    }
+    #undef MISTRAL5_MMA_CASE
+}
+
+// The splits of mistral5_attention_mma into each head's output. Grid (rows,
+// heads), block head_dim.
+extern "C" __global__
+void mistral5_attention_merge(const float* parts, float* output, int splits, int heads, int head_dim) {
+    const int row = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const float* first = parts + ((long long)row * splits * heads + head) * (head_dim + 2);
+    const long long step = (long long)heads * (head_dim + 2);
+    float most = -1.0e30f;
+    for (int s = 0; s < splits; ++s) most = fmaxf(most, first[s * step + head_dim]);
+    float sum = 0.0f, total = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float weight = expf(first[s * step + head_dim] - most);
+        sum += first[s * step + d] * weight;
+        total += first[s * step + head_dim + 1] * weight;
+    }
+    output[(long long)row * heads * head_dim + head * head_dim + d] = sum / total;
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // --- The delta product in chunked form ---------------------------------------
 //
 // A token's `updates` corrections are the steps of a gated delta rule over a
