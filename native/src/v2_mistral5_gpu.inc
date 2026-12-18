@@ -236,6 +236,11 @@ private:
 
     // Routed experts.
     bool device_experts_ = false, expert_mmq_ = false;
+    // q80_q8_gemm for the Q8_0 products of chunks; FLYWEIGHT_MISTRAL5_Q80_GEMM=0
+    // keeps q80_q8_mmq. Its dynamic shared memory: two stages of a 128-row
+    // weight window, 128 activation rows and their scales.
+    bool q80_gemm_ = false;
+    static constexpr std::uint32_t kQ80GemmShared = 2u * (128u * 144u + 128u * 144u + 128u * 8u);
     int batch_routes_ = 0, host_routes_ = 16;
     std::uint64_t arena_ = 0, slot_bytes_ = 0, down_offset_ = 0;
     std::uint32_t cache_slots_ = 0;
@@ -252,6 +257,17 @@ private:
     std::vector<int> route_count_, route_order_;
     std::vector<Work> resident_work_, stream_work_, host_work_;
     std::uint64_t hits_ = 0, misses_ = 0, uploads_ = 0;
+    // FLYWEIGHT_MISTRAL5_TIMING=1: where the host spends a forward of 32 rows or
+    // more, on stderr. Seconds waiting for routes, staging experts, waiting for
+    // ring entries, computing experts, and the whole forward.
+    struct Timing {
+        bool on = false;
+        double routes = 0, stage = 0, ring = 0, host = 0;
+        std::uint64_t uploads = 0;
+    } timing_;
+    static double now() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     std::unique_ptr<VisionTower> vision_;
 
     // As in flyweight_v2.h.
@@ -627,11 +643,16 @@ private:
         tensor_cores_ = !flyweight_backend_is_cpu() &&
             info.compute_major * 10 + info.compute_minor >= 80 &&
             flyweight_gpu_kernel_available("q80_q8_mmq");
+        if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_TIMING"))
+            timing_.on = setting[0] == '1';
         if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_HOST_ROUTES"))
             host_routes_ = std::max(0, std::atoi(setting));
         // FLYWEIGHT_MISTRAL5_EXPERT_MMQ=0 keeps batched experts on the float kernel.
         const char* mmq_setting = std::getenv("FLYWEIGHT_MISTRAL5_EXPERT_MMQ");
         expert_mmq_ = tensor_cores_ && !(mmq_setting && mmq_setting[0] == '0');
+        const char* gemm_setting = std::getenv("FLYWEIGHT_MISTRAL5_Q80_GEMM");
+        q80_gemm_ = tensor_cores_ && !(gemm_setting && gemm_setting[0] == '0') &&
+            flyweight_gpu_kernel_available("q80_q8_gemm");
 
         blocks_.resize(w_.blocks.size());
         for (const auto& block : w_.blocks)
@@ -885,20 +906,23 @@ private:
             const int scale_stride = inputs / 32 * 2;
             launch("quantize_q8_blocks_rows", tiles(inputs, 256), rows, 256, 0, input, q8_,
                    q8_scales_, inputs, scale_stride);
+            // Q8_0 on the dense stride takes q80_q8_gemm, about twice the
+            // MMQ's rate; only the rounding of the activation scale differs.
+            if (stack.type == 8 && q80_gemm_ && matrix % 16 == 0) {
+                launch("q80_q8_gemm", tiles(outputs, 128), tiles(rows, 128), 256, kQ80GemmShared, matrix,
+                       q8_, q8_scales_, output, inputs, outputs, rows, scale_stride);
+                return;
+            }
             const auto shape = qwen_mmq_shape();
             const int tile_rows = format->mmq_min ? kQ8MmqMinRows : shape.rows();
             const int tile_tokens = format->mmq_min ? kQ8MmqMinTokens : shape.tokens();
             const int threads = format->mmq_min ? kQ8MmqMinThreads : shape.threads();
             const std::uint32_t shared = format->mmq_dynamic_shared && !format->mmq_min
                 ? qwen_mmq_dynamic_shared(shape) : 0u;
-            for (int first = 0; first < rows; first += tile_tokens) {
-                const int count = std::min(tile_tokens, rows - first);
-                launch(format->matmul_q8_mmq, tiles(outputs, tile_rows), 1, threads, shared, matrix,
-                       q8_ + static_cast<std::uint64_t>(first) * inputs,
-                       q8_scales_ + static_cast<std::uint64_t>(first) * scale_stride * 2,
-                       output + static_cast<std::uint64_t>(first) * outputs * sizeof(float),
-                       inputs, outputs, count, scale_stride);
-            }
+            // One launch, its token tiles on grid.y: the same tiles as one
+            // launch per tile, without queueing them one behind another.
+            launch(format->matmul_q8_mmq, tiles(outputs, tile_rows), tiles(rows, tile_tokens), threads,
+                   shared, matrix, q8_, q8_scales_, output, inputs, outputs, rows, scale_stride);
             return;
         }
         if (format && format->matmul_rows) {
@@ -944,6 +968,9 @@ private:
         const int n = static_cast<int>(g.hidden);
         // The staging buffers below may still be feeding the previous chunk.
         check(flyweight_gpu_stream_sync(stream_), "finish the previous chunk");
+        const bool timed = timing_.on && count >= 32;
+        const double started = timed ? now() : 0.0;
+        if (timed) timing_ = Timing{true};
         const auto stride = row_bytes(w_.embedding.type, n);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(matvec_threads()) if (count >= 32)
@@ -1005,6 +1032,13 @@ private:
             }
         }
         sequence.position += static_cast<std::uint32_t>(count);
+        if (timed) {
+            check(flyweight_gpu_stream_sync(stream_), "finish the forward");
+            std::fprintf(stderr, "[flyweight] mistral5 timing: %d rows %.3f s; host waits for routes %.3f, "
+                         "stages %llu experts %.3f, waits for the ring %.3f, computes experts %.3f\n",
+                         count, now() - started, timing_.routes, static_cast<unsigned long long>(timing_.uploads),
+                         timing_.stage, timing_.ring, timing_.host);
+        }
         if (!logits) {
             // Push the tail of the chunk to the device (WDDM batches commands).
             flyweight_gpu_stream_query(stream_);
@@ -1282,11 +1316,17 @@ private:
 
     // Copy `count` experts into the ring's next entries and start the uploads.
     void upload_experts(const ExpertLayer& layer, const int* experts, int count, RingEntry** entries) {
+        double mark = timing_.on ? now() : 0.0;
         for (int i = 0; i < count; ++i) {
             entries[i] = &ring_[ring_next_];
             ring_next_ = (ring_next_ + 1) % ring_.size();
             if (entries[i]->upload_recorded)
                 check(flyweight_gpu_event_sync(entries[i]->uploaded), "wait for staging");
+        }
+        if (timing_.on) {
+            const double t = now();
+            timing_.ring += t - mark;
+            mark = t;
         }
         constexpr int kParts = 8;
 #ifdef _OPENMP
@@ -1294,6 +1334,10 @@ private:
 #endif
         for (int task = 0; task < count * kParts; ++task)
             stage_expert(layer, experts[task / kParts], entries[task / kParts]->stage, task % kParts, kParts);
+        if (timing_.on) {
+            timing_.stage += now() - mark;
+            timing_.uploads += count;
+        }
         for (int i = 0; i < count; ++i) {
             auto& entry = *entries[i];
             // The slot may have been a resident one that queued work still reads.
@@ -1354,7 +1398,9 @@ private:
         const int used = static_cast<int>(layer.used), experts = static_cast<int>(layer.count);
         const int routes = count * used;
         const int base = blocks_[b].expert_layer * experts;
+        double mark = timing_.on ? now() : 0.0;
         check(flyweight_gpu_event_sync(routed_event_), "wait for routes");
+        if (timing_.on) timing_.routes += now() - mark;
         // Whatever the last layer uploaded from here went out before the event.
         table_used_ = 0;
 
@@ -1435,8 +1481,10 @@ private:
         }
 
         if (host_work_.empty()) return 0;
+        mark = timing_.on ? now() : 0.0;
         host_experts_.run(layer, count, stage_ids_, stage_weights_, stage_mask_, stage_latents_,
                           stage_sums_);
+        if (timing_.on) timing_.host += now() - mark;
         check(flyweight_gpu_upload(host_sums_, stage_sums_,
                                    static_cast<std::uint64_t>(count) * layer.latent * sizeof(float),
                                    stream_), "upload expert sums");
