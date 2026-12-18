@@ -41,7 +41,9 @@ from .server import (
 from . import mistral5_chat
 from .images import ImageGenerator
 from .vision import (
-    IMAGE_PAD_TOKEN, IMAGE_PLACEHOLDER, ImageError, ImageInput, ImagePreprocessor,
+    IMAGE_PAD_TOKEN, IMAGE_PLACEHOLDER, MISTRAL5_IMAGE_MEAN, MISTRAL5_IMAGE_STD, MISTRAL5_IMAGE_TOKENS,
+    ImageError, ImageInput,
+    ImagePreprocessor, Mistral5ImagePreprocessor, mistral5_image_tokens,
     PreparedImage, expand_image_pads, image_token_offsets,
 )
 from .v2 import (
@@ -52,6 +54,8 @@ from .v2 import (
     TASK_EVENT_PREFILL,
     TASK_EVENT_TOKEN,
     V2Error,
+    is_mistral5_folder,
+    open_mistral5_vision,
     BailingRuntime,
     RaonRuntime,
     Inkling2Runtime,
@@ -465,6 +469,9 @@ class NativeV2Tokenizer:
         self._efforts_probed = False
         self._template_preserves = False
         self._preserve_probed = False
+        # Mistral 5's pictures: the tower lives in its runtime, which says
+        # whether it has one (attach_mistral5_vision).
+        self._mistral5_image_ids: tuple[int, int, int] | None = None
         if self.architecture == "mistral5":
             # Formatted here rather than by a template, so there is none to ask.
             self._accepted_efforts = ("low", "high", "xhigh")
@@ -1206,15 +1213,31 @@ class NativeV2Tokenizer:
         if prepared:
             messages = _messages_with_failed_images_noted(messages, prepared)
         if self.architecture == "mistral5":
+            # Each picture's tokens stand where its placeholder sat in the text.
+            usable = [image for image in prepared if isinstance(image, PreparedImage)]
+            pictures = iter(usable)
             tokens = []
             for text, markup in self._mistral5_spans(
                 messages, enable_thinking=enable_thinking,
                 reasoning_effort=reasoning_effort,
                 preserve_thinking=preserve_thinking, continuation=continuation,
             ):
-                tokens += (
-                    [self.model.token_id(text)] if markup
-                    else self.model.tokenize_data(text))
+                if markup:
+                    tokens.append(self.model.token_id(text))
+                    continue
+                # Without pictures the placeholder is someone's text.
+                pieces = text.split(IMAGE_PLACEHOLDER) if usable else [text]
+                for index, piece in enumerate(pieces):
+                    if index:
+                        picture = next(pictures, None)
+                        if picture is None or self._mistral5_image_ids is None:
+                            raise ImageError("prompt has more image placeholders than images")
+                        tokens += mistral5_image_tokens(
+                            picture.grid_w, picture.grid_h, self._mistral5_image_ids)
+                    if piece:
+                        tokens += self.model.tokenize_data(piece)
+            if next(pictures, None) is not None:
+                raise ImageError("prompt has fewer image placeholders than images")
             return tokens
         tokens = self.encode(
             self.format_messages(
@@ -1262,6 +1285,8 @@ class NativeV2Tokenizer:
                     if isinstance(image, PreparedImage)]
         if not prepared:
             return []
+        if self._mistral5_image_ids is not None:
+            return self._mistral5_prompt_images(prepared, prompt_ids)
         assert self.image_pad_id is not None
         offsets = image_token_offsets(
             prompt_ids, self.image_pad_id, [image.tokens for image in prepared])
@@ -1270,6 +1295,45 @@ class NativeV2Tokenizer:
                         image.tokens, image.hash)
             for image, offset in zip(prepared, offsets)
         ]
+
+
+    def attach_mistral5_vision(self, max_tokens: int) -> None:
+        """Take pictures for Mistral 5, whose runtime has a tower sized for
+        ``max_tokens`` tokens a picture."""
+        self._mistral5_image_ids = tuple(
+            self.model.token_id(text) for text in MISTRAL5_IMAGE_TOKENS)  # type: ignore[assignment]
+        self.images = Mistral5ImagePreprocessor(max_tokens=max_tokens)  # type: ignore[assignment]
+        self.image_max_tokens = int(max_tokens)
+        self.vision = {
+            "tower": "mistral5", "patch_size": 14, "spatial_merge_size": 2,
+            "max_image_size": 1540,
+            "image_mean": list(MISTRAL5_IMAGE_MEAN), "image_std": list(MISTRAL5_IMAGE_STD),
+        }
+        if importlib.util.find_spec("PIL") is None or importlib.util.find_spec("numpy") is None:
+            _warn_once("Mistral 5's vision tower is loaded but Pillow or numpy is missing, "
+                       "so images will be omitted; pip install 'flyweight-llm[vision]'")
+
+    def _mistral5_prompt_images(
+        self, prepared: Sequence[PreparedImage], prompt_ids: Sequence[int]
+    ) -> list[PromptImage]:
+        """Each picture's first [IMG] in the prompt; its layout must follow."""
+        assert self._mistral5_image_ids is not None
+        first = self._mistral5_image_ids[0]
+        out: list[PromptImage] = []
+        cursor = 0
+        ids = list(prompt_ids)
+        for image in prepared:
+            layout = mistral5_image_tokens(image.grid_w, image.grid_h, self._mistral5_image_ids)
+            try:
+                offset = ids.index(first, cursor)
+            except ValueError:
+                raise ImageError("expanded prompt lost an image") from None
+            if ids[offset : offset + len(layout)] != layout:
+                raise ImageError("an image's tokens do not match its size")
+            out.append(PromptImage(image.pixels, image.width, image.height, offset,
+                                   image.tokens, image.hash))
+            cursor = offset + len(layout)
+        return out
 
 
 def _merge_generation_defaults(
@@ -2440,7 +2504,9 @@ class BailingEngine:
         )
         self._lock = threading.Lock()
         self._queues: dict[int, Queue[tuple[str, object]]] = {}
-        self._pending: list[tuple[int, list[int], int, tuple[int, ...], object]] = []
+        # (task, prompt, budget, stops, sampling, cache keys, pictures)
+        self._pending: list[tuple[int, list[int], int, tuple[int, ...], object,
+                                  list[int], tuple[PromptImage, ...]]] = []
         self._cancelled: set[int] = set()
         self._next_id = 1
         self._closing = False
@@ -2485,11 +2551,14 @@ class BailingEngine:
         # sampler has no constrained decoding -- the markup ban included -- so
         # its tool calls and a JSON response format stay with the tolerant
         # parser and the prompt. The arguments are accepted so the shared
-        # streaming path has one calling convention. So are `images` (these
-        # runtimes take no pictures; the request is refused before here) and
-        # `anchor`, the opening a system prompt gives the native engine for its
-        # first prefill checkpoint: this engine snapshots whole prompts instead.
-        del tools, response_format, forbid_tool_calls, images, anchor
+        # streaming path has one calling convention. So is `anchor`, the
+        # opening a system prompt gives the native engine for its first
+        # prefill checkpoint: this engine snapshots whole prompts instead.
+        # `images` reach a runtime with a vision tower (Mistral 5's); the
+        # others take no pictures and the request is refused before here.
+        del tools, response_format, forbid_tool_calls, anchor
+        pictures = tuple(images or ()) if hasattr(self.runtime, "encode_image") else ()
+        keys = _image_keys(prompt_ids, pictures)
         task_queue: Queue[tuple[str, object]] = Queue(maxsize=self._MAX_BUFFERED_EVENTS)
         with self._lock:
             if self._closing:
@@ -2501,7 +2570,7 @@ class BailingEngine:
             self._queues[task_id] = task_queue
             self._pending.append(
                 (task_id, list(prompt_ids), max_new_tokens, stop_tokens,
-                 sampling or _GREEDY)
+                 sampling or _GREEDY, keys, pictures)
             )
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
@@ -2601,11 +2670,12 @@ class BailingEngine:
                 if not self._pending or not self._free_slots or self._closing:
                     return
                 task = self._pending.pop(0)
-                slot = self._take_slot(task[1])
-            task_id, prompt_ids, max_new_tokens, stop_tokens, sampling = task
+                slot = self._take_slot(task[5])
+            task_id, prompt_ids, max_new_tokens, stop_tokens, sampling, keys, pictures = task
             try:
                 active = self._prefill(task_id, slot, prompt_ids,
-                                       max_new_tokens, stop_tokens, sampling)
+                                       max_new_tokens, stop_tokens, sampling,
+                                       keys=keys, pictures=pictures)
             except Exception as error:  # keep the worker alive across failures
                 self._forget_slot(slot)
                 self._emit(task_id, ("error", str(error)))
@@ -2825,17 +2895,22 @@ class BailingEngine:
         return True
 
     def _prefill(self, task_id, slot, prompt_ids, max_new_tokens, stop_tokens,
-                 sampling) -> "_BailingActive | None":
+                 sampling, *, keys=None, pictures=()) -> "_BailingActive | None":
         """Put a slot on this prompt. None when there is nothing to generate.
 
         Everything but the prompt's final token is evaluated here; that last
         token is left for the first step, which is what keeps every sample
         immediately behind its own slot's evaluation.
+
+        `keys` is the prompt as the caches know it: a picture's tokens are
+        the same id whatever it shows, so they are keyed by its content.
         """
         if not prompt_ids:
             self._emit(task_id, ("done", None))
             return None
-        cached = self._restore_longest_prefix(slot, prompt_ids)
+        if keys is None:
+            keys = list(prompt_ids)
+        cached = self._restore_longest_prefix(slot, keys)
         # Make reuse and long prefills visible to the HTTP progress logger. The
         # runtime reports per tile while the prompt runs, so a long one shows
         # movement instead of one line minutes later, and a request whose client
@@ -2862,8 +2937,12 @@ class BailingEngine:
             try:
                 head = suffix[:-1]
                 if head:
-                    self.runtime.eval_into(head, slot=slot)
-                    self._slot_tokens[slot].extend(head)
+                    embedded = self._picture_rows(pictures, cached, cached + len(head))
+                    if embedded is None:
+                        self.runtime.eval_into(head, slot=slot)
+                    else:
+                        self.runtime.eval_into(head, slot=slot, embedded=embedded)
+                    self._slot_tokens[slot].extend(keys[cached : cached + len(head)])
                     if len(head) >= self._SNAPSHOT_PREFILL_THRESHOLD:
                         self._remember_live_sequence(slot)
             finally:
@@ -2879,6 +2958,54 @@ class BailingEngine:
             stops=set(stop_tokens), sampling=sampling,
             remaining=max_new_tokens,
         )
+
+
+    def _picture_rows(self, pictures: Sequence[PromptImage], start: int,
+                      end: int) -> "tuple[list[int], Any] | None":
+        """The tower's rows for the picture tokens in prompt[start:end], as
+        eval's `embedded` (positions relative to `start`); None without any."""
+        if not pictures:
+            return None
+        import numpy as np
+
+        positions: list[int] = []
+        rows: list[Any] = []
+        for picture in pictures:
+            spots = _image_positions(picture)
+            if spots[-1] < start or spots[0] >= end:
+                continue
+            pixels = np.frombuffer(picture.pixels, dtype="<f4")
+            encoded = self.runtime.encode_image(pixels, picture.height, picture.width)
+            for row, spot in enumerate(spots):
+                if start <= spot < end:
+                    positions.append(spot - start)
+                    rows.append(encoded[row])
+        if not positions:
+            return None
+        return positions, np.ascontiguousarray(np.stack(rows), dtype=np.float32)
+
+
+def _image_positions(picture: PromptImage) -> list[int]:
+    """Where a Mistral 5 picture's tower rows go: its [IMG] tokens, a row of
+    grid columns at a time, each row followed by one break token."""
+    columns = picture.width // 28
+    rows = picture.height // 28
+    return [picture.token_offset + r * (columns + 1) + c
+            for r in range(rows) for c in range(columns)]
+
+
+def _image_keys(prompt_ids: Sequence[int],
+                pictures: Sequence[PromptImage]) -> list[int]:
+    """The prompt as the prefix caches compare it: each picture token is
+    replaced by a negative value from the picture's content and its place in
+    it, which no token id can equal, so two pictures never share a prefix."""
+    keys = list(prompt_ids)
+    for picture in pictures:
+        for index, spot in enumerate(_image_positions(picture)):
+            if 0 <= spot < len(keys):
+                mixed = (picture.hash ^ (index * 0x9E3779B97F4A7C15)) & ((1 << 62) - 1)
+                keys[spot] = -1 - mixed
+    return keys
 
 
 class BailingGenerator(ChatGenerator):
@@ -3034,9 +3161,14 @@ class NativeV2InferenceService(InferenceService):
         generation_defaults, generation_defaults_source = _merge_generation_defaults(
             *_generation_config_for_model(model_path), generation_defaults
         )
+        # Mistral's checkpoint folder as --mmproj is Mistral 5's tower, which
+        # its runtime loads; anything else is a llama.cpp projector.
+        mistral5_vision = mmproj_path if is_mistral5_folder(mmproj_path) else None
         self.v2_model = V2Model(
-            model_path, mtp_model=mtp_model_path, mmproj=mmproj_path,
+            model_path, mtp_model=mtp_model_path,
+            mmproj=None if mistral5_vision is not None else mmproj_path,
             ple=ple_path)
+        self._vision_source: V2Model | None = None
         self.image_max_tokens = int(image_max_tokens)
         self.image_urls = image_urls
         # The image model loads before the chat runtime plans its memory, so
@@ -3063,6 +3195,10 @@ class NativeV2InferenceService(InferenceService):
         self.raon_runtime: RaonRuntime | None = None
         self.inkling2_runtime: Inkling2Runtime | None = None
         self.mistral5_runtime: Mistral5Runtime | None = None
+        if mistral5_vision is not None and self.architecture != "mistral5":
+            self.v2_model.close()
+            raise V2Error("--mmproj: a Mistral checkpoint folder is a vision tower "
+                          "for Mistral 5 models only")
         if self.architecture == "mistral5":
             # What Mistral publishes for these models; nothing beside the
             # checkpoint says so.
@@ -3107,11 +3243,15 @@ class NativeV2InferenceService(InferenceService):
                     gpu_cache_mib=gpu_cache_mib,
                     cache_type_k=cache_type_k,
                     cache_type_v=cache_type_v,
+                    vision_path=mistral5_vision,
                 )
             except BaseException:
                 if self.mistral5_runtime is not None:
                     self.mistral5_runtime.close()
                     self.mistral5_runtime = None
+                if self._vision_source is not None:
+                    self._vision_source.close()
+                    self._vision_source = None
                 self.v2_model.close()
                 raise
             self.generation_defaults_source = generation_defaults_source
@@ -3409,16 +3549,30 @@ class NativeV2InferenceService(InferenceService):
                        default_thinking_budget=None,
                        reasoning_effort=None, prompt_cache_mib=0,
                        parallel_sequences=1, device=0, gpu_cache_mib=0,
-                       cache_type_k="f16", cache_type_v="f16") -> None:
+                       cache_type_k="f16", cache_type_v="f16",
+                       vision_path=None) -> None:
         self.v2_runtime = None
         tokenizer = NativeV2Tokenizer(
             self.v2_model, image_max_tokens=self.image_max_tokens)
+        # The tower is reserved at load for the image token cap; 0 leaves it out.
+        has_vision, self._vision_source = (
+            open_mistral5_vision(self.v2_model, vision_path)
+            if self.image_max_tokens > 0 else (False, None))
         self.mistral5_runtime = Mistral5Runtime(
             self.v2_model, capacity=context_window,
             slots=max(1, int(parallel_sequences or 1)), device=device,
             expert_cache_bytes=gpu_cache_mib * 1024**2,
             cache_type_k=cache_type_k, cache_type_v=cache_type_v,
+            image_max_tokens=self.image_max_tokens if has_vision else 0,
+            vision_model=self._vision_source,
         )
+        image_tokens = int(self.mistral5_runtime.stats["image_max_tokens"])
+        if image_tokens:
+            tokenizer.attach_mistral5_vision(image_tokens)
+            log_notice(f"mistral5: vision tower loaded ({image_tokens} tokens a picture, "
+                       f"{self.mistral5_runtime.stats['vision_bytes'] / 2**20:.0f} MiB)")
+        elif has_vision:
+            log_notice("mistral5: the vision tower needs the GPU runtime; images are off")
         if "q8_0" in (cache_type_k, cache_type_v) and not self.mistral5_runtime.uses_gpu:
             log_notice("--cache-type-k/-v: no effect on the CPU, which keeps Mistral 5's "
                        "attention cache in f32")
@@ -3592,6 +3746,11 @@ class NativeV2InferenceService(InferenceService):
         if self.v2_runtime is not None:
             self.v2_runtime.close()
             self.v2_runtime = None
+        # The tower's weights stream from it until the runtime is gone.
+        vision_source = getattr(self, "_vision_source", None)
+        if vision_source is not None:
+            vision_source.close()
+            self._vision_source = None
         self.v2_model.close()
 
     def health(self) -> dict[str, object]:
@@ -3654,6 +3813,8 @@ class NativeV2InferenceService(InferenceService):
                 **mistral5.stats,
                 "cache_type_k": mistral5.cache_types[0],
                 "cache_type_v": mistral5.cache_types[1],
+                # What the web UI reads to offer image attachments.
+                "vision": self._vision_health(),
             }
             return value
         if self.v2_runtime is None:

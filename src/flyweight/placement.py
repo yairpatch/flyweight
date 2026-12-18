@@ -127,6 +127,9 @@ def format_mistral5_placement(
         f"  {'weights':<26}{_mib(stats['dense_bytes'])}",
         f"  {'KV + recurrent state':<26}{_mib(stats['sequence_bytes'])}",
         f"  {'expert cache':<26}{_mib(stats['expert_cache_bytes'])}",
+        *([f"  {'vision tower':<26}{_mib(stats['vision_bytes'])}"
+           f" ({stats['image_max_tokens']} tokens a picture)"]
+          if stats.get("vision_bytes") else []),
         "Layers",
         f"  experts: {experts}",
         f"  attention: KV {cache_types[0]}/{cache_types[1]}",

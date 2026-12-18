@@ -9,8 +9,19 @@ namespace flyweight::v2 {
 // character per sublayer, `M` a gated delta product, `*` a sparse attention,
 // `E` a mixture of experts, `-` a dense feed-forward -- and is the only thing
 // that says what a block contains.
+// The vision tower (params.json "vision_encoder"): Pixtral's design.
+struct Mistral5Vision {
+    bool present=false;
+    std::uint32_t width=0, intermediate=0, layers=0, heads=0, channels=3;
+    std::uint32_t patch=0, max_image=0, merge=0;
+    float rope_theta=10000.0f;
+    std::uint32_t image_token=0, break_token=0, end_token=0;
+    bool gelu_tanh=true;
+};
+
 struct Mistral5Config {
     std::string layer_pattern;
+    Mistral5Vision vision;
     std::uint32_t residual_lanes=0;             // wide_residual.count
     float max_forget=0.0f;                      // wide_residual.max_forget
     std::uint32_t gdp_heads=0, gdp_key_dim=0, gdp_value_dim=0;

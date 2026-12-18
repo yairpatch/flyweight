@@ -18,6 +18,8 @@
 // answer is on its way to the host while the device is still busy with the
 // mixer and the shared expert.
 
+#include "v2_mistral5_vision.inc"
+
 namespace flyweight::v2::mistral5 {
 
 class DeviceForward {
@@ -70,10 +72,12 @@ public:
             check(flyweight_gpu_memset(sequence.recurrent, 0, recurrent_bytes_, stream_), "clear state");
     }
 
-    void run(std::uint32_t slot, const std::uint32_t* tokens, int count, float* logits) {
+    void run(std::uint32_t slot, const std::uint32_t* tokens, int count, float* logits,
+             const Embedded& embedded = {}) {
         for (int at = 0; at < count; at += chunk_) {
             const int take = std::min(chunk_, count - at);
-            forward(sequences_[slot], tokens + at, take, at + take == count ? logits : nullptr);
+            forward(sequences_[slot], tokens + at, take, at + take == count ? logits : nullptr,
+                    embedded, static_cast<std::uint32_t>(at));
         }
     }
 
@@ -107,8 +111,17 @@ public:
         sequence.position = static_cast<std::uint32_t>(position);
     }
 
+    void encode_image(const float* pixels, int height, int width, float* rows) {
+        if (!vision_) throw std::runtime_error("this mistral5 runtime was created without the vision tower");
+        vision_->encode(pixels, height, width, rows);
+    }
+
     void stats(FlyweightV2Mistral5Stats& out) const {
         out.uses_gpu = 1;
+        if (vision_) {
+            out.image_max_tokens = vision_->max_tokens();
+            out.vision_bytes = vision_->bytes();
+        }
         out.chunk_tokens = static_cast<std::uint32_t>(chunk_);
         out.expert_slots = cache_slots_;
         out.expert_total = static_cast<std::uint32_t>(slot_of_.size());
@@ -166,7 +179,7 @@ private:
     const bool key_q8_, value_q8_;         // the attention cache: Q8_0 or half floats
     int chunk_ = 0, micro_ = 0, query_rows_ = 0;
     int max_inputs_ = 0, raw_width_ = 0;
-    bool tensor_cores_ = false;
+    bool tensor_cores_ = false, vision_tensor_cores_ = false;
     std::uint64_t stream_ = 0, copy_stream_ = 0, routed_event_ = 0;
     // The routed experts run on a stream of their own: they read the latents
     // routing left, not the mixer's output, so a layer's uploads and expert
@@ -229,6 +242,7 @@ private:
     std::vector<int> route_count_, route_order_;
     std::vector<Work> resident_work_, stream_work_, host_work_;
     std::uint64_t hits_ = 0, misses_ = 0, uploads_ = 0;
+    std::unique_ptr<VisionTower> vision_;
 
     static constexpr std::int32_t kCacheF16 = 1, kCacheQ8 = 3;   // as in flyweight_v2.h
     static constexpr int kMicro = 512;
@@ -632,7 +646,17 @@ private:
         sequence_bytes_ = per_sequence * slots;
         const std::uint64_t margin = info.total_memory >= (2ull << 30) ? (384ull << 20) : 0;
         const std::uint64_t ring = device_experts_ ? kRing * slot_bytes_ : 0;
-        const std::uint64_t fixed = dense + sequence_bytes_ + ring + margin;
+        // The vision tower's workspace and weight slots, when pictures are
+        // wanted: reserved now, or the expert cache would take the room.
+        const FlyweightV2Model* vision_source = options.vision_model ? options.vision_model : w_.model;
+        // FLYWEIGHT_MISTRAL5_VISION_TC=0 keeps the tower off the tensor cores.
+        const char* vision_tc = std::getenv("FLYWEIGHT_MISTRAL5_VISION_TC");
+        vision_tensor_cores_ = tensor_cores_ && !(vision_tc && vision_tc[0] == '0');
+        std::uint64_t vision = 0;
+        if (options.image_max_tokens)
+            vision = VisionTower::device_bytes(*vision_source, vision_source->config.mistral5.vision,
+                                               options.image_max_tokens, vision_tensor_cores_);
+        const std::uint64_t fixed = dense + sequence_bytes_ + ring + margin + vision;
         // A chunk of any size needs most of the experts, so a prompt is faster
         // the fewer chunks it takes.
         int chunk = options.chunk_tokens ? static_cast<int>(std::min(options.chunk_tokens, 8192u)) : 8192;
@@ -653,6 +677,10 @@ private:
         workspace(chunk, true);
         load_weights();
         load_sequences(slots);
+        if (options.image_max_tokens)
+            vision_ = std::make_unique<VisionTower>(*vision_source, vision_source->config.mistral5.vision,
+                                                    w_.geometry.norm_epsilon, options.image_max_tokens,
+                                                    vision_tensor_cores_);
         if (device_experts_) load_cache(options, free - fixed - scratch);
         std::fprintf(stderr,
                      "[flyweight] mistral5: GPU ready (dense %.1f GiB, %u sequence(s) %.2f GiB with "
@@ -885,7 +913,8 @@ private:
 
     // --- The forward ---------------------------------------------------------------
 
-    void forward(Sequence& sequence, const std::uint32_t* tokens, int count, float* logits) {
+    void forward(Sequence& sequence, const std::uint32_t* tokens, int count, float* logits,
+                 const Embedded& embedded, std::uint32_t first) {
         const auto& g = w_.geometry;
         const int n = static_cast<int>(g.hidden);
         // The staging buffers below may still be feeding the previous chunk.
@@ -894,9 +923,13 @@ private:
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(matvec_threads()) if (count >= 32)
 #endif
-        for (int t = 0; t < count; ++t)
-            row_decode(static_cast<const std::uint8_t*>(w_.embedding.data) + tokens[t] * stride,
-                       w_.embedding.type, n, stage_embedding_ + static_cast<std::size_t>(t) * n);
+        for (int t = 0; t < count; ++t) {
+            float* out = stage_embedding_ + static_cast<std::size_t>(t) * n;
+            if (const float* row = embedded.row(first, static_cast<std::uint32_t>(t), n))
+                std::copy(row, row + n, out);
+            else row_decode(static_cast<const std::uint8_t*>(w_.embedding.data) + tokens[t] * stride,
+                            w_.embedding.type, n, out);
+        }
         check(flyweight_gpu_upload(partial_, stage_embedding_,
                                    static_cast<std::uint64_t>(count) * n * sizeof(float), stream_),
               "upload embeddings");

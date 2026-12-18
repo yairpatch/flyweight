@@ -110,6 +110,29 @@ inline ModelConfig config_from_params(const json::Value& params) {
     expect(!wide["wide_embedding"].as_bool(), "a wide embedding");
     expect(params["residual"]["residual_discount"].is_null(), "a residual discount");
     own.mtp_layers = static_cast<std::uint32_t>(params["mtp"]["n_layers"].as_uint());
+
+    if (const auto& vision = params["vision_encoder"]; vision.kind == json::Kind::Object) {
+        auto& v = own.vision;
+        v.present = true;
+        v.width = number(vision, "hidden_size");
+        v.intermediate = number(vision, "intermediate_size");
+        v.layers = number(vision, "num_hidden_layers");
+        v.heads = number(vision, "num_attention_heads");
+        v.channels = number(vision, "num_channels");
+        v.patch = number(vision, "patch_size");
+        v.max_image = number(vision, "max_image_size");
+        v.merge = number(vision, "spatial_merge_size");
+        v.rope_theta = static_cast<float>(vision["rope_theta"].as_double(10000.0));
+        v.image_token = number(vision, "image_token_id");
+        v.break_token = number(vision, "image_break_token_id");
+        v.end_token = number(vision, "image_end_token_id");
+        v.gelu_tanh = vision["projector_gelu_tanh_approximate"].as_bool();
+        expect(vision["mm_projector_id"].as_string() == "patch_merge", "this vision projector");
+        expect(vision["add_pre_mm_projector_layer_norm"].as_bool(), "a projector without its norm");
+        expect(!vision["adapter_bias"].as_bool(), "a projector with biases");
+        expect(v.width % v.heads == 0 && v.width / v.heads == 128, "a vision head width other than 128");
+        expect(v.merge == 2, "a vision merge other than 2x2");
+    }
     return config;
 }
 
@@ -145,12 +168,11 @@ public:
             {"norm.weight", "output_norm.weight"},
             {"wide_residual_readout.read_logit", "output_wide_read.weight"}};
         if (const auto it = globals.find(name); it != globals.end()) return it->second;
-        // Activation ranges for FP8 serving, the draft head, and the vision
-        // tower with its projector.
+        // Activation ranges for FP8 serving, and the draft head.
         if (ends_with(name, ".qscale_weight")) return {};
-        for (const char* prefix : {"mtp_", "vision_encoder.", "patch_merger.", "pre_mm_projector_norm",
-                                   "vision_language_adapter."})
-            if (name.rfind(prefix, 0) == 0) return {};
+        if (name.rfind("mtp_", 0) == 0) return {};
+        // The vision tower and its projector, under llama.cpp's clip names.
+        if (auto vision = vision_name(name); !vision.empty()) return vision;
 
         constexpr const char* kLayers = "layers.";
         const auto dot = name.find('.', std::strlen(kLayers));
@@ -169,6 +191,38 @@ public:
             if (const auto it = table.find(tail); it != table.end()) return prefix + it->second;
         }
         unknown(name);
+    }
+
+    // A vision tensor's clip name, "" for one outside the tower. An unknown
+    // name under the tower's prefixes is an error, like any other.
+    static std::string vision_name(const std::string& name) {
+        static const std::unordered_map<std::string, std::string> globals{
+            {"vision_encoder.patch_conv.weight", "v.patch_embd.weight"},
+            {"vision_encoder.ln_pre.weight", "v.pre_ln.weight"},
+            {"pre_mm_projector_norm.weight", "mm.input_norm.weight"},
+            {"patch_merger.merging_layer.weight", "mm.patch_merger.weight"},
+            {"vision_language_adapter.w_in.weight", "mm.1.weight"},
+            {"vision_language_adapter.w_out.weight", "mm.2.weight"}};
+        static const std::unordered_map<std::string, std::string> tails{
+            {"attention.wq.weight", "attn_q.weight"}, {"attention.wk.weight", "attn_k.weight"},
+            {"attention.wv.weight", "attn_v.weight"}, {"attention.wo.weight", "attn_out.weight"},
+            {"attention_norm.weight", "ln1.weight"}, {"ffn_norm.weight", "ln2.weight"},
+            {"feed_forward.w1.weight", "ffn_gate.weight"}, {"feed_forward.w3.weight", "ffn_up.weight"},
+            {"feed_forward.w2.weight", "ffn_down.weight"}};
+        if (const auto it = globals.find(name); it != globals.end()) return it->second;
+        bool tower = false;
+        for (const char* prefix : {"vision_encoder.", "patch_merger.", "pre_mm_projector_norm",
+                                   "vision_language_adapter."})
+            tower |= name.rfind(prefix, 0) == 0;
+        if (!tower) return {};
+        constexpr const char* kLayers = "vision_encoder.transformer.layers.";
+        const std::size_t start = std::strlen(kLayers), dot = name.find('.', start);
+        if (name.rfind(kLayers, 0) == 0 && dot != std::string::npos && dot > start &&
+            dot - start <= 4 &&
+            std::all_of(name.begin() + start, name.begin() + dot, [](char c) { return c >= '0' && c <= '9'; }))
+            if (const auto it = tails.find(name.substr(dot + 1)); it != tails.end())
+                return "v.blk." + name.substr(start, dot - start) + "." + it->second;
+        throw std::runtime_error("mistral5 checkpoint has an unknown vision tensor " + name);
     }
 
 private:
