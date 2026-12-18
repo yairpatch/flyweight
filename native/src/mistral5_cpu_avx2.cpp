@@ -1,6 +1,7 @@
 #include "mistral5_cpu.h"
 
 #include <immintrin.h>
+#include <cstdint>
 
 namespace flyweight::v2::mistral5 {
 namespace {
@@ -120,6 +121,28 @@ void relu2_clamped_avx2(float* values, int count, float clamp) {
         _mm256_storeu_ps(values + i, _mm256_mul_ps(x, x));
     }
     if (i < count) relu2_clamped_scalar(values + i, count - i, clamp);
+}
+
+// Low nibbles hold lanes 0-15 and high nibbles 16-31; multiplying neighbours
+// by 1 and 16 and adding (maddubs) packs lanes 2k and 2k + 1 into one byte.
+void mxfp4_pair_blocks_avx2(const std::uint8_t* codes, const std::uint8_t* scales,
+                            std::size_t stride, std::size_t count, std::uint8_t* out_codes,
+                            std::uint8_t* out_scales) {
+    const __m128i mask = _mm_set1_epi8(0x0f), weights = _mm_set1_epi16(0x1001);
+    // The output goes to a staging buffer the device reads, not this core: streaming
+    // stores skip reading each line in first, a quarter of the traffic.
+    const bool stream = (reinterpret_cast<std::uintptr_t>(out_codes) & 15) == 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + i * stride));
+        const __m128i low = _mm_maddubs_epi16(_mm_and_si128(bytes, mask), weights);
+        const __m128i high =
+            _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(bytes, 4), mask), weights);
+        auto* to = reinterpret_cast<__m128i*>(out_codes + i * 16);
+        if (stream) _mm_stream_si128(to, _mm_packus_epi16(low, high));
+        else _mm_storeu_si128(to, _mm_packus_epi16(low, high));
+        out_scales[i] = scales[i * stride];
+    }
+    if (stream) _mm_sfence();
 }
 
 }  // namespace flyweight::v2::mistral5

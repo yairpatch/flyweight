@@ -412,6 +412,8 @@ void mistral5_index_scores(
     }
 }
 
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // A float as an unsigned integer that sorts the same way.
 __device__ __forceinline__ unsigned int mistral5_order(float value) {
     const unsigned int bits = __float_as_uint(value + 0.0f);   // -0 becomes +0
@@ -455,8 +457,27 @@ void mistral5_index_select(
                 atomicAdd(&bins[(key >> shift) & (unsigned int)(digits - 1)], 1);
         }
         __syncthreads();
-        if (thread == 0) {
-            int digit = digits - 1, sum = 0;
+        // The largest digit whose bins from the top reach `need`. Each thread
+        // totals a stretch of bins, thread 0 the highest; a prefix sum over the
+        // threads finds the stretch the cut falls in, and only its owner walks
+        // its bins. (One thread walking all 2048 cost a decoded token ~100 us.)
+        const int per = (digits + threads - 1) / threads;
+        const int high = max(0, digits - thread * per), low = max(0, high - per);
+        int mine = 0;
+        for (int b = low; b < high; ++b) mine += bins[b];
+        above[thread] = mine;
+        __syncthreads();
+        for (int offset = 1; offset < threads; offset <<= 1) {
+            const int add = thread >= offset ? above[thread - offset] : 0;
+            __syncthreads();
+            above[thread] += add;
+            __syncthreads();
+        }
+        const int before = above[thread] - mine;
+        // The stretch holding bin 0 also answers when nothing reaches `need`.
+        if (high > low && ((before < need && above[thread] >= need) ||
+                           (low == 0 && above[thread] < need))) {
+            int digit = high - 1, sum = before;
             while (digit > 0 && sum + bins[digit] < need) sum += bins[digit--];
             found_digit = digit;
             found_above = sum;
@@ -551,23 +572,32 @@ void mistral5_attention_scores(
 }
 
 // Softmax and the weighted sum of values, for up to four heads sharing one
-// value head: a thread per output dimension, the shares in shared memory (4 x
-// top_k floats, sized by the launch). Grid (heads in fours, rows).
+// value head: a thread per output dimension. Grid (heads in fours x splits,
+// rows). A decoded token is one row and one value head, which is four blocks;
+// `splits` > 1 gives each block a share of the positions instead, writing its
+// part of the sum to `partial` [split][row][head][dim] for
+// mistral5_attention_reduce to add up. Every split still normalizes over all
+// positions, so the parts only need adding. The shares of a block's positions
+// sit in shared memory, 4 x ceil(top_k / splits) floats, sized by the launch.
 extern "C" __global__
 void mistral5_attention_values(
     const float* logits, const unsigned char* values, const int* selected, float* output,
-    int value_stride, int q8, int heads, int kv_heads, int head_dim, int first, int top_k
+    int value_stride, int q8, int heads, int kv_heads, int head_dim, int first, int top_k,
+    int splits, float* partial
 ) {
     extern __shared__ float mistral5_shares[];
     __shared__ float largest[256];
     const int thread = threadIdx.x, threads = blockDim.x;
     const int row = blockIdx.y;
+    const int split = blockIdx.x % splits, group = blockIdx.x / splits;
     const int per_kv = heads / kv_heads;
     const int groups_per_kv = (per_kv + 3) / 4;
-    const int kv_head = blockIdx.x / groups_per_kv;
-    const int head_base = kv_head * per_kv + (blockIdx.x % groups_per_kv) * 4;
+    const int kv_head = group / groups_per_kv;
+    const int head_base = kv_head * per_kv + (group % groups_per_kv) * 4;
     const int own = min(4, (kv_head + 1) * per_kv - head_base);
     const int count = min(first + row, top_k);
+    const int span = (top_k + splits - 1) / splits;
+    const int begin = min(count, split * span), end = min(count, begin + span);
     float inverse[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int h = 0; h < own; ++h) {
         const float* in = logits + ((long long)row * heads + head_base + h) * top_k;
@@ -583,25 +613,38 @@ void mistral5_attention_values(
         float total = 0.0f;
         for (int s = thread; s < count; s += threads) {
             const float share = expf(in[s] - best);
-            mistral5_shares[h * top_k + s] = share;
+            if (s >= begin && s < end) mistral5_shares[h * span + s - begin] = share;
             total += share;
         }
         // Also the barrier between reading `largest` and the next head's use.
         inverse[h] = 1.0f / mistral5_block_sum(total);
     }
+    float* out = splits > 1 ? partial + (long long)split * gridDim.y * heads * head_dim : output;
     for (int d = thread; d < head_dim; d += threads) {
         float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int s = 0; s < count; ++s) {
+        for (int s = begin; s < end; ++s) {
             const long long position = selected ? selected[(long long)row * top_k + s] : s;
             const float value =
                 mistral5_cache_load(values + position * value_stride, kv_head * head_dim + d, q8);
             #pragma unroll
             for (int h = 0; h < 4; ++h)
-                if (h < own) sums[h] = fmaf(mistral5_shares[h * top_k + s], value, sums[h]);
+                if (h < own) sums[h] = fmaf(mistral5_shares[h * span + s - begin], value, sums[h]);
         }
         for (int h = 0; h < own; ++h)
-            output[((long long)row * heads + head_base + h) * head_dim + d] = sums[h] * inverse[h];
+            out[((long long)row * heads + head_base + h) * head_dim + d] = sums[h] * inverse[h];
     }
+}
+
+// output[row][i] = the sum over splits of partial[split][row][i], in split
+// order. Grid (width / 256, rows).
+extern "C" __global__
+void mistral5_attention_reduce(const float* partial, float* output, int splits, int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const long long row = blockIdx.y, rows = gridDim.y;
+    float sum = 0.0f;
+    for (int s = 0; s < splits; ++s) sum += partial[(s * rows + row) * width + i];
+    output[row * width + i] = sum;
 }
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
@@ -764,6 +807,211 @@ void mistral5_expert_combine(
     }
     const float scale = rsqrtf(mistral5_block_sum(square) / (float)latent + epsilon);
     for (int i = threadIdx.x; i < latent; i += blockDim.x) out[i] *= scale * gain[i];
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// --- Experts many tokens chose, on the tensor cores ------------------------------
+
+// Four E2M1 codes, the nibbles of `codes` lowest first, as four int8 lanes
+// holding twice their value: 0, 1, 2, 3, 4, 6, 8, 12 and the negatives. Every
+// one is a whole number, so an expert enters the integer product exactly and
+// only the activations round, as they do in every batched projection here.
+__device__ __forceinline__ int mistral5_e2m1_x4(unsigned int codes) {
+    const unsigned int magnitude = __byte_perm(0x03020100u, 0x0C080604u, codes & 0x7777u);
+    const unsigned int signs = (codes & 0x8888u) >> 3;
+    const unsigned int spread = (signs & 1u) | ((signs & 0x10u) << 4) |
+                                ((signs & 0x100u) << 8) | ((signs & 0x1000u) << 12);
+    const unsigned int mask = spread * 0xFFu;
+    return (int)__vsub4(magnitude ^ mask, mask);
+}
+
+#define MISTRAL5_MMQ_ROWS 128
+#define MISTRAL5_MMQ_SLOTS 32
+// The int8 product of expert matrices with Q8 activation rows: 128 weight
+// rows by 32 route slots to a block of 256 threads, one m16n8k32 MMA per MX
+// block, in the layout and fragments of the corpus's routed MMQ.
+//
+// Tile m is slots [32m, 32m + 32), all of the expert at `matrices[m]` in the
+// device's planar layout (codes, then a scale per 32). `slot_routes` holds a
+// slot's route, or -1 for the padding that ends an expert's last tile. A slot
+// reads activation row route / `used` when `used` > 0 (the chunk's tokens),
+// its own number otherwise; it writes output row route when `scatter` is set,
+// its own number otherwise, and padding writes nothing. Grid (height / 128,
+// tiles).
+extern "C" __global__ __launch_bounds__(256, 1)
+void mistral5_expert_mmq(
+    const unsigned long long* matrices, const int* slot_routes, const signed char* vectors,
+    const __half* vector_scales, float* outputs, int width, int height, int used, int scatter
+) {
+    const int row_base = blockIdx.x * MISTRAL5_MMQ_ROWS;
+    const int tile = blockIdx.y;
+    if (row_base >= height) return;
+    const int slot_base = tile * MISTRAL5_MMQ_SLOTS;
+    const unsigned char* codes = (const unsigned char*)matrices[tile];
+    const unsigned char* scales = codes + (long long)height * (width / 2);
+    const int groups = width / 32;
+    __shared__ int4 w_units[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_ROW_UNITS];
+    __shared__ float w_scale[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];
+    __shared__ int4 a_units[MISTRAL5_MMQ_SLOTS][FLYWEIGHT_MMQ_ROW_UNITS];
+    __shared__ float a_scale[MISTRAL5_MMQ_SLOTS][FLYWEIGHT_MMQ_GROUPS];
+    __shared__ int slot_row[MISTRAL5_MMQ_SLOTS];
+    for (int t = threadIdx.x; t < MISTRAL5_MMQ_SLOTS; t += blockDim.x) {
+        const int route = slot_routes[slot_base + t];
+        slot_row[t] = route < 0 ? -1 : (used > 0 ? route / used : slot_base + t);
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int warp_row = (warp >> 1) * 32, warp_slot = (warp & 1) * 16;
+    const int quad = lane >> 2, slot = lane & 3;
+    float acc[2][2][4];
+    #pragma unroll
+    for (int rf = 0; rf < 2; ++rf)
+        #pragma unroll
+        for (int tf = 0; tf < 2; ++tf)
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) acc[rf][tf][i] = 0.0f;
+    for (int base = 0; base < groups; base += FLYWEIGHT_MMQ_GROUPS) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < MISTRAL5_MMQ_ROWS * FLYWEIGHT_MMQ_GROUPS; i += blockDim.x) {
+            const int r = i / FLYWEIGHT_MMQ_GROUPS, g = i % FLYWEIGHT_MMQ_GROUPS;
+            int* decoded = (int*)&w_units[r][g * 2];
+            float d = 0.0f;
+            if (row_base + r < height && base + g < groups) {
+                const long long row = row_base + r;
+                const uint4 packed = *(const uint4*)(codes + row * (width / 2) + (base + g) * 16);
+                decoded[0] = mistral5_e2m1_x4(packed.x & 0xFFFFu);
+                decoded[1] = mistral5_e2m1_x4(packed.x >> 16);
+                decoded[2] = mistral5_e2m1_x4(packed.y & 0xFFFFu);
+                decoded[3] = mistral5_e2m1_x4(packed.y >> 16);
+                decoded[4] = mistral5_e2m1_x4(packed.z & 0xFFFFu);
+                decoded[5] = mistral5_e2m1_x4(packed.z >> 16);
+                decoded[6] = mistral5_e2m1_x4(packed.w & 0xFFFFu);
+                decoded[7] = mistral5_e2m1_x4(packed.w >> 16);
+                d = 0.5f * mistral5_e8m0(scales[row * groups + base + g]);
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) decoded[k] = 0;
+            }
+            w_scale[r][g] = d;
+        }
+        for (int i = threadIdx.x; i < MISTRAL5_MMQ_SLOTS * FLYWEIGHT_MMQ_GROUPS; i += blockDim.x) {
+            const int t = i / FLYWEIGHT_MMQ_GROUPS, g = i % FLYWEIGHT_MMQ_GROUPS;
+            const int row = slot_row[t];
+            if (row >= 0 && base + g < groups) {
+                const int4* source = (const int4*)(vectors + (long long)row * width + (base + g) * 32);
+                a_units[t][g * 2] = source[0];
+                a_units[t][g * 2 + 1] = source[1];
+                a_scale[t][g] = __half2float(vector_scales[(long long)row * groups + base + g]);
+            } else {
+                a_units[t][g * 2] = make_int4(0, 0, 0, 0);
+                a_units[t][g * 2 + 1] = make_int4(0, 0, 0, 0);
+                a_scale[t][g] = 0.0f;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int g = 0; g < FLYWEIGHT_MMQ_GROUPS; ++g) {
+            int a_low[2], a_high[2];
+            float a_s0[2], a_s1[2];
+            #pragma unroll
+            for (int tf = 0; tf < 2; ++tf) {
+                const int tb = warp_slot + tf * 8;
+                a_low[tf] = ((const int*)&a_units[tb + quad][g * 2])[slot];
+                a_high[tf] = ((const int*)&a_units[tb + quad][g * 2 + 1])[slot];
+                a_s0[tf] = a_scale[tb + slot * 2][g];
+                a_s1[tf] = a_scale[tb + slot * 2 + 1][g];
+            }
+            #pragma unroll
+            for (int rf = 0; rf < 2; ++rf) {
+                const int rb = warp_row + rf * 16;
+                int frag_low[2], frag_high[2];
+                ldmatrix_x2_b16(frag_low, &w_units[rb + (lane & 15)][g * 2]);
+                ldmatrix_x2_b16(frag_high, &w_units[rb + (lane & 15)][g * 2 + 1]);
+                const float w0 = w_scale[rb + quad][g], w1 = w_scale[rb + quad + 8][g];
+                #pragma unroll
+                for (int tf = 0; tf < 2; ++tf) {
+                    int dot[4] = {0, 0, 0, 0};
+                    mma_m16n8k32_s8(dot, frag_low, frag_high, a_low[tf], a_high[tf]);
+                    #pragma unroll
+                    for (int item = 0; item < 4; ++item)
+                        acc[rf][tf][item] += (float)dot[item] * (item < 2 ? w0 : w1) *
+                                             ((item & 1) ? a_s1[tf] : a_s0[tf]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int rf = 0; rf < 2; ++rf)
+        #pragma unroll
+        for (int tf = 0; tf < 2; ++tf)
+            #pragma unroll
+            for (int item = 0; item < 4; ++item) {
+                const int r = row_base + warp_row + rf * 16 + (item < 2 ? quad : quad + 8);
+                const int t = warp_slot + tf * 8 + slot * 2 + (item & 1);
+                const int route = slot_routes[slot_base + t];
+                if (r < height && route >= 0)
+                    outputs[(long long)(scatter ? route : slot_base + t) * height + r] = acc[rf][tf][item];
+            }
+}
+
+// The clamped squared ReLU of each row, quantized to Q8 blocks for the down
+// projection: int8 values and a half scale per 32. Grid (width / 256, rows).
+extern "C" __global__
+void mistral5_activate_q8(
+    const float* input, signed char* output, __half* scales, int width, float clamp
+) {
+    const int lane = threadIdx.x & 31;
+    const int block32 = blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
+    const long long row = blockIdx.y;
+    const int index = block32 * 32 + lane;
+    const float value = index < width ? mistral5_relu2(input[row * width + index], clamp) : 0.0f;
+    float maximum = value;   // never negative
+    for (int offset = 16; offset > 0; offset >>= 1)
+        maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, offset));
+    maximum = __shfl_sync(0xffffffffu, maximum, 0);
+    const float scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+    if (index >= width) return;
+    if (lane == 0) scales[row * (width / 32) + block32] = __float2half(scale);
+    output[row * width + index] = (signed char)max(-127, min(127, __float2int_rn(value / scale)));
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// --- One token through a Q8_0 matrix --------------------------------------------
+
+// output[r] = dot(row r, vector), the vector kept in float. A warp per row and
+// four lanes to a 34-byte block, eight codes each: the block's scale is read
+// once rather than once per code, and the warp's loads cover 272 bytes of the
+// row in a single sweep. Codes come in 16-bit words because a block leaves
+// them only 2-byte aligned. Grid rows / 8, 256 threads.
+extern "C" __global__
+void mistral5_q8_matvec(
+    const unsigned char* packed, const float* vector, float* output, int inputs, int outputs
+) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
+    if (row >= outputs) return;
+    const int blocks = inputs >> 5, part = lane & 3;
+    const unsigned char* data = packed + (long long)row * blocks * 34;
+    float sum = 0.0f;
+    for (int b = lane >> 2; b < blocks; b += 8) {
+        const unsigned char* block = data + b * 34;
+        const float scale = __half2float(__ushort_as_half(*(const unsigned short*)block));
+        const unsigned short* codes = (const unsigned short*)(block + 2 + part * 8);
+        const float4* x = (const float4*)(vector + b * 32 + part * 8);
+        const float4 low = __ldg(x), high = __ldg(x + 1);
+        const unsigned int c0 = codes[0], c1 = codes[1], c2 = codes[2], c3 = codes[3];
+        float part_sum = (float)(signed char)(c0 & 255u) * low.x;
+        part_sum = fmaf((float)(signed char)(c0 >> 8), low.y, part_sum);
+        part_sum = fmaf((float)(signed char)(c1 & 255u), low.z, part_sum);
+        part_sum = fmaf((float)(signed char)(c1 >> 8), low.w, part_sum);
+        part_sum = fmaf((float)(signed char)(c2 & 255u), high.x, part_sum);
+        part_sum = fmaf((float)(signed char)(c2 >> 8), high.y, part_sum);
+        part_sum = fmaf((float)(signed char)(c3 & 255u), high.z, part_sum);
+        part_sum = fmaf((float)(signed char)(c3 >> 8), high.w, part_sum);
+        sum = fmaf(part_sum, scale, sum);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    if (lane == 0) output[row] = sum;
 }
 )FLYWEIGHT_CUDA";
 

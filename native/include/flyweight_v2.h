@@ -1084,6 +1084,13 @@ FLYWEIGHT_V2_API uint64_t flyweight_v2_runtime_options_size(void);
 FLYWEIGHT_V2_API uint64_t flyweight_v2_runtime_info_size(void);
 FLYWEIGHT_V2_API uint64_t flyweight_v2_placement_plan_size(void);
 FLYWEIGHT_V2_API int flyweight_v2_gpu_probe(int32_t device, FlyweightV2GpuInfo* out);
+/* One token from `vocabulary` logits: greedy when temperature <= 0, otherwise
+   top_k (0 = all), top_p and min_p (0 = off) over softmax(logits / temperature),
+   drawn with `uniform` in [0, 1). The sampler the Python runtimes use when numpy
+   is not installed. */
+FLYWEIGHT_V2_API int flyweight_v2_sample_logits(const float* logits, uint32_t vocabulary,
+                                                float temperature, uint32_t top_k, float top_p,
+                                                float min_p, double uniform, uint32_t* token);
 FLYWEIGHT_V2_API int flyweight_v2_memory_plan(uint64_t budget, uint64_t static_weights, uint64_t kv_state, uint64_t workspace, uint64_t active_experts, uint64_t staging, FlyweightV2MemoryPlan* out);
 FLYWEIGHT_V2_API int flyweight_v2_gpu_available(void);
 FLYWEIGHT_V2_API int flyweight_v2_gpu_init(int32_t device);

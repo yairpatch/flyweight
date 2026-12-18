@@ -155,6 +155,38 @@ f16, 5.3 in q8_0. Mistral serves the model with an FP8 one itself
 107 and 118 s with f16, 73 and 100 s with q8_0. Decoding after them showed no
 difference beyond the noise, 14 to 19 tok/s.
 
+### Speed work, 2026-12-18
+
+Same laptop on Linux, `flyweight benchmark` with a 9357-token prompt, 16K
+context, 128 tokens decoded, warm page cache, ~1770 experts cached.
+
+| Step | Prompt tok/s | Decode tok/s |
+| --- | --- | --- |
+| Before | 865 | 31.6 |
+| Native sampler (without numpy, Python walked 262144 logits: 9 ms a token) and a Q8_0 one-row matvec, a warp per row | 865 | 50.9 |
+| Index select without the serial 2048-bin scan; attention values split over the positions when few rows run | 865 | 55.9 |
+| Batched experts on the tensor cores (int8 MMA, Q8 activations) | 1068 | 56 |
+| Routed experts on their own stream; streaming stores in the repack | 1120 | 56-60 |
+
+- The greedy tokens stay identical to the original through every step but the
+  tensor-core one. That one quantizes the latents and the expert hidden rows to
+  Q8: against the float kernel over 43 x 512 tokens, mean KL 1.2e-3 (max
+  1.5e-2), the same top token everywhere, NLL 0.726 -> 0.740.
+  `FLYWEIGHT_MISTRAL5_EXPERT_MMQ=0` keeps the float kernel.
+- Where a prompt chunk's time goes now (8K chunk, ~7 s): about 10000 expert
+  uploads (34 GB). Pairing the nibbles for the device runs at 15-17 GB/s, as it
+  shares host memory with the copy engine reading the ring; waiting for a ring
+  entry is another ~2 s. `mistral5_delta_chunk` is ~1.5 s.
+- In `flyweight serve` under opencode (5.5K-token system prompt, warm page
+  cache): prompt 773-890 tok/s, decode 52-60 tok/s. The server's Mistral 5
+  sampling defaults (temperature 1, min_p 0.005, no top-k/top-p) sorted the
+  whole 262144-entry vocabulary in numpy, 4 ms a token; min_p now filters
+  before the sort (0.55 ms), which took a default-sampled story from 35 to
+  56 tok/s. Right after loading, decode is ~30 tok/s until the expert cache
+  holds the topic's experts.
+- The host experts during decode run at ~55 GB/s, the memory ceiling; the
+  OpenMP spin-wait suspected there was measurement drift.
+
 ## Next
 
 1. MTP: one attention + MoE block, drafting up to three tokens.

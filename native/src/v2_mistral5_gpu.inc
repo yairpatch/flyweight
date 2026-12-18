@@ -50,11 +50,13 @@ public:
     ~DeviceForward() {
         if (stream_) flyweight_gpu_stream_sync(stream_);
         if (copy_stream_) flyweight_gpu_stream_sync(copy_stream_);
+        if (expert_stream_) flyweight_gpu_stream_sync(expert_stream_);
         for (const auto event : events_) flyweight_gpu_event_destroy(event);
         for (const auto pointer : device_memory_) flyweight_gpu_free(pointer);
         for (auto* pointer : host_memory_) flyweight_gpu_host_free(pointer);
         if (stream_) flyweight_gpu_stream_destroy(stream_);
         if (copy_stream_) flyweight_gpu_stream_destroy(copy_stream_);
+        if (expert_stream_) flyweight_gpu_stream_destroy(expert_stream_);
     }
     DeviceForward(const DeviceForward&) = delete;
     DeviceForward& operator=(const DeviceForward&) = delete;
@@ -166,6 +168,14 @@ private:
     int max_inputs_ = 0, raw_width_ = 0;
     bool tensor_cores_ = false;
     std::uint64_t stream_ = 0, copy_stream_ = 0, routed_event_ = 0;
+    // The routed experts run on a stream of their own: they read the latents
+    // routing left, not the mixer's output, so a layer's uploads and expert
+    // kernels proceed while its mixer and shared expert still occupy stream_,
+    // which only waits for them before combining.
+    std::uint64_t expert_stream_ = 0, experts_ready_ = 0, experts_done_ = 0;
+    // Where launch() queues work: stream_, or expert_stream_ inside
+    // OnExpertStream.
+    mutable std::uint64_t launch_stream_ = 0;
     std::vector<std::uint64_t> device_memory_, events_;
     std::vector<void*> host_memory_;
     std::vector<DeviceBlock> blocks_;
@@ -181,9 +191,14 @@ private:
     std::uint64_t raw_ = 0, convolved_ = 0, mixed_ = 0, hidden_ = 0;   // M
     std::uint64_t q8_ = 0, q8_scales_ = 0;                       // M
     std::uint64_t index_queries_ = 0, scores_ = 0, selected_ = 0, attention_logits_ = 0;
+    std::uint64_t attention_parts_ = 0;                          // kValueSplits x one row's heads
+    int multiprocessors_ = 0;
     std::uint64_t router_logits_ = 0, sums_ = 0;                 // M
     std::uint64_t ids_ = 0, weights_ = 0, latents_ = 0, partial_ = 0;   // T
     std::uint64_t expert_hidden_ = 0, host_sums_ = 0, mask_ = 0, tables_ = 0;
+    // The tensor-core expert path's Q8 activations: the chunk's latents, and
+    // the hidden rows of one batch of route slots.
+    std::uint64_t latent_q8_ = 0, latent_q8_scales_ = 0, hidden_q8_ = 0, hidden_q8_scales_ = 0;
     std::uint64_t logits_ = 0;
     // Their pinned counterparts on the host.
     float* stage_embedding_ = nullptr;
@@ -197,7 +212,7 @@ private:
     std::uint64_t table_bytes_ = 0, table_used_ = 0;
 
     // Routed experts.
-    bool device_experts_ = false;
+    bool device_experts_ = false, expert_mmq_ = false;
     int batch_routes_ = 0, host_routes_ = 16;
     std::uint64_t arena_ = 0, slot_bytes_ = 0, down_offset_ = 0;
     std::uint32_t cache_slots_ = 0;
@@ -217,7 +232,11 @@ private:
 
     static constexpr std::int32_t kCacheF16 = 1, kCacheQ8 = 3;   // as in flyweight_v2.h
     static constexpr int kMicro = 512;
+    // The most pieces a few query rows' attention values are split into.
+    static constexpr int kValueSplits = 32;
     static constexpr int kRing = 32, kRingBatch = 8;
+    // Route slots per tile of the tensor-core expert kernel (MISTRAL5_MMQ_SLOTS).
+    static constexpr int kMmqSlots = 32;
     // Tokens after which an expert's past use counts half.
     static constexpr double kHalfLife = 1024.0;
     // Copying an expert over costs about as much host memory traffic as
@@ -407,6 +426,8 @@ private:
                  "mistral5_attention_append", "mistral5_index_scores", "mistral5_index_select",
                  "mistral5_attention_scores", "mistral5_attention_values", "mistral5_route",
                  "mistral5_expert_rows", "mistral5_expert_tile", "mistral5_expert_combine",
+                 "mistral5_q8_matvec", "mistral5_attention_reduce", "mistral5_expert_mmq",
+                 "mistral5_activate_q8",
                  "f32_matmul_tiled64", "bf16_matmul_tiled64", "qwen_f16_matmul_rows",
                  "q8_matmul_tiled", "quantize_q8_blocks_rows"})
             if (!flyweight_gpu_kernel_available(name))
@@ -501,8 +522,10 @@ private:
             take(scores_, static_cast<std::uint64_t>(rows) * capacity_ * F);
             take(selected_, static_cast<std::uint64_t>(rows) * g.index_top_k * 4);
             take(attention_logits_, static_cast<std::uint64_t>(rows) * g.heads * g.index_top_k * F);
+            take(attention_parts_, static_cast<std::uint64_t>(kValueSplits) * g.query_size() * F);
         }
-        const int batch = std::max(chunk, 256);
+        // A batch of routes, counted in whole tiles of the tensor-core kernel.
+        const int batch = (std::max(chunk, 256) + kMmqSlots - 1) / kMmqSlots * kMmqSlots;
         if (experts) {
             take(router_logits_, M * experts * F);
             take(sums_, M * latent * F);
@@ -512,6 +535,12 @@ private:
             take(expert_hidden_, batch * hidden * F);
             take(host_sums_, T * latent * F);
             take(mask_, T * used);
+            if (expert_mmq_) {
+                take(latent_q8_, T * latent);
+                take(latent_q8_scales_, T * (latent / 32) * 2);
+                take(hidden_q8_, batch * hidden);
+                take(hidden_q8_scales_, batch * (hidden / 32) * 2);
+            }
         }
         // Also where the chunk's embeddings land before the first block.
         take(partial_, std::max(T * used * latent, T * n) * F);
@@ -546,16 +575,24 @@ private:
         compile(options.device);
         check(flyweight_gpu_stream_create(&stream_), "create stream");
         check(flyweight_gpu_stream_create(&copy_stream_), "create stream");
+        check(flyweight_gpu_stream_create(&expert_stream_), "create stream");
+        launch_stream_ = stream_;
         routed_event_ = create_event();
+        experts_ready_ = create_event();
+        experts_done_ = create_event();
         FlyweightV2GpuInfo info{};
         gpu_probe(info, options.device);
         std::uint64_t free = info.free_memory;
         if (flyweight_backend_is_cpu()) free = 8ull << 30;
+        multiprocessors_ = std::max(1, flyweight_gpu_multiprocessor_count());
         tensor_cores_ = !flyweight_backend_is_cpu() &&
             info.compute_major * 10 + info.compute_minor >= 80 &&
             flyweight_gpu_kernel_available("q80_q8_mmq");
         if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_HOST_ROUTES"))
             host_routes_ = std::max(0, std::atoi(setting));
+        // FLYWEIGHT_MISTRAL5_EXPERT_MMQ=0 keeps batched experts on the float kernel.
+        const char* mmq_setting = std::getenv("FLYWEIGHT_MISTRAL5_EXPERT_MMQ");
+        expert_mmq_ = tensor_cores_ && !(mmq_setting && mmq_setting[0] == '0');
 
         blocks_.resize(w_.blocks.size());
         for (const auto& block : w_.blocks)
@@ -569,6 +606,7 @@ private:
             device_experts_ &= layer->up_type == kMxfp4Type && layer->down_type == kMxfp4Type &&
                 layer->latent == expert_layers_[0]->latent && layer->hidden == expert_layers_[0]->hidden &&
                 layer->count == expert_layers_[0]->count;
+        expert_mmq_ = expert_mmq_ && device_experts_;
         if (device_experts_) {
             const std::uint64_t weights =
                 static_cast<std::uint64_t>(expert_layers_[0]->latent) * expert_layers_[0]->hidden;
@@ -757,16 +795,28 @@ private:
         void* pointers[] = {static_cast<void*>(&args)...};
         const int status = flyweight_gpu_launch_named(
             name, static_cast<std::uint32_t>(grid_x), static_cast<std::uint32_t>(grid_y),
-            static_cast<std::uint32_t>(block), shared, stream_, pointers);
+            static_cast<std::uint32_t>(block), shared, launch_stream_, pointers);
         if (status != 0) check(status, name);
     }
     static std::int64_t tiles(std::int64_t count, std::int64_t size) { return (count + size - 1) / size; }
+    struct OnExpertStream {
+        const DeviceForward& self;
+        explicit OnExpertStream(const DeviceForward& device) : self(device) {
+            self.launch_stream_ = self.expert_stream_;
+        }
+        ~OnExpertStream() { self.launch_stream_ = self.stream_; }
+    };
 
     // output[rows][stack.outputs] = input[rows][stack.inputs] * stack^T
     void project(const Stack& stack, std::uint64_t input, std::uint64_t output, int rows) const {
         const int inputs = stack.inputs, outputs = stack.outputs;
         const std::uint64_t matrix = stack.data;
         if (rows == 1) {
+            if (stack.type == 8) {
+                launch("mistral5_q8_matvec", tiles(outputs, 8), 1, 256, 0, matrix, input, output,
+                       inputs, outputs);
+                return;
+            }
             check(qwen_gpu_matvec_by_type(stack.type, matrix, input, output, inputs, outputs, stream_),
                   "matrix-vector product");
             return;
@@ -967,11 +1017,20 @@ private:
             launch("mistral5_attention_scores", position_tiles * kv_heads * tiles(per_kv, 16), queries,
                    256, 0, raw, cache.keys, selected, attention_logits_, key_stride, key_q8, stride,
                    heads, kv_heads, head_dim, first, top_k, position_tiles);
-            launch("mistral5_attention_values", kv_heads * tiles(per_kv, 4), queries, 256,
-                   static_cast<std::uint32_t>(4 * top_k * sizeof(float)), attention_logits_,
-                   cache.values, selected,
-                   mixed_ + static_cast<std::uint64_t>(at) * query_size * sizeof(float),
-                   value_stride, value_q8, heads, kv_heads, head_dim, first, top_k);
+            // A few rows leave most of the device idle: split their positions
+            // until there are about two blocks per multiprocessor.
+            const int groups = kv_heads * static_cast<int>(tiles(per_kv, 4));
+            const int visible = std::min(first + queries - 1, top_k);
+            const int splits = std::max(1, std::min({kValueSplits / queries,
+                2 * multiprocessors_ / (groups * queries), static_cast<int>(tiles(visible, 64))}));
+            const std::uint64_t mixed = mixed_ + static_cast<std::uint64_t>(at) * query_size * sizeof(float);
+            launch("mistral5_attention_values", groups * splits, queries, 256,
+                   static_cast<std::uint32_t>(4 * tiles(top_k, splits) * sizeof(float)), attention_logits_,
+                   cache.values, selected, mixed, value_stride, value_q8, heads, kv_heads, head_dim, first,
+                   top_k, splits, attention_parts_);
+            if (splits > 1)
+                launch("mistral5_attention_reduce", tiles(query_size, 256), queries, 256, 0,
+                       attention_parts_, mixed, splits, query_size);
         }
         project(block.mixer_out, mixed_, update_, rows);
     }
@@ -1037,13 +1096,17 @@ private:
             routes += work[i].count;
             tile_count += (work[i].count + 63) / 64;
             auto& event = pending_[slots[i]];
-            if (event) check(flyweight_gpu_stream_wait_event(stream_, event), "wait for an expert");
+            if (event) check(flyweight_gpu_stream_wait_event(expert_stream_, event), "wait for an expert");
             event = 0;
         }
         const int used = static_cast<int>(layer.used);
         const int L = static_cast<int>(layer.latent), F = static_cast<int>(layer.hidden);
         // A 64-route tile that is nearly empty wastes the block it runs on.
         const bool tiled = routes >= 4 * tile_count;
+        if (tiled && expert_mmq_) {
+            launch_experts_mmq(layer, work, slots, experts);
+            return;
+        }
         const std::uint64_t units = tiled ? tile_count : routes;
         std::uint64_t base = 0;
         const std::uint64_t bytes = units * 24 + static_cast<std::uint64_t>(routes) * 8;
@@ -1071,7 +1134,8 @@ private:
                 places[route] = place;
             }
         }
-        check(flyweight_gpu_upload(base, host, bytes, stream_), "upload expert tables");
+        check(flyweight_gpu_upload(base, host, bytes, expert_stream_), "upload expert tables");
+        const OnExpertStream on_experts(*this);
         const std::uint64_t d_downs = base + units * 8, d_begins = d_downs + units * 8;
         const std::uint64_t d_counts = d_begins + units * 4, d_tokens = d_counts + units * 4;
         const std::uint64_t d_places = d_tokens + static_cast<std::uint64_t>(routes) * 4, none = 0;
@@ -1088,6 +1152,48 @@ private:
         }
     }
 
+    // The same on the tensor cores: up into expert_hidden_ by slot, the
+    // activation quantized to hidden_q8_, down into partial_ by route.
+    void launch_experts_mmq(const ExpertLayer& layer, const Work* work, const int* slots, int experts) {
+        const int L = static_cast<int>(layer.latent), F = static_cast<int>(layer.hidden);
+        int tile_count = 0;
+        for (int i = 0; i < experts; ++i) tile_count += (work[i].count + kMmqSlots - 1) / kMmqSlots;
+        const int slot_count = tile_count * kMmqSlots;
+        std::uint64_t base = 0;
+        const std::uint64_t bytes = static_cast<std::uint64_t>(tile_count) * 16 + slot_count * 4ull;
+        auto* host = table(bytes, base);
+        auto* ups = reinterpret_cast<std::uint64_t*>(host);
+        auto* downs = ups + tile_count;
+        auto* routes = reinterpret_cast<std::int32_t*>(downs + tile_count);
+        int unit = 0;
+        for (int i = 0; i < experts; ++i) {
+            const std::uint64_t address = arena_ + static_cast<std::uint64_t>(slots[i]) * slot_bytes_;
+            for (int at = 0; at < work[i].count; at += kMmqSlots, ++unit) {
+                ups[unit] = address;
+                downs[unit] = address + down_offset_;
+                for (int s = 0; s < kMmqSlots; ++s)
+                    routes[unit * kMmqSlots + s] =
+                        at + s < work[i].count ? route_order_[work[i].begin + at + s] : -1;
+            }
+        }
+        check(flyweight_gpu_upload(base, host, bytes, expert_stream_), "upload expert tables");
+        const OnExpertStream on_experts(*this);
+        const std::uint64_t d_downs = base + tile_count * 8ull, d_routes = d_downs + tile_count * 8ull;
+        const int used = static_cast<int>(layer.used), none = 0, scatter = 1;
+        launch("mistral5_expert_mmq", tiles(F, 128), tile_count, 256, 0, base, d_routes, latent_q8_,
+               latent_q8_scales_, expert_hidden_, L, F, used, none);
+        launch("mistral5_activate_q8", tiles(F, 256), slot_count, 256, 0, expert_hidden_, hidden_q8_,
+               hidden_q8_scales_, F, layer.clamp);
+        launch("mistral5_expert_mmq", tiles(L, 128), tile_count, 256, 0, d_downs, d_routes, hidden_q8_,
+               hidden_q8_scales_, partial_, F, L, none, scatter);
+    }
+
+    // What a batch of experts occupies of batch_routes_: whole tiles when the
+    // tensor-core kernel may take it.
+    int footprint(int routes) const {
+        return expert_mmq_ ? (routes + kMmqSlots - 1) / kMmqSlots * kMmqSlots : routes;
+    }
+
     // One part in `parts` of an expert, in the device's layout: both planes,
     // neighbouring lanes sharing a byte.
     void stage_expert(const ExpertLayer& layer, int expert, std::uint8_t* out, int part, int parts) const {
@@ -1101,16 +1207,9 @@ private:
                 std::memcpy(to_scales + begin, scales + begin, end - begin);
                 return;
             }
-            for (std::size_t i = begin; i < end; ++i) {
-                const auto* from = codes + i * 17;
-                auto* pair = to + i * 16;
-                to_scales[i] = scales[i * 17];
-                // Byte j holds lanes j and j + 16; pair up j and j + 1 instead.
-                for (int j = 0; j < 8; ++j) {
-                    pair[j] = static_cast<std::uint8_t>((from[2 * j] & 15) | ((from[2 * j + 1] & 15) << 4));
-                    pair[8 + j] = static_cast<std::uint8_t>((from[2 * j] >> 4) | (from[2 * j + 1] & 0xF0));
-                }
-            }
+            // Byte j holds lanes j and j + 16; pair up j and j + 1 instead.
+            mxfp4_pair_blocks(codes + begin * 17, scales + begin * 17, 17, end - begin,
+                              to + begin * 16, to_scales + begin);
         };
         plane(weights.up, weights.up_scales, out);
         plane(weights.down, weights.down_scales, out + down_offset_);
@@ -1178,7 +1277,7 @@ private:
     }
     void drained(RingEntry* const* entries, int count) {
         for (int i = 0; i < count; ++i) {
-            check(flyweight_gpu_event_record(entries[i]->drained, stream_), "record event");
+            check(flyweight_gpu_event_record(entries[i]->drained, expert_stream_), "record event");
             entries[i]->drain_recorded = true;
         }
     }
@@ -1224,27 +1323,37 @@ private:
         for (const auto& work : host_work_)
             for (int i = 0; i < work.count; ++i) stage_mask_[route_order_[work.begin + i]] = 0;
         check(flyweight_gpu_upload(mask_, stage_mask_, routes, stream_), "upload routes");
+        const bool device_work = !resident_work_.empty() || !stream_work_.empty();
+        if (expert_mmq_ && count > 1 && device_work) {
+            const int L = static_cast<int>(layer.latent);
+            launch("quantize_q8_blocks_rows", tiles(L, 256), count, 256, 0, latents_, latent_q8_,
+                   latent_q8_scales_, L, L / 32);
+        }
+        if (device_work) {
+            check(flyweight_gpu_event_record(experts_ready_, stream_), "record event");
+            check(flyweight_gpu_stream_wait_event(expert_stream_, experts_ready_), "wait for routes");
+        }
 
         int slots[1024];
         for (std::size_t at = 0; at < resident_work_.size();) {
             int taken = 0, sum = 0;
             while (at + taken < resident_work_.size() &&
-                   sum + resident_work_[at + taken].count <= batch_routes_) {
+                   sum + footprint(resident_work_[at + taken].count) <= batch_routes_) {
                 slots[taken] = slot_of_[base + resident_work_[at + taken].expert];
-                sum += resident_work_[at + taken++].count;
+                sum += footprint(resident_work_[at + taken++].count);
             }
             launch_experts(layer, &resident_work_[at], slots, taken);
             at += taken;
         }
-        if (!resident_work_.empty()) flyweight_gpu_stream_query(stream_);
+        if (!resident_work_.empty()) flyweight_gpu_stream_query(expert_stream_);
 
         for (std::size_t at = 0; at < stream_work_.size();) {
             int taken = 0, sum = 0, ids[kRingBatch];
             RingEntry* entries[kRingBatch];
             while (taken < kRingBatch && at + taken < stream_work_.size() &&
-                   sum + stream_work_[at + taken].count <= batch_routes_) {
+                   sum + footprint(stream_work_[at + taken].count) <= batch_routes_) {
                 ids[taken] = stream_work_[at + taken].expert;
-                sum += stream_work_[at + taken++].count;
+                sum += footprint(stream_work_[at + taken++].count);
             }
             upload_experts(layer, ids, taken, entries);
             for (int i = 0; i < taken; ++i) slots[i] = entries[i]->slot;
@@ -1252,8 +1361,12 @@ private:
             // It is already here, so keeping it costs nothing.
             for (int i = 0; i < taken; ++i) admit(base + ids[i], *entries[i], 0.0);
             drained(entries, taken);
-            flyweight_gpu_stream_query(stream_);
+            flyweight_gpu_stream_query(expert_stream_);
             at += taken;
+        }
+        if (device_work) {
+            check(flyweight_gpu_event_record(experts_done_, expert_stream_), "record event");
+            check(flyweight_gpu_stream_wait_event(stream_, experts_done_), "wait for experts");
         }
 
         if (host_work_.empty()) return 0;

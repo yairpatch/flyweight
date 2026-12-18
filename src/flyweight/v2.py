@@ -1507,6 +1507,67 @@ _BAILING_PROGRESS = ctypes.CFUNCTYPE(
 )
 
 
+def _sample_natively(
+    logits_buf: Any,
+    vocabulary: int,
+    config: Any,
+    generated: Sequence[int] | None,
+    generator: Any,
+    *,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+    min_p: float,
+    presence_penalty: float,
+    frequency_penalty: float,
+    repetition_penalty: float,
+    penalty_window: int,
+) -> tuple[int, Any]:
+    """The numpy sampler's rules in the native library, for installs without
+    numpy: walking a 262144-entry vocabulary in Python cost 9 ms a token."""
+    import random
+
+    lib = _library()
+    sampler = lib.flyweight_v2_sample_logits
+    if sampler.argtypes is None:
+        sampler.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_float, ctypes.c_uint32,
+            ctypes.c_float, ctypes.c_float, ctypes.c_double, ctypes.POINTER(ctypes.c_uint32),
+        ]
+        sampler.restype = ctypes.c_int
+    source = logits_buf
+    if (presence_penalty != 0.0 or frequency_penalty != 0.0 or repetition_penalty != 1.0) \
+            and generated:
+        source = (ctypes.c_float * vocabulary)()
+        ctypes.memmove(source, logits_buf, vocabulary * ctypes.sizeof(ctypes.c_float))
+        window = generated if penalty_window <= 0 else generated[-penalty_window:]
+        counts: dict[int, int] = {}
+        for t in window:
+            if 0 <= t < vocabulary:
+                counts[t] = counts.get(t, 0) + 1
+        for t, count in counts.items():
+            value = source[t]
+            if repetition_penalty != 1.0:
+                value = value / repetition_penalty if value > 0.0 else value * repetition_penalty
+            value -= presence_penalty + frequency_penalty * count
+            source[t] = value
+    uniform = 0.0
+    if temperature > 0.0:
+        seed = getattr(config, "seed", None)
+        if seed is not None:
+            uniform = random.Random(seed).random()
+        else:
+            if generator is None:
+                generator = random.Random()
+            uniform = generator.random()
+    token = ctypes.c_uint32()
+    if sampler(source, vocabulary, temperature, max(0, top_k), top_p, min_p, uniform,
+               ctypes.byref(token)) != 0:
+        message = lib.flyweight_v2_last_error() or b"native sampling error"
+        raise V2Error(message.decode("utf-8", "replace"))
+    return int(token.value), generator
+
+
 def _sample_from_logits_buffer(
     logits_buf: Any,
     vocabulary: int,
@@ -1524,7 +1585,12 @@ def _sample_from_logits_buffer(
     penalty_window = int(getattr(config, "penalty_window", 0) or 0)
 
     if _numpy is None:
-        return max(range(vocabulary), key=logits_buf.__getitem__), generator
+        return _sample_natively(
+            logits_buf, vocabulary, config, generated, generator,
+            temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
+            presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+            repetition_penalty=repetition_penalty, penalty_window=penalty_window,
+        )
 
     view = _numpy.frombuffer(logits_buf, dtype=_numpy.float32)
 
@@ -1567,6 +1633,12 @@ def _sample_from_logits_buffer(
                     candidates = prefix
                     break
                 width *= 2
+        elif 0.0 < min_p <= 1.0:
+            # min_p keeps p >= min_p * p_max, i.e. exp((v - v_max) / T) >= min_p:
+            # dropping the rest here spares sorting the whole vocabulary below,
+            # 4 ms a token at 262144 entries, and leaves the same set.
+            scaled = view.astype(_numpy.float32) / temperature
+            candidates = _numpy.flatnonzero(_numpy.exp(scaled - scaled.max()) >= min_p)
 
     values = view[candidates].astype(_numpy.float32) / temperature
     values -= values.max()
