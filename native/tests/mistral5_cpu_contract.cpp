@@ -100,6 +100,20 @@ int main() {
                 magnitude = std::max(magnitude, std::fabs(weight(row, column) * input[column]));
             }
         }
+        // Staging an expert for the device turns the first layout into the second.
+        using Pair = void (*)(const std::uint8_t*, const std::uint8_t*, std::size_t, std::size_t,
+                              std::uint8_t*, std::uint8_t*);
+        const struct { const char* name; std::uint32_t needs; Pair pair; } pairs[] = {
+            {"pair scalar", 0, m5::mxfp4_pair_blocks_scalar},
+            {"pair avx2", 1, m5::mxfp4_pair_blocks_avx2},
+        };
+        for (const auto& pair : pairs) {
+            if (pair.needs && !(features & pair.needs)) continue;
+            std::vector<std::uint8_t> codes(plane.size(), 0xAA), scales(exponent.size(), 0xAA);
+            pair.pair(ggml.data() + 1, ggml.data(), 17, exponent.size(), codes.data(), scales.data());
+            for (std::size_t i = 0; i < codes.size(); ++i) check(pair.name, codes[i], plane[i], 0.0);
+            for (std::size_t i = 0; i < scales.size(); ++i) check(pair.name, scales[i], exponent[i], 0.0);
+        }
         const m5::Mxfp4View interleaved{ggml.data() + 1, ggml.data(), 17, 17,
                                         static_cast<std::uint32_t>(elements)};
         const m5::Mxfp4View planar{plane.data(), exponent.data(), 16, 1,

@@ -8,6 +8,7 @@
 // counted in uops that costs what the float FMAs do. Quantizing the activation
 // would buy nothing and lose its tails, which squaring makes long.
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -50,6 +51,12 @@ void mxfp4_decode_rows(const Mxfp4View& view, std::int64_t first_row, int rows,
                        float* output);
 // values[i] = relu2_clamped(values[i], clamp).
 void relu2_clamped_inplace(float* values, int count, float clamp);
+// `count` MXFP4 blocks in ggml's lane order (byte j holding lanes j and
+// j + 16), whose codes and scale bytes are `stride` apart, rewritten as the
+// device stores them: 16 code bytes a block with neighbouring lanes sharing a
+// byte, and the scales in a plane of their own.
+void mxfp4_pair_blocks(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t stride,
+                       std::size_t count, std::uint8_t* out_codes, std::uint8_t* out_scales);
 
 // The per-ISA forms, for the dispatchers above and the contract test. Feature
 // bits are flyweight_cpu_features()'s: 1 = AVX2, 2 = AVX-512.
@@ -60,6 +67,10 @@ void mxfp4_decode_rows_scalar(const Mxfp4View&, std::int64_t, int, float*);
 void mxfp4_decode_rows_avx2(const Mxfp4View&, std::int64_t, int, float*);
 void mxfp4_decode_rows_avx512(const Mxfp4View&, std::int64_t, int, float*);
 void relu2_clamped_scalar(float*, int, float);
+void mxfp4_pair_blocks_scalar(const std::uint8_t*, const std::uint8_t*, std::size_t, std::size_t,
+                              std::uint8_t*, std::uint8_t*);
+void mxfp4_pair_blocks_avx2(const std::uint8_t*, const std::uint8_t*, std::size_t, std::size_t,
+                            std::uint8_t*, std::uint8_t*);
 void relu2_clamped_avx2(float*, int, float);
 void relu2_clamped_avx512(float*, int, float);
 

@@ -10249,8 +10249,90 @@ int plan_memory(FlyweightV2MemoryPlan& out, uint64_t budget, uint64_t static_wei
     out={}; out.budget=budget; out.static_weights=static_weights; out.kv_state=kv_state; out.workspace=workspace; uint64_t left=budget-static_weights-kv_state-workspace; out.active_experts=std::min(active,left); left-=out.active_experts; out.staging=std::min(staging,left); out.unused=left-out.staging; return 0;
 }
 
+// A token from a vocabulary of logits, for the runtimes that hand their logits
+// to Python: the numpy sampler's rules without numpy, which is optional, and
+// whose pure-Python stand-in took 9 ms over a 262144-entry vocabulary.
+//
+// Greedy is the first largest logit. Otherwise the candidates are the top_k
+// largest (all of them when top_k is 0), weighted softmax(logit / temperature);
+// top_p keeps the shortest most-likely prefix holding that share of their
+// weight, min_p what is at least that fraction of the most likely, and
+// `uniform` in [0, 1) picks one by its cumulative weight. Only top_p needs an
+// order, so a full vocabulary is ranked a doubling prefix at a time.
+static std::uint32_t sample_logits(const float* logits, std::uint32_t vocabulary, float temperature,
+                                   std::uint32_t top_k, float top_p, float min_p, double uniform) {
+    std::uint32_t best = 0;
+    for (std::uint32_t i = 1; i < vocabulary; ++i)
+        if (logits[i] > logits[best]) best = i;
+    if (!(temperature > 0.0f)) return best;
+    const double peak = logits[best], scale = 1.0 / temperature;
+    const auto weight = [&](std::uint32_t id) { return std::exp((logits[id] - peak) * scale); };
+    const auto larger = [&](std::uint32_t a, std::uint32_t b) {
+        return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
+    };
+    const bool nucleus = top_p > 0.0f && top_p < 1.0f;
+    std::vector<std::uint32_t> ids(vocabulary);
+    for (std::uint32_t i = 0; i < vocabulary; ++i) ids[i] = i;
+    std::size_t count = vocabulary;
+    if (top_k > 0 && top_k < vocabulary) {
+        std::nth_element(ids.begin(), ids.begin() + top_k, ids.end(), larger);
+        count = top_k;
+    } else if (nucleus) {
+        double total = 0.0;
+        for (std::uint32_t i = 0; i < vocabulary; ++i) total += weight(i);
+        for (std::size_t width = 256; width < vocabulary; width *= 2) {
+            std::nth_element(ids.begin(), ids.begin() + width, ids.end(), larger);
+            double mass = 0.0;
+            for (std::size_t i = 0; i < width; ++i) mass += weight(ids[i]);
+            if (mass >= top_p * total) { count = width; break; }
+        }
+    }
+    ids.resize(count);
+    if (nucleus) std::sort(ids.begin(), ids.end(), larger);
+    std::vector<double> weights(count);
+    double total = 0.0;
+    for (std::size_t i = 0; i < count; ++i) total += weights[i] = weight(ids[i]);
+    if (!(total > 0.0) || !std::isfinite(total)) return best;
+    if (nucleus) {
+        double running = 0.0;
+        for (std::size_t i = 0; i < count; ++i) {
+            running += weights[i];
+            if (running >= top_p * total) { count = i + 1; break; }
+        }
+        total = 0.0;
+        for (std::size_t i = 0; i < count; ++i) total += weights[i];
+    }
+    if (min_p > 0.0f && min_p <= 1.0f && count > 1) {
+        // The most likely candidate has weight 1: every weight is relative to the peak.
+        std::size_t kept = 0;
+        total = 0.0;
+        for (std::size_t i = 0; i < count; ++i)
+            if (weights[i] >= min_p) {
+                ids[kept] = ids[i];
+                total += weights[kept++] = weights[i];
+            }
+        count = kept;
+    }
+    const double target = std::clamp(uniform, 0.0, 1.0) * total;
+    double running = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        running += weights[i];
+        if (running > target) return ids[i];
+    }
+    return ids[count - 1];
+}
+
 extern "C" {
 uint32_t flyweight_v2_version() { return 8; }
+int flyweight_v2_sample_logits(const float* logits, uint32_t vocabulary, float temperature,
+                               uint32_t top_k, float top_p, float min_p, double uniform,
+                               uint32_t* token) {
+    return guarded([&] {
+        if (!logits || !vocabulary || !token) throw std::runtime_error("invalid sampling arguments");
+        *token = sample_logits(logits, vocabulary, temperature, top_k, top_p, min_p, uniform);
+        return 0;
+    });
+}
 uint64_t flyweight_v2_runtime_options_size() { return sizeof(FlyweightV2QwenRuntimeOptions); }
 uint64_t flyweight_v2_runtime_info_size() { return sizeof(FlyweightV2QwenRuntimeInfo); }
 uint64_t flyweight_v2_placement_plan_size() { return sizeof(FlyweightV2PlacementPlan); }
