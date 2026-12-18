@@ -32,9 +32,17 @@ public:
             return nullptr;
         reason = unsupported(weights);
         if (!reason.empty()) return nullptr;
-        for (const auto type : {options.cache_type_k, options.cache_type_v})
-            if (type != kCacheF16 && type != kCacheQ8)
-                throw std::runtime_error("mistral5 keeps its attention cache in f16 or q8_0 only");
+        for (const auto type : {options.cache_type_k, options.cache_type_v}) {
+            if (type < kCacheF32 || type > kCacheTurbo4)
+                throw std::runtime_error("mistral5 keeps its attention cache in f32, f16, bf16, "
+                                         "q8_0, turbo3 or turbo4");
+            // A turbo row rotates whole heads (TURBO_MAX_DIM in the Qwen corpus).
+            const auto dim = weights.geometry.head_dim;
+            if (type >= kCacheTurbo3 && (dim < 32 || dim > 512 || (dim & (dim - 1)) != 0))
+                throw std::runtime_error("a turbo3/turbo4 attention cache needs a head size that "
+                                         "is a power of two from 32 to 512, not " +
+                                         std::to_string(dim));
+        }
         if (!flyweight_gpu_available() || flyweight_gpu_init(options.device) != 0) {
             reason = "no usable GPU";
             return nullptr;
@@ -176,7 +184,9 @@ private:
 
     const Weights& w_;
     const std::uint32_t capacity_;
-    const bool key_q8_, value_q8_;         // the attention cache: Q8_0 or half floats
+    // The attention cache's types, as cache type codes; the index keys are
+    // stored as the keys are, or as Q8_0 beside turbo keys.
+    const std::int32_t key_type_, value_type_, index_type_;
     int chunk_ = 0, micro_ = 0, query_rows_ = 0;
     int max_inputs_ = 0, raw_width_ = 0;
     bool tensor_cores_ = false, vision_tensor_cores_ = false;
@@ -244,7 +254,9 @@ private:
     std::uint64_t hits_ = 0, misses_ = 0, uploads_ = 0;
     std::unique_ptr<VisionTower> vision_;
 
-    static constexpr std::int32_t kCacheF16 = 1, kCacheQ8 = 3;   // as in flyweight_v2.h
+    // As in flyweight_v2.h.
+    static constexpr std::int32_t kCacheF32 = 0, kCacheF16 = 1, kCacheBF16 = 2, kCacheQ8 = 3,
+                                  kCacheTurbo3 = 4, kCacheTurbo4 = 5;
     static constexpr int kMicro = 512;
     // The most pieces a few query rows' attention values are split into.
     static constexpr int kValueSplits = 32;
@@ -260,8 +272,15 @@ private:
 
     DeviceForward(const Weights& weights, const FlyweightV2Mistral5Options& options,
                   std::uint32_t capacity)
-        : w_(weights), capacity_(capacity), key_q8_(options.cache_type_k == kCacheQ8),
-          value_q8_(options.cache_type_v == kCacheQ8) {}
+        : w_(weights), capacity_(capacity), key_type_(options.cache_type_k),
+          value_type_(options.cache_type_v),
+          index_type_(options.cache_type_k >= kCacheTurbo3 ? kCacheQ8 : options.cache_type_k) {}
+
+    static const char* type_name(std::int32_t type) {
+        static const char* const names[] = {"f32", "f16", "bf16", "q8_0", "turbo3", "turbo4"};
+        return names[type];
+    }
+    static bool turbo(std::int32_t type) { return type >= kCacheTurbo3; }
 
     static void check(int status, const char* what) {
         if (status != 0)
@@ -437,7 +456,7 @@ private:
                  "mistral5_lane_init", "mistral5_lane_read", "mistral5_lane_write",
                  "mistral5_activate", "mistral5_layer_norm", "mistral5_delta_convolve",
                  "mistral5_delta_chunk",
-                 "mistral5_attention_append", "mistral5_index_scores", "mistral5_index_select",
+                 "mistral5_attention_append", "mistral5_rotate_heads", "mistral5_index_scores", "mistral5_index_select",
                  "mistral5_attention_scores", "mistral5_attention_values", "mistral5_route",
                  "mistral5_expert_rows", "mistral5_expert_tile", "mistral5_expert_combine",
                  "mistral5_q8_matvec", "mistral5_attention_reduce", "mistral5_expert_mmq",
@@ -449,12 +468,18 @@ private:
     }
 
     // One position of an attention cache.
-    static std::uint64_t cache_row(std::uint64_t size, bool q8) {
-        return q8 ? (size + 31) / 32 * 34 : size * 2;
+    static std::uint64_t cache_row(std::uint64_t size, std::int32_t type) {
+        switch (type) {
+        case kCacheF32: return size * 4;
+        case kCacheQ8: return (size + 31) / 32 * 34;
+        case kCacheTurbo3: return size / 32 * 14;    // whole heads of a multiple of 32
+        case kCacheTurbo4: return size / 32 * 18;
+        default: return size * 2;
+        }
     }
-    std::uint64_t key_row() const { return cache_row(w_.geometry.kv_size(), key_q8_); }
-    std::uint64_t value_row() const { return cache_row(w_.geometry.kv_size(), value_q8_); }
-    std::uint64_t index_row() const { return cache_row(w_.geometry.index_dim, key_q8_); }
+    std::uint64_t key_row() const { return cache_row(w_.geometry.kv_size(), key_type_); }
+    std::uint64_t value_row() const { return cache_row(w_.geometry.kv_size(), value_type_); }
+    std::uint64_t index_row() const { return cache_row(w_.geometry.index_dim, index_type_); }
 
     std::uint64_t state_bytes(std::uint64_t position) const {
         std::uint64_t total = 8 + recurrent_bytes_;
@@ -686,8 +711,8 @@ private:
                      "[flyweight] mistral5: GPU ready (dense %.1f GiB, %u sequence(s) %.2f GiB with "
                      "%s keys and %s values, room for %u of %zu experts, %.1f GiB, chunk %d)\n",
                      static_cast<double>(dense_bytes_) / (1ull << 30), slots,
-                     static_cast<double>(sequence_bytes_) / (1ull << 30), key_q8_ ? "q8_0" : "f16",
-                     value_q8_ ? "q8_0" : "f16", cache_slots_,
+                     static_cast<double>(sequence_bytes_) / (1ull << 30), type_name(key_type_),
+                     type_name(value_type_), cache_slots_,
                      slot_of_.size(), static_cast<double>(cache_slots_ * slot_bytes_) / (1ull << 30),
                      chunk_);
         if (!device_experts_ && !expert_layers_.empty())
@@ -1018,12 +1043,15 @@ private:
         const int score_stride = static_cast<int>(capacity_);
         const int key_stride = static_cast<int>(key_row()), value_stride = static_cast<int>(value_row());
         const int index_stride = static_cast<int>(index_row());
-        const int key_q8 = key_q8_, value_q8 = value_q8_;
+        const int key_type = key_type_, value_type = value_type_, index_type = index_type_;
         project(block.mixer_in, input_, raw_, rows);
         launch("mistral5_attention_append", rows, 1, 128, 0, raw_, block.index_k_norm,
                block.index_k_bias, cache.keys, cache.values, cache.index_keys, key_stride,
-               value_stride, index_stride, key_q8, value_q8, stride, query_size, kv_size, index_dim,
-               position, g.index_epsilon);
+               value_stride, index_stride, key_type, value_type, index_type, stride, query_size,
+               kv_size, head_dim, index_dim, position, g.index_epsilon);
+        // Turbo keys are stored rotated: rotate the queries to match.
+        if (turbo(key_type_))
+            launch("mistral5_rotate_heads", heads, rows, 128, 0, raw_, stride, head_dim, 0u, 0);
         const int per_kv = heads / kv_heads;
         for (int at = 0; at < rows; at += query_rows_) {
             const int queries = std::min(query_rows_, rows - at);
@@ -1040,7 +1068,7 @@ private:
                 const std::uint64_t mixes =
                     raw + static_cast<std::uint64_t>(query_size + 2 * kv_size + index_dim) * sizeof(float);
                 launch("mistral5_index_scores", tiles(first + queries - 1, 64), tiles(queries, 16), 256,
-                       0, index_queries_, mixes, cache.index_keys, scores_, index_stride, key_q8,
+                       0, index_queries_, mixes, cache.index_keys, scores_, index_stride, index_type,
                        queries, stride, index_heads, index_dim, first, score_stride);
                 launch("mistral5_index_select", queries, 1, 256, 0, scores_, selected_, first,
                        score_stride, top_k);
@@ -1048,7 +1076,7 @@ private:
             }
             const int position_tiles = static_cast<int>(tiles(std::min(first + queries - 1, top_k), 64));
             launch("mistral5_attention_scores", position_tiles * kv_heads * tiles(per_kv, 16), queries,
-                   256, 0, raw, cache.keys, selected, attention_logits_, key_stride, key_q8, stride,
+                   256, 0, raw, cache.keys, selected, attention_logits_, key_stride, key_type, stride,
                    heads, kv_heads, head_dim, first, top_k, position_tiles);
             // A few rows leave most of the device idle: split their positions
             // until there are about two blocks per multiprocessor.
@@ -1059,11 +1087,15 @@ private:
             const std::uint64_t mixed = mixed_ + static_cast<std::uint64_t>(at) * query_size * sizeof(float);
             launch("mistral5_attention_values", groups * splits, queries, 256,
                    static_cast<std::uint32_t>(4 * tiles(top_k, splits) * sizeof(float)), attention_logits_,
-                   cache.values, selected, mixed, value_stride, value_q8, heads, kv_heads, head_dim, first,
+                   cache.values, selected, mixed, value_stride, value_type, heads, kv_heads, head_dim, first,
                    top_k, splits, attention_parts_);
             if (splits > 1)
                 launch("mistral5_attention_reduce", tiles(query_size, 256), queries, 256, 0,
                        attention_parts_, mixed, splits, query_size);
+            // Turbo values were summed rotated: rotate the heads' outputs back.
+            if (turbo(value_type_))
+                launch("mistral5_rotate_heads", heads, queries, 128, 0, mixed, query_size, head_dim,
+                       1u, 1);
         }
         project(block.mixer_out, mixed_, update_, rows);
     }

@@ -236,15 +236,13 @@ def test_what_the_other_layouts_could_get_wrong_is_named(
         Mistral5Runtime(model, capacity=8, mode="cpu")
 
 
-@pytest.mark.parametrize("asked, capacity, given, noted", [
-    ((None, None), 4096, ("f16", "f16"), ""),
-    (("q8_0", "f16"), 4096, ("q8_0", "f16"), ""),
-    (("auto", "auto"), 32768, ("f16", "f16"), ""),
-    (("auto", "auto"), 65536, ("q8_0", "q8_0"), ""),
-    (("turbo4", "turbo4"), 4096, ("q8_0", "q8_0"), "turbo4 -> q8_0"),
-    (("bf16", "q8_0"), 4096, ("f16", "q8_0"), "bf16 -> f16"),
+@pytest.mark.parametrize("asked, capacity, given", [
+    ((None, None), 4096, ("f16", "f16")),
+    (("q8_0", "f16"), 4096, ("q8_0", "f16")),
+    (("auto", "auto"), 32768, ("f16", "f16")),
+    (("auto", "auto"), 65536, ("q8_0", "q8_0")),
+    (("turbo4", "turbo3"), 4096, ("turbo4", "turbo3")),
+    (("bf16", "f32"), 4096, ("bf16", "f32")),
 ])
-def test_cache_types_it_lacks_become_the_nearest(asked, capacity, given, noted):
-    key, value, note = mistral5_cache_types(*asked, capacity)
-    assert (key, value) == given
-    assert noted in note and bool(noted) == bool(note)
+def test_cache_types_resolve_auto_and_keep_the_rest(asked, capacity, given):
+    assert mistral5_cache_types(*asked, capacity) == given

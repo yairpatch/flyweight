@@ -1545,12 +1545,9 @@ def _mistral5_cache_types(args: argparse.Namespace, context: int) -> tuple[str, 
     from .v2 import mistral5_cache_types
 
     both = getattr(args, "kv_dtype", None)
-    key, value, note = mistral5_cache_types(
+    return mistral5_cache_types(
         both or getattr(args, "cache_type_k", None),
         both or getattr(args, "cache_type_v", None), context)
-    if note:
-        print(note, file=sys.stderr)
-    return key, value
 
 
 def _raon_cache_type(args: argparse.Namespace) -> str:

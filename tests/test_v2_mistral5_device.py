@@ -21,6 +21,9 @@ from tests.mistral5_gguf_fixture import (
 
 EXACT = 3e-5      # float32 arithmetic against float64
 ATTENTION = 1e-2  # the attention caches are half precision
+# A bf16 cache keeps 8 bits of mantissa, so a key computed in float32 rather
+# than float64 sometimes rounds one step the other way.
+BF16_FLIP = 3e-4
 
 
 @pytest.fixture(autouse=True)
@@ -155,25 +158,59 @@ def test_each_cache_type_rounds_as_the_reference_does(tmp_path, shape, types):
             assert _error(logits, expected[at + size - 1]) < EXACT, at
 
 
-def test_a_q8_cache_is_smaller(tmp_path):
+# Turbo rotates whole heads, so these have a head size that is a power of two.
+@pytest.mark.parametrize("shape", [
+    {"kv_heads": 2, "head_dim": 32},
+    {"heads": 4, "kv_heads": 1, "head_dim": 64, "index_dim": 40},
+], ids=["two-heads", "one-head"])
+@pytest.mark.parametrize("types", [
+    ("f32", "bf16"), ("bf16", "f32"), ("turbo3", "turbo3"), ("turbo4", "turbo4"),
+    ("turbo4", "f16"), ("q8_0", "turbo3"),
+], ids="/".join)
+def test_the_other_cache_types_round_as_the_reference_does(tmp_path, shape, types):
+    spec = make_spec(pattern="*E*", index_top_k=12, **shape)
+    tokens = _tokens(spec, 40)
+    expected = reference_logits(spec, tokens, types)
+    with Mistral5Runtime(_open(tmp_path, spec), capacity=64, mode="gpu",
+                         cache_type_k=types[0], cache_type_v=types[1]) as runtime:
+        assert runtime.cache_types == types
+        for size in (1, 3, 20, 1, 15):
+            at = runtime.position()
+            logits = runtime.eval(tokens[at : at + size])
+            tolerance = BF16_FLIP if "bf16" in types else EXACT
+            assert _error(logits, expected[at + size - 1]) < tolerance, at
+
+
+@pytest.mark.parametrize("types, row", [
+    ("f32", 4 * 64), ("bf16", 2 * 64), ("q8_0", 34 * 2), ("turbo4", 18 * 2), ("turbo3", 14 * 2),
+])
+def test_each_cache_type_takes_its_size(tmp_path, types, row):
+    # One attention block of a 64-wide key and value; turbo keys keep Q8_0 index keys.
     spec = make_spec(pattern="*", head_dim=64, index_dim=64)
     model = _open(tmp_path, spec)
     sizes = []
-    for types in ("f16", "q8_0"):
+    for cache in ("f16", types):
         with Mistral5Runtime(model, capacity=4096, mode="gpu",
-                             cache_type_k=types, cache_type_v=types) as runtime:
+                             cache_type_k=cache, cache_type_v=cache) as runtime:
             sizes.append(runtime.stats["sequence_bytes"])
-    assert sizes[1] == pytest.approx(sizes[0] * 34 / 64, rel=0.01)
+    index = 34 * 2 if types.startswith("turbo") else row
+    assert sizes[1] == pytest.approx(sizes[0] * (2 * row + index) / (3 * 2 * 64), rel=0.01)
 
 
 def test_an_unknown_cache_type_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="f16, q8_0"):
-        Mistral5Runtime(_open(tmp_path, make_spec()), cache_type_k="turbo4")
+    with pytest.raises(ValueError, match="f16, bf16, q8_0"):
+        Mistral5Runtime(_open(tmp_path, make_spec()), cache_type_k="q4_0")
 
 
-@pytest.mark.parametrize("cache", ["f16", "q8_0"])
+def test_turbo_refuses_a_head_size_it_cannot_rotate(tmp_path):
+    with pytest.raises(V2Error, match="power of two"):
+        Mistral5Runtime(_open(tmp_path, make_spec(head_dim=24)), capacity=16, mode="gpu",
+                        cache_type_k="turbo4", cache_type_v="turbo4")
+
+
+@pytest.mark.parametrize("cache", ["f16", "q8_0", "turbo4"])
 def test_a_restored_sequence_continues_identically(tmp_path, cache):
-    spec = make_spec()
+    spec = make_spec(head_dim=32)   # a head turbo can rotate
     tokens = _tokens(spec, 30)
     with Mistral5Runtime(_open(tmp_path, spec), capacity=64, slots=2, mode="gpu",
                          cache_type_k=cache, cache_type_v=cache) as runtime:

@@ -3218,10 +3218,8 @@ class NativeV2InferenceService(InferenceService):
             ]
             if ignored:
                 log_notice(f"{', '.join(ignored)}: no effect on Mistral 5")
-            cache_type_k, cache_type_v, note = mistral5_cache_types(
+            cache_type_k, cache_type_v = mistral5_cache_types(
                 cache_type_k, cache_type_v, context_window)
-            if note:
-                log_notice(note)
             try:
                 self._init_mistral5(
                     model_name=model_name or Path(model_path).stem,
@@ -3573,7 +3571,7 @@ class NativeV2InferenceService(InferenceService):
                        f"{self.mistral5_runtime.stats['vision_bytes'] / 2**20:.0f} MiB)")
         elif has_vision:
             log_notice("mistral5: the vision tower needs the GPU runtime; images are off")
-        if "q8_0" in (cache_type_k, cache_type_v) and not self.mistral5_runtime.uses_gpu:
+        if {cache_type_k, cache_type_v} != {"f32"} and not self.mistral5_runtime.uses_gpu:
             log_notice("--cache-type-k/-v: no effect on the CPU, which keeps Mistral 5's "
                        "attention cache in f32")
         snapshot_budget = (
