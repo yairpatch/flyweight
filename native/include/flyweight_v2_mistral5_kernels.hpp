@@ -143,7 +143,8 @@ void mistral5_delta_convolve(
 // unrolled loops), and a sum over the keys is two shuffles. Tokens are
 // sequential by nature, so what counts is how long one takes: the passes over
 // the state are fused, each update writing the cells while the next prediction
-// is being summed from them.
+// is being summed from them, and a token's inputs are read into registers while
+// the token before it is still updating the state.
 //
 // `raw` rows hold q | k | v | gate | beta | decay, `mixed` rows the convolved
 // q | k | v. `history` carries the last conv-1 raw q | k | v rows between
@@ -194,32 +195,61 @@ void mistral5_delta_chunk(
         value += __shfl_xor_sync(0xffffffff, value, 1);         \
         value += __shfl_xor_sync(0xffffffff, value, 2);
 
+    // A token's inputs, read ahead: this thread's share of the keys and the
+    // query (at most 5 x 128 values over 256 threads), its column's targets,
+    // the gate, the betas and the decay's argument.
+    float ahead_vectors[3], ahead_targets[4], ahead_betas[4], ahead_gate = 0.0f, ahead_z = 0.0f;
+    #define MISTRAL5_READ_AHEAD(t)                                                          \
+        {                                                                                   \
+            const float* ahead_row = raw + (long long)(t) * stride;                         \
+            const float* ahead_now = mixed + (long long)(t) * history_stride;               \
+            _Pragma("unroll")                                                               \
+            for (int j = 0; j < 3; ++j) {                                                   \
+                const int at = thread + j * (int)blockDim.x;                                \
+                const int vector = at / key_dim, i = at - vector * key_dim;                 \
+                ahead_vectors[j] = at < vector_count                                        \
+                    ? ahead_now[vector < updates ? key_at + vector * key_step + i           \
+                                                 : query_at + i] : 0.0f;                    \
+            }                                                                               \
+            _Pragma("unroll")                                                               \
+            for (int u = 0; u < 4; ++u) {                                                   \
+                ahead_targets[u] = active && u < updates                                    \
+                    ? ahead_now[value_at + u * value_step + column] : 0.0f;                 \
+                ahead_betas[u] = u < updates ? ahead_row[beta_at + u * entry_step] : 0.0f;  \
+            }                                                                               \
+            ahead_gate = active ? ahead_row[gate_at + column] : 0.0f;                       \
+            ahead_z = ahead_row[decay_at];                                                  \
+        }
+    if (rows > 0) MISTRAL5_READ_AHEAD(0)
+
     for (int t = 0; t < rows; ++t) {
-        const float* row = raw + (long long)t * stride;
-        const float* now = mixed + (long long)t * history_stride;
         float square[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (int at = thread; at < vector_count; at += blockDim.x) {
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int at = thread + j * (int)blockDim.x;
+            if (at >= vector_count) break;
             const int vector = at / key_dim, i = at - vector * key_dim;
-            const float value =
-                now[vector < updates ? key_at + vector * key_step + i : query_at + i];
-            vectors[vector * 128 + i] = value;
-            square[vector] += value * value;
+            vectors[vector * 128 + i] = ahead_vectors[j];
+            square[vector] += ahead_vectors[j] * ahead_vectors[j];
         }
         for (int v = 0; v <= updates; ++v) {
             for (int offset = 16; offset > 0; offset >>= 1)
                 square[v] += __shfl_down_sync(0xffffffff, square[v], offset);
             if (lane == 0) squares[warp][v] = square[v];
         }
-        float targets[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (active)
-            for (int u = 0; u < updates; ++u)
-                targets[u] = now[value_at + u * value_step + column];
-        const float z = row[decay_at] + rates[head * 2 + 1];
+        float targets[4], betas[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            targets[u] = ahead_targets[u];
+            betas[u] = ahead_betas[u];
+        }
+        const float gate = ahead_gate;
+        const float z = ahead_z + rates[head * 2 + 1];
+        if (t + 1 < rows) MISTRAL5_READ_AHEAD(t + 1)
         const float softplus = z > 20.0f ? z : log1pf(expf(z));
         float exponent = -rates[head * 2] * softplus;
         if (lower_bound < 0.0f) exponent = fmaxf(exponent, lower_bound);
         const float decay = expf(exponent);
-        const float gate = active ? row[gate_at + column] : 0.0f;
         __syncthreads();
 
         for (int v = 0; v <= updates; ++v) {
@@ -237,7 +267,7 @@ void mistral5_delta_chunk(
         MISTRAL5_COLUMN_SUM(sum)
         for (int u = 0; u < updates; ++u) {
             const float inverse = rsqrtf(square[u]);
-            const float gap = mistral5_sigmoid(row[beta_at + u * entry_step]) *
+            const float gap = mistral5_sigmoid(betas[u]) *
                               (targets[u] - sum * inverse) * inverse;
             const float* next = vectors + (u + 1) * 128 + part;
             sum = 0.0f;
@@ -268,6 +298,7 @@ void mistral5_delta_chunk(
         __syncthreads();
     }
     #undef MISTRAL5_COLUMN_SUM
+    #undef MISTRAL5_READ_AHEAD
 
     #pragma unroll
     for (int k = 0; k < 32; ++k)
