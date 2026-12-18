@@ -1592,12 +1592,14 @@ private:
         const int used = static_cast<int>(layer.used), none = 0, scatter = 1;
         const char* kernel = width == 128 ? "mistral5_expert_mmq128"
                            : width == 64 ? "mistral5_expert_mmq64" : "mistral5_expert_mmq";
+        // The up projection activates and quantizes its own output (an MX
+        // matrix's height is a multiple of 32, a Q8 block).
+        const std::uint64_t no_q8 = 0;
         launch(kernel, tiles(F, 128), tile_count, 256, 0, base, d_routes, latent_q8_,
-               latent_q8_scales_, expert_hidden_, L, F, used, none);
-        launch("mistral5_activate_q8", tiles(F, 256), slot_count, 256, 0, expert_hidden_, hidden_q8_,
-               hidden_q8_scales_, F, layer.clamp);
+               latent_q8_scales_, expert_hidden_, L, F, used, none, hidden_q8_, hidden_q8_scales_,
+               layer.clamp);
         launch(kernel, tiles(L, 128), tile_count, 256, 0, d_downs, d_routes, hidden_q8_,
-               hidden_q8_scales_, partial_, F, L, none, scatter);
+               hidden_q8_scales_, partial_, F, L, none, scatter, no_q8, no_q8, 0.0f);
     }
 
     // What a batch of experts occupies of batch_routes_: whole tiles when the

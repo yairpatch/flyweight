@@ -1287,10 +1287,16 @@ __device__ __forceinline__ int mistral5_e2m1_x4(unsigned int codes) {
 // route when `scatter` is set, its own number otherwise, and padding writes
 // nothing. Grid (height / 128, tiles). A wider tile reads each weight tile
 // for more routes; every output sums in the same order at any width.
+//
+// With `q8` set the outputs go on as the down projection's input instead:
+// clamped squared ReLU and Q8 blocks of 32 (int8 values, a half scale), as
+// mistral5_activate_q8 makes them. A warp's 32 rows are one block of every
+// slot it holds, spread over the eight lanes that share `slot`.
 template <int SLOTS>
 __device__ __forceinline__ void mistral5_expert_mmq_t(
     const unsigned long long* matrices, const int* slot_routes, const signed char* vectors,
     const __half* vector_scales, float* outputs, int width, int height, int used, int scatter,
+    signed char* q8, __half* q8_scales, float clamp,
     int4 (*w_units)[FLYWEIGHT_MMQ_ROW_UNITS], float (*w_scale)[FLYWEIGHT_MMQ_GROUPS],
     int4 (*a_units)[FLYWEIGHT_MMQ_ROW_UNITS], float (*a_scale)[FLYWEIGHT_MMQ_GROUPS], int* slot_row
 ) {
@@ -1386,6 +1392,37 @@ __device__ __forceinline__ void mistral5_expert_mmq_t(
             }
         }
     }
+    if (q8) {
+        // Rows past `height` would join a block: the host only asks for this
+        // when height is a multiple of 32.
+        const int group = (row_base + warp_row) >> 5;
+        if (row_base + warp_row >= height) return;
+        #pragma unroll
+        for (int tf = 0; tf < FRAGS; ++tf)
+            #pragma unroll
+            for (int column = 0; column < 2; ++column) {
+                float value[4];
+                float maximum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    value[k] = mistral5_relu2(acc[k >> 1][tf][(k & 1) * 2 + column], clamp);
+                    maximum = fmaxf(maximum, value[k]);
+                }
+                #pragma unroll
+                for (int offset = 4; offset < 32; offset <<= 1)
+                    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
+                const int t = slot_base + warp_slot + tf * 8 + slot * 2 + column;
+                if (slot_routes[t] < 0) continue;
+                const float scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+                signed char* out = q8 + (long long)t * height + row_base + warp_row + quad;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    out[(k >> 1) * 16 + (k & 1) * 8] =
+                        (signed char)max(-127, min(127, __float2int_rn(value[k] / scale)));
+                if (quad == 0) q8_scales[(long long)t * (height / 32) + group] = __float2half(scale);
+            }
+        return;
+    }
     #pragma unroll
     for (int rf = 0; rf < 2; ++rf)
         #pragma unroll
@@ -1404,7 +1441,8 @@ __device__ __forceinline__ void mistral5_expert_mmq_t(
 extern "C" __global__ __launch_bounds__(256, 1)                                                 \
 void NAME(                                                                                      \
     const unsigned long long* matrices, const int* slot_routes, const signed char* vectors,    \
-    const __half* vector_scales, float* outputs, int width, int height, int used, int scatter  \
+    const __half* vector_scales, float* outputs, int width, int height, int used, int scatter,  \
+    signed char* q8, __half* q8_scales, float clamp                                            \
 ) {                                                                                             \
     __shared__ int4 w_units[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_ROW_UNITS];                        \
     __shared__ float w_scale[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];                          \
@@ -1412,7 +1450,8 @@ void NAME(                                                                      
     __shared__ float a_scale[SLOTS][FLYWEIGHT_MMQ_GROUPS];                                      \
     __shared__ int slot_row[SLOTS];                                                             \
     mistral5_expert_mmq_t<SLOTS>(matrices, slot_routes, vectors, vector_scales, outputs, width, \
-                                 height, used, scatter, w_units, w_scale, a_units, a_scale,     \
+                                 height, used, scatter, q8, q8_scales, clamp, w_units, w_scale, \
+                                 a_units, a_scale,                                              \
                                  slot_row);                                                     \
 }
 MISTRAL5_EXPERT_MMQ(mistral5_expert_mmq, 32)
