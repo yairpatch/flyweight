@@ -1064,47 +1064,45 @@ __device__ __forceinline__ int mistral5_e2m1_x4(unsigned int codes) {
 }
 
 #define MISTRAL5_MMQ_ROWS 128
-#define MISTRAL5_MMQ_SLOTS 32
 // The int8 product of expert matrices with Q8 activation rows: 128 weight
-// rows by 32 route slots to a block of 256 threads, one m16n8k32 MMA per MX
+// rows by SLOTS route slots to a block of 256 threads, one m16n8k32 MMA per MX
 // block, in the layout and fragments of the corpus's routed MMQ.
 //
-// Tile m is slots [32m, 32m + 32), all of the expert at `matrices[m]` in the
-// device's planar layout (codes, then a scale per 32). `slot_routes` holds a
-// slot's route, or -1 for the padding that ends an expert's last tile. A slot
-// reads activation row route / `used` when `used` > 0 (the chunk's tokens),
-// its own number otherwise; it writes output row route when `scatter` is set,
-// its own number otherwise, and padding writes nothing. Grid (height / 128,
-// tiles).
-extern "C" __global__ __launch_bounds__(256, 1)
-void mistral5_expert_mmq(
+// Tile m is slots [SLOTS m, SLOTS m + SLOTS), all of the expert at
+// `matrices[m]` in the device's planar layout (codes, then a scale per 32).
+// `slot_routes` holds a slot's route, or -1 for the padding that ends an
+// expert's last tile. A slot reads activation row route / `used` when `used`
+// > 0 (the chunk's tokens), its own number otherwise; it writes output row
+// route when `scatter` is set, its own number otherwise, and padding writes
+// nothing. Grid (height / 128, tiles). A wider tile reads each weight tile
+// for more routes; every output sums in the same order at any width.
+template <int SLOTS>
+__device__ __forceinline__ void mistral5_expert_mmq_t(
     const unsigned long long* matrices, const int* slot_routes, const signed char* vectors,
-    const __half* vector_scales, float* outputs, int width, int height, int used, int scatter
+    const __half* vector_scales, float* outputs, int width, int height, int used, int scatter,
+    int4 (*w_units)[FLYWEIGHT_MMQ_ROW_UNITS], float (*w_scale)[FLYWEIGHT_MMQ_GROUPS],
+    int4 (*a_units)[FLYWEIGHT_MMQ_ROW_UNITS], float (*a_scale)[FLYWEIGHT_MMQ_GROUPS], int* slot_row
 ) {
+    constexpr int FRAGS = SLOTS / 16;   // 8-slot MMA columns per warp
     const int row_base = blockIdx.x * MISTRAL5_MMQ_ROWS;
     const int tile = blockIdx.y;
     if (row_base >= height) return;
-    const int slot_base = tile * MISTRAL5_MMQ_SLOTS;
+    const int slot_base = tile * SLOTS;
     const unsigned char* codes = (const unsigned char*)matrices[tile];
     const unsigned char* scales = codes + (long long)height * (width / 2);
     const int groups = width / 32;
-    __shared__ int4 w_units[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_ROW_UNITS];
-    __shared__ float w_scale[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];
-    __shared__ int4 a_units[MISTRAL5_MMQ_SLOTS][FLYWEIGHT_MMQ_ROW_UNITS];
-    __shared__ float a_scale[MISTRAL5_MMQ_SLOTS][FLYWEIGHT_MMQ_GROUPS];
-    __shared__ int slot_row[MISTRAL5_MMQ_SLOTS];
-    for (int t = threadIdx.x; t < MISTRAL5_MMQ_SLOTS; t += blockDim.x) {
+    for (int t = threadIdx.x; t < SLOTS; t += blockDim.x) {
         const int route = slot_routes[slot_base + t];
         slot_row[t] = route < 0 ? -1 : (used > 0 ? route / used : slot_base + t);
     }
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int warp_row = (warp >> 1) * 32, warp_slot = (warp & 1) * 16;
+    const int warp_row = (warp >> 1) * 32, warp_slot = (warp & 1) * (SLOTS / 2);
     const int quad = lane >> 2, slot = lane & 3;
-    float acc[2][2][4];
+    float acc[2][FRAGS][4];
     #pragma unroll
     for (int rf = 0; rf < 2; ++rf)
         #pragma unroll
-        for (int tf = 0; tf < 2; ++tf)
+        for (int tf = 0; tf < FRAGS; ++tf)
             #pragma unroll
             for (int i = 0; i < 4; ++i) acc[rf][tf][i] = 0.0f;
     for (int base = 0; base < groups; base += FLYWEIGHT_MMQ_GROUPS) {
@@ -1131,7 +1129,7 @@ void mistral5_expert_mmq(
             }
             w_scale[r][g] = d;
         }
-        for (int i = threadIdx.x; i < MISTRAL5_MMQ_SLOTS * FLYWEIGHT_MMQ_GROUPS; i += blockDim.x) {
+        for (int i = threadIdx.x; i < SLOTS * FLYWEIGHT_MMQ_GROUPS; i += blockDim.x) {
             const int t = i / FLYWEIGHT_MMQ_GROUPS, g = i % FLYWEIGHT_MMQ_GROUPS;
             const int row = slot_row[t];
             if (row >= 0 && base + g < groups) {
@@ -1148,10 +1146,10 @@ void mistral5_expert_mmq(
         __syncthreads();
         #pragma unroll
         for (int g = 0; g < FLYWEIGHT_MMQ_GROUPS; ++g) {
-            int a_low[2], a_high[2];
-            float a_s0[2], a_s1[2];
+            int a_low[FRAGS], a_high[FRAGS];
+            float a_s0[FRAGS], a_s1[FRAGS];
             #pragma unroll
-            for (int tf = 0; tf < 2; ++tf) {
+            for (int tf = 0; tf < FRAGS; ++tf) {
                 const int tb = warp_slot + tf * 8;
                 a_low[tf] = ((const int*)&a_units[tb + quad][g * 2])[slot];
                 a_high[tf] = ((const int*)&a_units[tb + quad][g * 2 + 1])[slot];
@@ -1166,7 +1164,7 @@ void mistral5_expert_mmq(
                 ldmatrix_x2_b16(frag_high, &w_units[rb + (lane & 15)][g * 2 + 1]);
                 const float w0 = w_scale[rb + quad][g], w1 = w_scale[rb + quad + 8][g];
                 #pragma unroll
-                for (int tf = 0; tf < 2; ++tf) {
+                for (int tf = 0; tf < FRAGS; ++tf) {
                     int dot[4] = {0, 0, 0, 0};
                     mma_m16n8k32_s8(dot, frag_low, frag_high, a_low[tf], a_high[tf]);
                     #pragma unroll
@@ -1180,7 +1178,7 @@ void mistral5_expert_mmq(
     #pragma unroll
     for (int rf = 0; rf < 2; ++rf)
         #pragma unroll
-        for (int tf = 0; tf < 2; ++tf)
+        for (int tf = 0; tf < FRAGS; ++tf)
             #pragma unroll
             for (int item = 0; item < 4; ++item) {
                 const int r = row_base + warp_row + rf * 16 + (item < 2 ? quad : quad + 8);
@@ -1190,6 +1188,25 @@ void mistral5_expert_mmq(
                     outputs[(long long)(scatter ? route : slot_base + t) * height + r] = acc[rf][tf][item];
             }
 }
+
+#define MISTRAL5_EXPERT_MMQ(NAME, SLOTS)                                                        \
+extern "C" __global__ __launch_bounds__(256, 1)                                                 \
+void NAME(                                                                                      \
+    const unsigned long long* matrices, const int* slot_routes, const signed char* vectors,    \
+    const __half* vector_scales, float* outputs, int width, int height, int used, int scatter  \
+) {                                                                                             \
+    __shared__ int4 w_units[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_ROW_UNITS];                        \
+    __shared__ float w_scale[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];                          \
+    __shared__ int4 a_units[SLOTS][FLYWEIGHT_MMQ_ROW_UNITS];                                    \
+    __shared__ float a_scale[SLOTS][FLYWEIGHT_MMQ_GROUPS];                                      \
+    __shared__ int slot_row[SLOTS];                                                             \
+    mistral5_expert_mmq_t<SLOTS>(matrices, slot_routes, vectors, vector_scales, outputs, width, \
+                                 height, used, scatter, w_units, w_scale, a_units, a_scale,     \
+                                 slot_row);                                                     \
+}
+MISTRAL5_EXPERT_MMQ(mistral5_expert_mmq, 32)
+MISTRAL5_EXPERT_MMQ(mistral5_expert_mmq64, 64)
+MISTRAL5_EXPERT_MMQ(mistral5_expert_mmq128, 128)
 
 // The clamped squared ReLU of each row, quantized to Q8 blocks for the down
 // projection: int8 values and a half scale per 32. Grid (width / 256, rows).

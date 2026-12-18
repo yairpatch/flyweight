@@ -310,6 +310,10 @@ private:
     static constexpr int kRing = 32, kRingBatch = 8;
     // Route slots per tile of the tensor-core expert kernel (MISTRAL5_MMQ_SLOTS).
     static constexpr int kMmqSlots = 32;
+    // A launch's tiles may be wider (mistral5_expert_mmq64, _mmq128): more
+    // routes per read of an expert's weights. 0 picks by the routes per
+    // expert; FLYWEIGHT_MISTRAL5_MMQ_SLOTS=32, 64 or 128 fixes it.
+    int mmq_width_ = 0;
     // Tokens after which an expert's past use counts half.
     static constexpr double kHalfLife = 1024.0;
     // Copying an expert over costs about as much host memory traffic as
@@ -509,6 +513,7 @@ private:
                  "mistral5_attention_scores", "mistral5_attention_values", "mistral5_route",
                  "mistral5_expert_rows", "mistral5_expert_tile", "mistral5_expert_combine",
                  "mistral5_q8_matvec", "mistral5_attention_reduce", "mistral5_expert_mmq",
+                 "mistral5_expert_mmq64", "mistral5_expert_mmq128",
                  "mistral5_activate_q8",
                  "f32_matmul_tiled64", "bf16_matmul_tiled64", "qwen_f16_matmul_rows",
                  "q8_matmul_tiled", "quantize_q8_blocks_rows"})
@@ -844,6 +849,10 @@ private:
         // FLYWEIGHT_MISTRAL5_EXPERT_MMQ=0 keeps batched experts on the float kernel.
         const char* mmq_setting = std::getenv("FLYWEIGHT_MISTRAL5_EXPERT_MMQ");
         expert_mmq_ = tensor_cores_ && !(mmq_setting && mmq_setting[0] == '0');
+        if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_MMQ_SLOTS")) {
+            const int slots = std::atoi(setting);
+            if (slots == 32 || slots == 64 || slots == 128) mmq_width_ = slots;
+        }
         const char* gemm_setting = std::getenv("FLYWEIGHT_MISTRAL5_Q80_GEMM");
         q80_gemm_ = tensor_cores_ && !(gemm_setting && gemm_setting[0] == '0') &&
             flyweight_gpu_kernel_available("q80_q8_gemm");
@@ -1518,9 +1527,18 @@ private:
     // activation quantized to hidden_q8_, down into partial_ by route.
     void launch_experts_mmq(const ExpertLayer& layer, const Work* work, const int* slots, int experts) {
         const int L = static_cast<int>(layer.latent), F = static_cast<int>(layer.hidden);
+        int routes_total = 0;
+        for (int i = 0; i < experts; ++i) routes_total += work[i].count;
+        // The batch was packed in tiles of kMmqSlots; a wider one has to fit too.
+        int width = mmq_width_ ? mmq_width_
+                  : routes_total >= 64 * experts ? 128 : routes_total >= 32 * experts ? 64 : 32;
         int tile_count = 0;
-        for (int i = 0; i < experts; ++i) tile_count += (work[i].count + kMmqSlots - 1) / kMmqSlots;
-        const int slot_count = tile_count * kMmqSlots;
+        for (;; width /= 2) {
+            tile_count = 0;
+            for (int i = 0; i < experts; ++i) tile_count += (work[i].count + width - 1) / width;
+            if (width == kMmqSlots || tile_count * width <= batch_routes_) break;
+        }
+        const int slot_count = tile_count * width;
         std::uint64_t base = 0;
         const std::uint64_t bytes = static_cast<std::uint64_t>(tile_count) * 16 + slot_count * 4ull;
         auto* host = table(bytes, base);
@@ -1530,11 +1548,11 @@ private:
         int unit = 0;
         for (int i = 0; i < experts; ++i) {
             const std::uint64_t address = arena_ + static_cast<std::uint64_t>(slots[i]) * slot_bytes_;
-            for (int at = 0; at < work[i].count; at += kMmqSlots, ++unit) {
+            for (int at = 0; at < work[i].count; at += width, ++unit) {
                 ups[unit] = address;
                 downs[unit] = address + down_offset_;
-                for (int s = 0; s < kMmqSlots; ++s)
-                    routes[unit * kMmqSlots + s] =
+                for (int s = 0; s < width; ++s)
+                    routes[unit * width + s] =
                         at + s < work[i].count ? route_order_[work[i].begin + at + s] : -1;
             }
         }
@@ -1542,11 +1560,13 @@ private:
         const OnExpertStream on_experts(*this);
         const std::uint64_t d_downs = base + tile_count * 8ull, d_routes = d_downs + tile_count * 8ull;
         const int used = static_cast<int>(layer.used), none = 0, scatter = 1;
-        launch("mistral5_expert_mmq", tiles(F, 128), tile_count, 256, 0, base, d_routes, latent_q8_,
+        const char* kernel = width == 128 ? "mistral5_expert_mmq128"
+                           : width == 64 ? "mistral5_expert_mmq64" : "mistral5_expert_mmq";
+        launch(kernel, tiles(F, 128), tile_count, 256, 0, base, d_routes, latent_q8_,
                latent_q8_scales_, expert_hidden_, L, F, used, none);
         launch("mistral5_activate_q8", tiles(F, 256), slot_count, 256, 0, expert_hidden_, hidden_q8_,
                hidden_q8_scales_, F, layer.clamp);
-        launch("mistral5_expert_mmq", tiles(L, 128), tile_count, 256, 0, d_downs, d_routes, hidden_q8_,
+        launch(kernel, tiles(L, 128), tile_count, 256, 0, d_downs, d_routes, hidden_q8_,
                hidden_q8_scales_, partial_, F, L, none, scatter);
     }
 
