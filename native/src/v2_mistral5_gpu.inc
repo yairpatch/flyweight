@@ -1467,6 +1467,14 @@ private:
         check(flyweight_gpu_download(stage_latents_, latents_, count * latent * sizeof(float), stream_),
               "download routes");
         check(flyweight_gpu_event_record(routed_event_, stream_), "record event");
+        // The routed experts read nothing the mixer writes, so they may start
+        // as soon as their inputs are here, and their uploads with them.
+        if (device_experts_) {
+            if (expert_mmq_ && count > 1)
+                launch("quantize_q8_blocks_rows", tiles(latent, 256), count, 256, 0, latents_, latent_q8_,
+                       latent_q8_scales_, static_cast<int>(latent), static_cast<int>(latent / 32));
+            check(flyweight_gpu_event_record(experts_ready_, stream_), "record event");
+        }
     }
 
     void combine(std::size_t b, int at, int rows, std::uint64_t host) const {
@@ -1750,15 +1758,9 @@ private:
             for (int i = 0; i < work.count; ++i) stage_mask_[route_order_[work.begin + i]] = 0;
         check(flyweight_gpu_upload(mask_, stage_mask_, routes, stream_), "upload routes");
         const bool device_work = !resident_work_.empty() || !stream_work_.empty();
-        if (expert_mmq_ && count > 1 && device_work) {
-            const int L = static_cast<int>(layer.latent);
-            launch("quantize_q8_blocks_rows", tiles(L, 256), count, 256, 0, latents_, latent_q8_,
-                   latent_q8_scales_, L, L / 32);
-        }
-        if (device_work) {
-            check(flyweight_gpu_event_record(experts_ready_, stream_), "record event");
+        // Recorded by start_routing, ahead of the mixer: the experts run beside it.
+        if (device_work)
             check(flyweight_gpu_stream_wait_event(expert_stream_, experts_ready_), "wait for routes");
-        }
 
         int slots[1024];
         for (std::size_t at = 0; at < resident_work_.size();) {
