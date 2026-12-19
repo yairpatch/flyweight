@@ -61,7 +61,7 @@ VOCABULARY = PLAIN_TOKENS + CONTROL_TOKENS + USER_DEFINED_TOKENS + EXTRA_TOKENS
 
 # Mamba-2 channel splits, shared by writer and reference.
 D_INNER = 128
-D_STATE = 8
+D_STATE = 32  # a warp-multiple, so prefill takes nemotron_ssm_scan_rows_warp
 N_GROUP = 2
 N_HEAD = 8
 CONV_KERNEL = 4

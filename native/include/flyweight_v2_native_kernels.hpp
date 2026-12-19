@@ -1508,6 +1508,69 @@ void nemotron_ssm_scan_rows(
     }
 }
 
+// The same scan with a warp per channel instead of a thread. The thread form
+// ran 4096 threads in all (d_inner of Cascade/Bolt) and walked each channel's
+// 128-value state through global memory on every row, which made it the
+// largest kernel of a Nemotron prefill (1.9 s of a 6 s 2.6K-token prompt).
+// Here lane l keeps state values l, l+32, ... in registers for the whole
+// chunk, reads its slice of B and C coalesced, and the per-row output is a
+// warp sum. Same arithmetic per state value; only the d_state sum is taken
+// in a different order. d_state must be a multiple of 32, at most 256.
+extern "C" __global__
+void nemotron_ssm_scan_rows_warp(
+    const float* xbc, const long long xbc_stride,
+    const float* dt, const long long dt_stride,
+    const float* z, const long long z_stride,
+    const float* dt_bias, const float* a, const float* d,
+    float* state, float* output, const long long output_stride,
+    const int rows, const int n_heads, const int head_dim,
+    const int d_state, const int n_groups
+) {
+    const int lane = threadIdx.x & 31;
+    const int channel = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int head = channel / head_dim;
+    if (head >= n_heads) return;
+    const int heads_per_group = n_heads / n_groups;
+    const int group = head / heads_per_group;
+    const float decay_a = a[head];
+    const float d_value = d[head];
+    const float bias = dt_bias ? dt_bias[head] : 0.0f;
+    const int per_lane = d_state >> 5;
+    float* cell = state + (long long)channel * d_state;
+    float held[8];
+    for (int k = 0; k < 8; ++k)
+        held[k] = k < per_lane ? cell[lane + 32 * k] : 0.0f;
+    const long long level = (long long)(n_heads * head_dim)
+        + (long long)(group * d_state);
+    for (int row = 0; row < rows; ++row) {
+        const float raw = dt[(long long)row * dt_stride + head] + bias;
+        const float gated_dt = raw > 20.0f ? raw : log1pf(expf(raw));
+        const float decay = expf(gated_dt * decay_a);
+        const float x = xbc[(long long)row * xbc_stride + channel];
+        const float x_dt = x * gated_dt;
+        const float* channel_b = xbc + (long long)row * xbc_stride + level;
+        const float* channel_c = channel_b + (long long)(n_groups * d_state);
+        float value = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            if (k >= per_lane) break;
+            const int index = lane + 32 * k;
+            const float next = held[k] * decay + channel_b[index] * x_dt;
+            value += next * channel_c[index];
+            held[k] = next;
+        }
+        for (int offset = 16; offset > 0; offset >>= 1)
+            value += __shfl_down_sync(0xffffffffu, value, offset);
+        if (lane == 0) {
+            value += x * d_value;
+            const float gate = z[(long long)row * z_stride + channel];
+            output[(long long)row * output_stride + channel] =
+                value * gate / (1.0f + expf(-gate));
+        }
+    }
+    for (int k = 0; k < 8; ++k)
+        if (k < per_lane) cell[lane + 32 * k] = held[k];
+}
+
 // relu(x)^2, the MoE activation of every Nemotron H expert (there is no gate
 // projection in a latent-MoE bridge).
 extern "C" __global__

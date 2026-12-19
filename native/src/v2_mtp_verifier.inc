@@ -1854,8 +1854,19 @@ void qwen_forward_rows(
                               const_cast<std::uint64_t*>(&third),&inner_stride,
                               &rows,const_cast<int*>(&heads),const_cast<int*>(&head_dim),
                               const_cast<int*>(&d_state),const_cast<int*>(&groups)};
-            launch("nemotron_ssm_scan_rows",
-                (static_cast<std::uint32_t>(inner)+255)/256,1,256,scan_args);
+            // A warp per channel with the state in registers where d_state
+            // fits it (every released checkpoint: 128); the thread-per-channel
+            // form otherwise. FLYWEIGHT_NEMOTRON_SCAN_WARP=0 forces the latter.
+            static const bool scan_warp_allowed=[]{
+                const char*value=std::getenv("FLYWEIGHT_NEMOTRON_SCAN_WARP");
+                return !(value&&value[0]=='0');
+            }();
+            if(scan_warp_allowed&&d_state%32==0&&d_state<=256)
+                launch("nemotron_ssm_scan_rows_warp",
+                    (static_cast<std::uint32_t>(inner)+7)/8,1,256,scan_args);
+            else
+                launch("nemotron_ssm_scan_rows",
+                    (static_cast<std::uint32_t>(inner)+255)/256,1,256,scan_args);
             void*norm_args[]={const_cast<std::uint64_t*>(&third),&inner_stride,
                               &norm_weights,const_cast<std::uint64_t*>(&second),
                               &inner_stride,&rows,const_cast<int*>(&inner),

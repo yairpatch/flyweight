@@ -2042,6 +2042,7 @@ extern "C" int flyweight_gpu_compile(
              // Nemotron H Mamba-2 / latent MoE
              "nemotron_ssm_conv_step", "nemotron_ssm_conv_rows",
              "nemotron_ssm_step", "nemotron_ssm_scan_rows",
+             "nemotron_ssm_scan_rows_warp",
              "nemotron_ssm_norm", "nemotron_ssm_norm_rows",
              "nemotron_relu2_mul", "nemotron_relu2_rows",
              // qwen4exp QSA indexer (phase 3)
