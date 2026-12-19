@@ -322,6 +322,9 @@ private:
     // Up to this many rows, dense products read their weights once through
     // the one-row kernels' arithmetic (FLYWEIGHT_MISTRAL5_FEW_ROWS).
     int few_rows_ = 8;
+    // fp32 products (the router) of chunks take mistral5_f32_gemm
+    // (FLYWEIGHT_MISTRAL5_F32_GEMM=0 keeps f32_matmul_tiled64).
+    bool f32_gemm_ = true;
     // Tokens after which an expert's past use counts half.
     static constexpr double kHalfLife = 1024.0;
     // Copying an expert over costs about as much host memory traffic as
@@ -520,7 +523,7 @@ private:
                  "mistral5_attention_append", "mistral5_rotate_heads", "mistral5_index_scores", "mistral5_index_select",
                  "mistral5_attention_scores", "mistral5_attention_values", "mistral5_route",
                  "mistral5_expert_rows", "mistral5_expert_tile", "mistral5_expert_combine",
-                 "mistral5_q8_matvec", "mistral5_q8_matvec_rows", "mistral5_attention_reduce", "mistral5_expert_mmq",
+                 "mistral5_q8_matvec", "mistral5_q8_matvec_rows", "mistral5_f32_gemm", "mistral5_attention_reduce", "mistral5_expert_mmq",
                  "mistral5_expert_mmq64", "mistral5_expert_mmq128", "mistral5_attention_mma",
                  "mistral5_attention_merge",
                  "mistral5_activate_q8",
@@ -862,6 +865,8 @@ private:
         attention_mma_ = tensor_cores_ && !(attention_setting && attention_setting[0] == '0');
         if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_FEW_ROWS"))
             few_rows_ = std::max(1, std::atoi(setting));
+        if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_F32_GEMM"))
+            f32_gemm_ = setting[0] != '0';
         if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_MMQ_SLOTS")) {
             const int slots = std::atoi(setting);
             if (slots == 32 || slots == 64 || slots == 128) mmq_width_ = slots;
@@ -1181,6 +1186,11 @@ private:
                 return;
             }
         }
+        if (stack.type == 0 && f32_gemm_ && inputs % 32 == 0 && matrix % 16 == 0 && input % 16 == 0) {
+            launch("mistral5_f32_gemm", tiles(outputs, 64), tiles(rows, 64), 256, 0, matrix, input,
+                   output, inputs, outputs, rows);
+            return;
+        }
         if (stack.type == 0 || stack.type == 30) {
             launch(stack.type == 0 ? "f32_matmul_tiled64" : "bf16_matmul_tiled64",
                    tiles(outputs, 64), tiles(rows, 64), 256, 0, matrix, input, output, inputs,
@@ -1343,17 +1353,18 @@ private:
         const auto& d = g.delta;
         project(block.mixer_in, input_, raw_, rows);
         const int channels = static_cast<int>(d.query_size() + d.key_size() + d.value_size());
-        launch("mistral5_delta_convolve", tiles(channels, 256), rows, 256, 0, raw_, cache.history,
-               block.taps, convolved_, block.mixer_in.outputs, channels, static_cast<int>(g.conv));
         const int heads = static_cast<int>(d.heads), key_dim = static_cast<int>(d.key_dim);
         const int value_dim = static_cast<int>(d.value_dim), updates = static_cast<int>(d.updates);
         const int stride = block.mixer_in.outputs;
         if (wy_ && rows >= wy_min_rows_) {
             const int steps = rows * updates;
             const std::uint64_t factors = wy_constants_, zeros = wy_constants_ + d.heads * sizeof(float);
-            launch("mistral5_delta_expand", steps, heads, 128, 0, raw_, convolved_, block.rates, wy_rows_,
-                   wy_beta_logits_, wy_decay_logits_, stride, heads, key_dim, value_dim, updates,
-                   static_cast<int>(d.update_major), g.decay_lower_bound);
+            // The expansion convolves as it reads (convolved_ is the
+            // sequential kernel's alone).
+            launch("mistral5_delta_expand", steps, heads, 128, 0, raw_, cache.history, block.taps,
+                   block.rates, wy_rows_, wy_beta_logits_, wy_decay_logits_, stride, heads, key_dim,
+                   value_dim, updates, static_cast<int>(d.update_major), static_cast<int>(g.conv),
+                   g.decay_lower_bound);
             launch("mistral5_delta_state_copy", heads * key_dim, 1, 128, 0, cache.delta, wy_state_,
                    key_dim, value_dim, 1);
             const int chunks = static_cast<int>(tiles(steps, 64));
@@ -1372,6 +1383,8 @@ private:
             launch("mistral5_delta_history", tiles(channels, 256), 1, 256, 0, raw_, cache.history, rows,
                    stride, channels, static_cast<int>(g.conv));
         } else {
+            launch("mistral5_delta_convolve", tiles(channels, 256), rows, 256, 0, raw_, cache.history,
+                   block.taps, convolved_, block.mixer_in.outputs, channels, static_cast<int>(g.conv));
             launch("mistral5_delta_chunk", d.heads, 1, 256, 0, raw_, convolved_, cache.history, cache.delta,
                    block.rates, block.gain, mixed_, rows, stride, heads, key_dim, value_dim, updates,
                    static_cast<int>(d.update_major), static_cast<int>(g.conv), g.decay_lower_bound,

@@ -111,6 +111,23 @@ void mistral5_layer_norm(
         output[row * size + i] = (in[i] - mean) * scale * weight[i] + bias[i];
 }
 
+// One channel of row t through its causal convolution and the SiLU behind it.
+// `history` holds the conv-1 raw rows before the chunk, oldest first.
+__device__ __forceinline__ float mistral5_delta_conv(
+    const float* raw, const float* history, const float* taps,
+    int stride, int channels, int conv, int t, int channel
+) {
+    float mixed = 0.0f;
+    for (int j = 0; j < conv; ++j) {
+        const int from = t - (conv - 1) + j;
+        const float x = from >= 0
+            ? raw[(long long)from * stride + channel]
+            : history[(long long)(conv - 1 + from) * channels + channel];
+        mixed += taps[(long long)channel * conv + j] * x;
+    }
+    return mixed * mistral5_sigmoid(mixed);
+}
+
 // A chunk's queries, keys and values through their causal convolutions and the
 // SiLU behind them. Nothing here depends on the recurrent state, so it runs for
 // every token at once. Grid (channels / 256, rows).
@@ -122,15 +139,8 @@ void mistral5_delta_convolve(
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (channel >= channels) return;
-    float mixed = 0.0f;
-    for (int j = 0; j < conv; ++j) {
-        const int from = t - (conv - 1) + j;
-        const float x = from >= 0
-            ? raw[(long long)from * stride + channel]
-            : history[(long long)(conv - 1 + from) * channels + channel];
-        mixed += taps[(long long)channel * conv + j] * x;
-    }
-    output[(long long)t * channels + channel] = mixed * mistral5_sigmoid(mixed);
+    output[(long long)t * channels + channel] =
+        mistral5_delta_conv(raw, history, taps, stride, channels, conv, t, channel);
 }
 
 // The gated delta product over a chunk: decay, `updates` successive corrections
@@ -548,24 +558,31 @@ R"FLYWEIGHT_CUDA(
 // q | k | v at 128 per head; the betas and decay logits are [row][head].
 // Qwen's pass takes the log decay as -softplus(logit): the logit handed over
 // is the one whose softplus is this model's (clamped) exponent, negated.
+// The convolution happens here, from the raw rows: every convolved channel
+// is read exactly once (a query on its token's last step), so a separate
+// convolve pass only wrote the chunk out and read it back.
 extern "C" __global__
 void mistral5_delta_expand(
-    const float* raw, const float* mixed, const float* rates, float* expanded,
-    float* beta_logits, float* decay_logits,
+    const float* raw, const float* history, const float* taps, const float* rates,
+    float* expanded, float* beta_logits, float* decay_logits,
     int stride, int heads, int key_dim, int value_dim, int updates, int update_major,
-    float lower_bound
+    int conv, float lower_bound
 ) {
     const int step = blockIdx.x, head = blockIdx.y, i = threadIdx.x;
     const int t = step / updates, u = step - t * updates;
     const int query_size = heads * key_dim, key_size = query_size * updates;
     const int channels = query_size + key_size + heads * value_dim * updates;
     const int entry = (update_major ? head : head * updates) + u * (update_major ? heads : 1);
-    const float* now = mixed + (long long)t * channels;
     const int width = heads * 128;
     float* out = expanded + (long long)step * 3 * width + head * 128;
-    out[i] = u == updates - 1 ? now[head * key_dim + i] : 0.0f;
-    out[width + i] = now[query_size + entry * key_dim + i];
-    out[2 * width + i] = i < value_dim ? now[query_size + key_size + entry * value_dim + i] : 0.0f;
+    out[i] = u == updates - 1
+        ? mistral5_delta_conv(raw, history, taps, stride, channels, conv, t, head * key_dim + i) : 0.0f;
+    out[width + i] =
+        mistral5_delta_conv(raw, history, taps, stride, channels, conv, t, query_size + entry * key_dim + i);
+    out[2 * width + i] = i < value_dim
+        ? mistral5_delta_conv(raw, history, taps, stride, channels, conv, t,
+                              query_size + key_size + entry * value_dim + i)
+        : 0.0f;
     if (i != 0) return;
     const float* row = raw + (long long)t * stride + channels + heads * value_dim;
     beta_logits[(long long)step * heads + head] = row[entry];
@@ -2011,6 +2028,103 @@ void mistral5_vision_gemm(const unsigned short* matrix, const unsigned short* in
                 *out = value;
             }
         }
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// f32_matmul_tiled64 with its loads fixed: the router (3072 -> 512, fp32) ran
+// at about 6 TFLOPS. That kernel reads both tiles one float at a time, from
+// global memory and from shared, and waits on each k-tile's global reads
+// between two syncs. Here the tiles move as float4s, a thread's four inputs
+// and four weights come out of shared memory as two float4s, and the next
+// k-tile (32 wide, half the syncs) is read into registers while this one is
+// multiplied. The tiles stay
+// 64 x 64: a 512-row chunk against 512 outputs is only 16 blocks at 128 x 128
+// on a 46-SM part, which measured slower than the old kernel. Every output is
+// still one fmaf chain over k in ascending order from zero, so results are
+// bit-identical to f32_matmul_tiled64. Needs input_size % 32 == 0 and 16-byte
+// aligned rows. Grid (ceil(outputs / 64), ceil(rows / 64)), block 256.
+extern "C" __global__ __launch_bounds__(256)
+void mistral5_f32_gemm(
+    const float* matrix, const float* input, float* output,
+    const int input_size, const int output_size, const int rows
+) {
+    // float4 storage for the alignment of the float4 reads.
+    __shared__ float4 weights4[2 * 32 * (64 + 4) / 4];
+    __shared__ float4 inputs4[2 * 32 * (64 + 4) / 4];
+    float (*const weights_tile)[32][64 + 4] = reinterpret_cast<float (*)[32][64 + 4]>(weights4);
+    float (*const inputs_tile)[32][64 + 4] = reinterpret_cast<float (*)[32][64 + 4]>(inputs4);
+    const int thread = threadIdx.x;
+    const int out_base = blockIdx.x * 64;
+    const int token_base = blockIdx.y * 64;
+    const int tx = thread & 15;   // outputs tx*4 .. tx*4+3
+    const int ty = thread >> 4;   // tokens  ty*4 .. ty*4+3
+    // Loader: row load_row of both tiles, four consecutive k at load_k and
+    // at load_k + 16.
+    const int load_row = thread >> 2;
+    const int load_k = (thread & 3) * 4;
+    const bool weight_live = out_base + load_row < output_size;
+    const bool input_live = token_base + load_row < rows;
+    const float* const weight_row =
+        matrix + (long long)(weight_live ? out_base + load_row : 0) * input_size + load_k;
+    const float* const input_row =
+        input + (long long)(input_live ? token_base + load_row : 0) * input_size + load_k;
+    const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 next_w[2], next_a[2];
+    const auto fetch = [&](const int k_base) {
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            next_w[h] = weight_live ? *reinterpret_cast<const float4*>(weight_row + k_base + h * 16) : zero;
+            next_a[h] = input_live ? *reinterpret_cast<const float4*>(input_row + k_base + h * 16) : zero;
+        }
+    };
+    const auto store = [&](const int b) {
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int k = load_k + h * 16;
+            weights_tile[b][k + 0][load_row] = next_w[h].x;
+            weights_tile[b][k + 1][load_row] = next_w[h].y;
+            weights_tile[b][k + 2][load_row] = next_w[h].z;
+            weights_tile[b][k + 3][load_row] = next_w[h].w;
+            inputs_tile[b][k + 0][load_row] = next_a[h].x;
+            inputs_tile[b][k + 1][load_row] = next_a[h].y;
+            inputs_tile[b][k + 2][load_row] = next_a[h].z;
+            inputs_tile[b][k + 3][load_row] = next_a[h].w;
+        }
+    };
+    float accumulator[4][4] = {};
+    fetch(0);
+    store(0);
+    __syncthreads();
+    const int tiles = input_size / 32;
+    for (int t = 0; t < tiles; ++t) {
+        const int b = t & 1;
+        if (t + 1 < tiles) fetch((t + 1) * 32);
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float4 av = *reinterpret_cast<const float4*>(&inputs_tile[b][k][ty * 4]);
+            const float4 wv = *reinterpret_cast<const float4*>(&weights_tile[b][k][tx * 4]);
+            const float a[4] = {av.x, av.y, av.z, av.w};
+            const float w[4] = {wv.x, wv.y, wv.z, wv.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    accumulator[i][j] = fmaf(a[i], w[j], accumulator[i][j]);
+        }
+        if (t + 1 < tiles) store(b ^ 1);
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int token = token_base + ty * 4 + i;
+        if (token >= rows) continue;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int out = out_base + tx * 4 + j;
+            if (out < output_size)
+                output[(long long)token * output_size + out] = accumulator[i][j];
+        }
+    }
 }
 )FLYWEIGHT_CUDA";
 

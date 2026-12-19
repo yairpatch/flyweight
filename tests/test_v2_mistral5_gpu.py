@@ -70,3 +70,20 @@ def _mx_kernels() -> bool:
         return _library().flyweight_gpu_kernel_available(b"mistral5_expert_mx128") == 1
     except Exception:
         return False
+
+
+def test_the_f32_gemm_is_bit_identical_to_tiled64(tmp_path, monkeypatch):
+    """The fixture's dense matrices are fp32, so every product of a chunk
+    takes mistral5_f32_gemm or, switched off, f32_matmul_tiled64. Both sum each
+    output as one fmaf chain in the same order; the logits must not move. (The
+    CPU backend runs both as one host kernel, so only a GPU can tell.)"""
+    spec = make_spec(pattern="M*EME", heads=6, kv_heads=3, head_dim=24, index_dim=40)
+    tokens = _tokens(spec, 90)
+    answers = []
+    for setting in ("0", "1"):
+        monkeypatch.setenv("FLYWEIGHT_MISTRAL5_F32_GEMM", setting)
+        with Mistral5Runtime(V2Model(write_gguf(tmp_path / f"m{setting}.gguf", spec)),
+                             capacity=128, mode="gpu") as runtime:
+            answers.append([runtime.eval(tokens[:70]), runtime.eval(tokens[70:])])
+    for ours, theirs in zip(*answers):
+        assert (ours == theirs).all()

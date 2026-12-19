@@ -263,6 +263,39 @@ void add_cases() {
         1e-4f,
     });
 
+    cases().push_back(Case{
+        "mistral5_f32_gemm",
+        [](std::vector<std::vector<float>>& outputs) {
+            // Its input width is a multiple of 32; on and off the 64x64 tile.
+            const int shapes[][3] = {
+                {256, 64, 1}, {512, 130, 7}, {64, 330, 20}, {2048, 64, 64},
+            };
+            for (const auto& shape : shapes) {
+                int input_size = shape[0];
+                int output_size = shape[1];
+                int rows = shape[2];
+                auto matrix = random_vector(
+                    static_cast<std::size_t>(input_size) * output_size, -1.0f, 1.0f);
+                auto input = random_vector(
+                    static_cast<std::size_t>(input_size) * rows, -1.0f, 1.0f);
+                std::vector<float> output(
+                    static_cast<std::size_t>(output_size) * rows, -7.0f);
+                const float* matrix_pointer = matrix.data();
+                const float* input_pointer = input.data();
+                float* output_pointer = output.data();
+                void* arguments[] = {&matrix_pointer, &input_pointer,
+                                     &output_pointer, &input_size,
+                                     &output_size, &rows};
+                flyweight_cpu_launch_named("mistral5_f32_gemm",
+                                           (output_size + 63) / 64,
+                                           (rows + 63) / 64, 256, 0, 0, arguments);
+                outputs.push_back(std::move(output));
+            }
+        },
+        // As f32_matmul_tiled64: the corpus sums each dot sequentially.
+        1e-4f,
+    });
+
     // Q8_0 blocks: fp16 scale + 32 int8, 34 bytes. Built here rather than
     // dequantized from floats so the packing the kernels read is exactly the
     // packing a GGUF carries.
