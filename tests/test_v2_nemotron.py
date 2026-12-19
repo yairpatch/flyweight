@@ -410,6 +410,7 @@ class NemotronQuantizedTests(unittest.TestCase):
 
     PROMPT = [40, 72, 5, 101, 33, 64, 12, 90, 7, 55, 21]
     LONG = [(index * 37) % 96 for index in range(160)]
+    SPEC = {"quantized": True}
 
     @classmethod
     def setUpClass(cls):
@@ -417,7 +418,7 @@ class NemotronQuantizedTests(unittest.TestCase):
         _WORKSPACES.append(holder)
         cls.path = Path(holder.name) / "nemotron_h_moe.gguf"
         cls.spec, cls.weights = build_nemotron_gguf(
-            cls.path, NemotronSpec(quantized=True))
+            cls.path, NemotronSpec(**cls.SPEC))
         cls.expected = reference_greedy(cls.spec, cls.weights, cls.PROMPT, 8)
         cls.expected_long = reference_greedy(cls.spec, cls.weights, cls.LONG, 6)
 
@@ -459,6 +460,33 @@ class NemotronQuantizedTests(unittest.TestCase):
             with self.subTest(expert_mode=case["options"]["expert_mode"],
                               rows=case["rows"]):
                 self.assertEqual(result["tokens"], self.expected_long)
+
+
+class NemotronQ50Tests(NemotronQuantizedTests):
+    """The Cascade Q4_K_M layout: Q5_0 embedding, attention q/k/v, ssm_in,
+    shared up and routed up stacks at a 288-wide hidden (a multiple of 32, not
+    of 256). Covers the Q5_0 CPU dot and row dequant, the grouped relu² GPU
+    kernels, the embedding gather and the exact dense repack to Q8_0, every
+    placement against the same float64 forward."""
+
+    SPEC = {"q5_0": True}
+
+
+class NemotronTekkenTests(unittest.TestCase):
+    def test_tekken_splits_every_digit(self):
+        # llama.cpp's plain "tekken" pre is the v3 pattern: \p{N} alone, so
+        # no merge may join digits ("tekken-v15", Mistral 5's, groups three).
+        model, _, _ = _model(NemotronSpec(pre="tekken"))
+        self.assertEqual(model.tokenize("1234"),
+                         [model.token_id(digit) for digit in "1234"])
+
+    def test_tekken_keeps_the_last_space_with_the_word(self):
+        model, _, _ = _model(NemotronSpec(pre="tekken"))
+        self.assertEqual(
+            model.tokenize("x    a"),
+            [model.token_id("x"), model.token_id("\u0120\u0120\u0120"),
+             model.token_id("\u0120a")],
+        )
 
 
 class NemotronToolCallTests(unittest.TestCase):

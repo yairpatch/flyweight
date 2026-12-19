@@ -81,6 +81,8 @@ FLYWEIGHT_KQUANT_EMBEDDING(qwen_iq4xs_embedding, iq4xs_value)
 FLYWEIGHT_KQUANT_EMBEDDING(qwen_iq4nl_embedding, iq4nl_value)
 FLYWEIGHT_KQUANT_EMBEDDING(qwen_iq1s_embedding, iq1s_value)
 FLYWEIGHT_KQUANT_EMBEDDING(qwen_iq1m_embedding, iq1m_value)
+// Nemotron H packed as Q4_K_M stores token_embd as Q5_0.
+FLYWEIGHT_KQUANT_EMBEDDING(qwen_q50_embedding, ggml_q5_0_load)
 // All-NVFP4 checkpoints store token_embd as type 40; the gather is the same
 // indexed decode, with weight_scale_2 folded into the E4M3 block scales (see
 // nvfp4_matmul_tiled).

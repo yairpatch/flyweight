@@ -630,6 +630,66 @@ float q40_dot(const std::uint8_t* row_data, const float* input, int elements) {
     return horizontal_sum(_mm256_add_ps(sum0, sum1));
 }
 
+// Q5_0: an f16 scale, a 32-bit plane of fifth bits, then 16 nibble bytes laid
+// out like Q4_0's (element j < 16 low nibble of byte j, j >= 16 high nibble of
+// byte j-16); element j takes bit j of the plane, and the value is d*(q-16).
+// ggml's trick builds the 32 signed codes at once: the nibble OR'd with 0xF0
+// wherever the fifth bit is clear is exactly q-16 as an int8.
+inline __m256i q50_codes(const std::uint8_t* base) {
+    std::uint32_t plane;
+    std::memcpy(&plane, base + 2, 4);
+    const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(base + 6));
+    const __m128i nibble_mask = _mm_set1_epi8(15);
+    const __m256i nibbles = _mm256_set_m128i(
+        _mm_and_si128(_mm_srli_epi16(bytes, 4), nibble_mask),
+        _mm_and_si128(bytes, nibble_mask));
+    const __m256i spread = _mm256_shuffle_epi8(
+        _mm256_set1_epi32(static_cast<int>(plane)),
+        _mm256_set_epi64x(0x0303030303030303LL, 0x0202020202020202LL,
+                          0x0101010101010101LL, 0));
+    const __m256i set = _mm256_cmpeq_epi8(
+        _mm256_or_si256(spread, _mm256_set1_epi64x(0x7fbfdfeff7fbfdfeLL)),
+        _mm256_set1_epi64x(-1));
+    return _mm256_or_si256(
+        nibbles, _mm256_andnot_si256(set, _mm256_set1_epi8(static_cast<char>(0xF0))));
+}
+
+float q50_dot(const std::uint8_t* row_data, const float* input, int elements) {
+    __m256 sum0 = _mm256_setzero_ps(), sum1 = _mm256_setzero_ps();
+    for (int block = 0; block < elements / 32; ++block) {
+        const auto* base = row_data + block * 22;
+        const __m256 scale = _mm256_set1_ps(half_value(base));
+        const __m256i codes = q50_codes(base);
+        const __m128i halves[2] = {
+            _mm256_castsi256_si128(codes), _mm256_extracti128_si256(codes, 1)};
+        for (int part = 0; part < 4; ++part) {
+            const __m128i eight = (part & 1) ? _mm_srli_si128(halves[part >> 1], 8)
+                                             : halves[part >> 1];
+            const __m256 q = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(eight));
+            const __m256 values = _mm256_loadu_ps(input + block * 32 + part * 8);
+            if (part & 1) sum1 = _mm256_fmadd_ps(_mm256_mul_ps(q, scale), values, sum1);
+            else sum0 = _mm256_fmadd_ps(_mm256_mul_ps(q, scale), values, sum0);
+        }
+    }
+    return horizontal_sum(_mm256_add_ps(sum0, sum1));
+}
+
+void q50_dequant(const std::uint8_t* row_data, float* output, int elements) {
+    for (int block = 0; block < elements / 32; ++block) {
+        const auto* base = row_data + block * 22;
+        const __m256 scale = _mm256_set1_ps(half_value(base));
+        const __m256i codes = q50_codes(base);
+        const __m128i halves[2] = {
+            _mm256_castsi256_si128(codes), _mm256_extracti128_si256(codes, 1)};
+        for (int part = 0; part < 4; ++part) {
+            const __m128i eight = (part & 1) ? _mm_srli_si128(halves[part >> 1], 8)
+                                             : halves[part >> 1];
+            _mm256_storeu_ps(output + block * 32 + part * 8, _mm256_mul_ps(
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(eight)), scale));
+        }
+    }
+}
+
 // Q2_0: an f16 scale then 16 bytes of 64 two-bit codes, byte b holding
 // elements 4b..4b+3 at bit offsets 0,2,4,6; code q is (q-1)*d. Replicating
 // each byte four times with a shuffle and masking each lane's own two bits
@@ -1492,6 +1552,7 @@ float qwen_quant_dot_avx2(const std::uint8_t* packed,std::uint32_t type,const fl
     if(type==1)return f16_dot(packed+row*static_cast<std::uint64_t>(elements)*2,input,elements);
     if(type==30)return bf16_dot(packed+row*static_cast<std::uint64_t>(elements)*2,input,elements);
     if(type==2)return q40_dot(packed+row*static_cast<std::uint64_t>(elements/32)*18,input,elements);
+    if(type==6)return q50_dot(packed+row*static_cast<std::uint64_t>(elements/32)*22,input,elements);
     if(type==42)return q20_dot(packed+row*static_cast<std::uint64_t>(elements/64)*18,input,elements);
     if(type==16)return iq2xxs_dot(packed+row*static_cast<std::uint64_t>(elements/256)*kIq2xxsBlockBytes,input,elements);
     if(type==17)return iq2xs_dot(packed+row*static_cast<std::uint64_t>(elements/256)*kIq2xsBlockBytes,input,elements);
@@ -1993,6 +2054,7 @@ void qwen_dequant_row_avx2(const std::uint8_t* packed,std::uint32_t type,int ele
     else if(type==40)nvfp4_dequant(packed+row*static_cast<std::uint64_t>(elements/64)*36,output,elements);
     else if(type==39)mxfp4_dequant(packed+row*static_cast<std::uint64_t>(elements/32)*17,output,elements);
     else if(type==8)q8_dequant(packed+row*static_cast<std::uint64_t>(elements/32)*34,output,elements);
+    else if(type==6)q50_dequant(packed+row*static_cast<std::uint64_t>(elements/32)*22,output,elements);
     else std::fill(output,output+elements,0.0f); // unknown type: never walk it as Q8_0
 }
 

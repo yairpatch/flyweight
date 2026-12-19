@@ -39,6 +39,7 @@ GGUF_BOOL = 7
 GGUF_STRING = 8
 GGUF_ARRAY = 9
 GGML_F32 = 0
+GGML_Q5_0 = 6
 GGML_Q8_0 = 8
 GGML_IQ2_XXS = 16
 GGML_NVFP4 = 40
@@ -93,15 +94,23 @@ class NemotronSpec:
         expert_scales: bool = False,
         attention_bias: bool = False,
         epsilon_key: str = "layer_norm_rms_epsilon",
+        q5_0: bool = False,
+        pre: str = "pixtral",
     ):
         # The quantized layout needs every IQ2_XXS row a whole 256-value
         # block, and 256-multiples are what admit the int8/int16 kernels.
-        self.quantized = quantized
-        self.hidden = hidden or (256 if quantized else 64)
+        # `q5_0` is the Q4_K_M layout of the Cascade checkpoints instead:
+        # Q5_0 embedding, attention q/k/v, ssm_in, shared up and routed up
+        # stacks, Q8_0 down projections, at a hidden width that is a multiple
+        # of 32 but not of 256 (theirs is 2688).
+        self.quantized = quantized or q5_0
+        self.q5_0 = q5_0
+        self.pre = pre
+        self.hidden = hidden or (288 if q5_0 else 256 if quantized else 64)
         self.layers = layers
-        self.moe_latent = moe_latent or (256 if quantized else 32)
-        self.shared_intermediate = shared_intermediate or (256 if quantized else 48)
-        self.expert_ff = ({3: 256, 5: 512, 7: 256} if quantized
+        self.moe_latent = moe_latent or (256 if self.quantized else 32)
+        self.shared_intermediate = shared_intermediate or (256 if self.quantized else 48)
+        self.expert_ff = ({3: 256, 5: 512, 7: 256} if self.quantized
                           else {3: 24, 5: 32, 7: 28})
         self.expert_count = {3: 10, 5: 12, 7: 8}
         # Variants the runtime must refuse (grouped routing, per-expert
@@ -158,11 +167,14 @@ def build_nemotron_gguf(
         add(name, (inputs, outputs), rng.standard_normal((outputs, inputs)) * scale,
             kind)
 
-    def stacked(name: str, shape: tuple[int, ...]) -> None:
+    q5 = spec.q5_0
+    dense_kind = GGML_Q5_0 if q5 else GGML_Q8_0
+
+    def stacked(name: str, shape: tuple[int, ...], kind: int = GGML_IQ2_XXS) -> None:
         # permuted: the GGUF dims are (in, out, experts), so the natural
         # (experts, out, in) write stores exactly that.
         data = rng.standard_normal((shape[2], shape[1], shape[0])) * 0.2
-        add(name, shape, data, GGML_IQ2_XXS)
+        add(name, shape, data, kind)
 
     def vector(name: str, size: int, base: float = 1.0, scale: float = 0.1) -> None:
         add(name, (size,), base + rng.standard_normal(size) * scale)
@@ -184,14 +196,19 @@ def build_nemotron_gguf(
                             scale.tobytes()))
             weights[name] = weights[name] * NVFP4_TENSOR_SCALE
 
-    projection("token_embd.weight", spec.hidden, len(VOCABULARY), scale=1.0)
+    projection("token_embd.weight", spec.hidden, len(VOCABULARY), scale=1.0,
+               kind=dense_kind)
     vector("output_norm.weight", spec.hidden)
     projection("output.weight", spec.hidden, len(VOCABULARY), scale=0.7)
     for layer in range(spec.layers):
         prefix = f"blk.{layer}."
         vector(prefix + "attn_norm.weight", spec.hidden)
         if spec.is_mamba(layer):
-            nvfp4_projection(prefix + "ssm_in.weight", spec.hidden, D_IN_PROJ)
+            if q5:
+                projection(prefix + "ssm_in.weight", spec.hidden, D_IN_PROJ,
+                           kind=GGML_Q5_0)
+            else:
+                nvfp4_projection(prefix + "ssm_in.weight", spec.hidden, D_IN_PROJ)
             # {taps, channels}: the taps of one channel are contiguous, the
             # GGUF dims the same (kernel, inner + 2*n_group*d_state).
             add(prefix + "ssm_conv1d.weight", (CONV_KERNEL, CONV_CHANNELS),
@@ -214,11 +231,11 @@ def build_nemotron_gguf(
             nvfp4_projection(prefix + "ssm_out.weight", D_INNER, spec.hidden)
         elif spec.is_attention(layer):
             projection(prefix + "attn_q.weight", spec.hidden,
-                       ATTN_HEADS * ATTN_HEAD_DIM)
+                       ATTN_HEADS * ATTN_HEAD_DIM, kind=dense_kind)
             projection(prefix + "attn_k.weight", spec.hidden,
-                       ATTN_KV_HEADS * ATTN_HEAD_DIM)
+                       ATTN_KV_HEADS * ATTN_HEAD_DIM, kind=dense_kind)
             projection(prefix + "attn_v.weight", spec.hidden,
-                       ATTN_KV_HEADS * ATTN_HEAD_DIM)
+                       ATTN_KV_HEADS * ATTN_HEAD_DIM, kind=dense_kind)
             projection(prefix + "attn_output.weight",
                        ATTN_HEADS * ATTN_HEAD_DIM, spec.hidden)
             if spec.attention_bias:
@@ -231,23 +248,29 @@ def build_nemotron_gguf(
             add(prefix + "exp_probs_b.bias", (experts,),
                 rng.standard_normal(experts) * 0.3)
             relu2_init(prefix + "ffn_up_shexp.weight", spec.hidden,
-                       spec.shared_intermediate, kind=GGML_IQ2_XXS)
+                       spec.shared_intermediate,
+                       kind=GGML_Q5_0 if q5 else GGML_IQ2_XXS)
             relu2_init(prefix + "ffn_down_shexp.weight",
-                       spec.shared_intermediate, spec.hidden, kind=GGML_IQ2_XXS)
+                       spec.shared_intermediate, spec.hidden,
+                       kind=GGML_Q8_0 if q5 else GGML_IQ2_XXS)
             if spec.has_latent(layer):
                 relu2_init(prefix + "ffn_latent_down.weight", spec.hidden,
                            spec.moe_latent)
                 relu2_init(prefix + "ffn_latent_up.weight", spec.moe_latent,
                            spec.hidden)
                 stacked(prefix + "ffn_up_exps.weight",
-                        (spec.moe_latent, ff, experts))
+                        (spec.moe_latent, ff, experts),
+                        GGML_Q5_0 if q5 else GGML_IQ2_XXS)
                 stacked(prefix + "ffn_down_exps.weight",
-                        (ff, spec.moe_latent, experts))
+                        (ff, spec.moe_latent, experts),
+                        GGML_Q8_0 if q5 else GGML_IQ2_XXS)
             else:
                 stacked(prefix + "ffn_up_exps.weight",
-                        (spec.hidden, ff, experts))
+                        (spec.hidden, ff, experts),
+                        GGML_Q5_0 if q5 else GGML_IQ2_XXS)
                 stacked(prefix + "ffn_down_exps.weight",
-                        (ff, spec.hidden, experts))
+                        (ff, spec.hidden, experts),
+                        GGML_Q8_0 if q5 else GGML_IQ2_XXS)
             if spec.expert_scales:
                 vector(prefix + "ffn_up_exps.scale", experts)
 
@@ -302,7 +325,7 @@ def build_nemotron_gguf(
         _kv(arch + ".ssm.time_step_rank", GGUF_UINT32, struct.pack("<I", N_HEAD)),
         _kv(arch + ".ssm.group_count", GGUF_UINT32, struct.pack("<I", N_GROUP)),
         _kv("tokenizer.ggml.model", GGUF_STRING, _string("gpt2")),
-        _kv("tokenizer.ggml.pre", GGUF_STRING, _string("pixtral")),
+        _kv("tokenizer.ggml.pre", GGUF_STRING, _string(spec.pre)),
         _kv("tokenizer.ggml.tokens", GGUF_ARRAY, _string_array(vocabulary)),
         _kv("tokenizer.ggml.token_type", GGUF_ARRAY, _uint_array(token_types)),
         _kv("tokenizer.ggml.merges", GGUF_ARRAY, _string_array(MERGES)),
@@ -359,7 +382,7 @@ def _string_array(values) -> bytes:
 NVFP4_TENSOR_SCALE = 0.75
 
 # (elements, bytes) per block of each stored kind.
-_BLOCKS = {GGML_F32: (1, 4), GGML_Q8_0: (32, 34), GGML_IQ2_XXS: (256, 66),
+_BLOCKS = {GGML_F32: (1, 4), GGML_Q5_0: (32, 22), GGML_Q8_0: (32, 34), GGML_IQ2_XXS: (256, 66),
            GGML_NVFP4: (64, 36)}
 
 
@@ -372,6 +395,25 @@ def _pack_q8_0(data: np.ndarray, rng) -> tuple[bytes, np.ndarray]:
                                        where=d64 > 0)), -127, 127).astype(np.int8)
     raw = np.concatenate([d.view(np.uint8).reshape(-1, 2), codes.view(np.uint8)], axis=1)
     return raw.tobytes(), (d64 * codes).astype(np.float32).reshape(data.shape)
+
+
+def _pack_q5_0(data: np.ndarray, rng) -> tuple[bytes, np.ndarray]:
+    """GGML Q5_0: per 32 values an f16 d = max/-16 (max the value of largest
+    magnitude, sign kept, as ggml's quantizer picks it), a 32-bit plane of
+    fifth bits, then 16 bytes holding element j in the low nibble of byte j
+    and element j+16 in the high nibble; a value is d*(q-16)."""
+    blocks = data.reshape(-1, 32).astype(np.float64)
+    extreme = blocks[np.arange(len(blocks)), np.abs(blocks).argmax(axis=1)]
+    d = (extreme / -16.0).astype(np.float16)
+    d64 = d.astype(np.float64)[:, None]
+    q = np.clip(np.round(np.divide(blocks, d64, out=np.zeros_like(blocks),
+                                   where=d64 != 0)) + 16, 0, 31).astype(np.uint32)
+    plane = ((q >> 4) << np.arange(32, dtype=np.uint32)).sum(axis=1).astype("<u4")
+    nibbles = ((q[:, :16] & 15) | ((q[:, 16:] & 15) << 4)).astype(np.uint8)
+    raw = np.concatenate([d.view(np.uint8).reshape(-1, 2),
+                          plane.view(np.uint8).reshape(-1, 4), nibbles], axis=1)
+    decoded = d64 * (q.astype(np.float64) - 16)
+    return raw.tobytes(), decoded.astype(np.float32).reshape(data.shape)
 
 
 _IQ2XXS_TABLES: tuple[np.ndarray, np.ndarray] | None = None
@@ -458,7 +500,7 @@ def _pack_nvfp4(data: np.ndarray, rng) -> tuple[bytes, np.ndarray]:
     return raw.tobytes(), decoded.astype(np.float32).reshape(data.shape)
 
 
-_PACKERS = {GGML_Q8_0: _pack_q8_0, GGML_IQ2_XXS: _pack_iq2_xxs, GGML_NVFP4: _pack_nvfp4}
+_PACKERS = {GGML_Q5_0: _pack_q5_0, GGML_Q8_0: _pack_q8_0, GGML_IQ2_XXS: _pack_iq2_xxs, GGML_NVFP4: _pack_nvfp4}
 
 
 def reference_greedy(

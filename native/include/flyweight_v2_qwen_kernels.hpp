@@ -1991,6 +1991,20 @@ __device__ __forceinline__ float ggml_q4_0_load(const unsigned char* packed, lon
     return (float)(quant-8)*__half2float(*((const __half*)block));
 }
 
+// GGML Q5_0: [f16 scale | 32-bit plane of fifth bits | 16 packed nibbles].
+// Element j < 16 is the low nibble of byte j, element j >= 16 the high nibble
+// of byte j-16, and each takes bit j of the plane as its fifth bit; the value
+// is d*(q-16). Blocks are 22 bytes, so the plane is read bytewise -- a 32-bit
+// load would be misaligned on every other block.
+__device__ __forceinline__ float ggml_q5_0_load(const unsigned char* packed, long long absolute) {
+    const unsigned char* block=packed+(absolute>>5)*22;
+    const int within=(int)(absolute&31);
+    const unsigned char byte=block[6+(within&15)];
+    const int fifth=(block[2+(within>>3)]>>(within&7))&1;
+    const int quant=(within<16?(byte&15):(byte>>4))|(fifth<<4);
+    return (float)(quant-16)*__half2float(*((const __half*)block));
+}
+
 extern "C" __global__ void gemma_q4_0_matvec(
     const unsigned char* packed,const float* vector,float* output,
     const int input_size,const int output_size
@@ -9083,6 +9097,26 @@ __device__ __forceinline__ void q40_octet(
     }
 }
 
+// Q5_0 by octet: q40_octet's traversal over the 22-byte Q5_0 block. An octet
+// sits in one half of the block (elements 0-15 are low nibbles, 16-31 high),
+// and its eight fifth bits are one byte of the plane.
+__device__ __forceinline__ void q50_octet(
+    const unsigned char* packed, int block, int octet, float* out
+) {
+    const int absolute_octet = block * 32 + octet;
+    const unsigned char* base = packed + (absolute_octet >> 2) * 22;
+    const float d = __half2float(*((const __half*)base));
+    const int part = absolute_octet & 3;
+    const unsigned char fifths = base[2 + part];
+    const unsigned char* quants = base + 6 + (part & 1) * 8;
+    const int high = part >> 1;
+    for (int k = 0; k < 8; ++k) {
+        const unsigned char byte = quants[k];
+        const int quant = (high ? (byte >> 4) : (byte & 15)) | (((fifths >> k) & 1) << 4);
+        out[k] = d * (float)(quant - 16);
+    }
+}
+
 // Q2_0 (ggml type 42): 18-byte flat blocks of 64 -- an f16 scale then 16
 // bytes of two-bit codes, element j at bits 2*(j%4) of byte j/4, code q
 // meaning (q-1)*d. An octet is two consecutive bytes. Indexed in 256-element
@@ -9450,6 +9484,8 @@ FLYWEIGHT_GROUPED_EXPERTS(iq2xxs, iq2xxs_octet)
 // The K-quant/flat pair a Q2_K MoE checkpoint needs: Q2_K gate/up, Q4_0 down.
 FLYWEIGHT_GROUPED_EXPERTS(q2k, q2k_octet)
 FLYWEIGHT_GROUPED_EXPERTS(q40, q40_octet)
+// Nemotron H packed as Q4_K_M: Q5_0 routed up stacks.
+FLYWEIGHT_GROUPED_EXPERTS(q50, q50_octet)
 // GSQ-RCO qwen4exp: IQ2_S and IQ1_M gate/up stacks, Q2_0 down stacks.
 // IQ1_M's octet is qwen_iq1m_value over eight lanes. The macro's octet index
 // is (absolute & 255) >> 3, which is the 32-value sub-block times four plus
@@ -14850,6 +14886,7 @@ FLYWEIGHT_LOWBIT_MATVEC_WARP(iq1s_matvec_transposed_warp, iq1s_value)
 // named for the layout rather than the family because the Gemma kernels
 // reached it first.
 FLYWEIGHT_LOWBIT_MATVEC_WARP(q40_matvec_transposed_warp, ggml_q4_0_load)
+FLYWEIGHT_LOWBIT_MATVEC_WARP(q50_matvec_transposed_warp, ggml_q5_0_load)
 #undef FLYWEIGHT_LOWBIT_MATVEC_WARP
 
 extern "C" __global__ void q5k_matvec_transposed_warp(
@@ -14910,6 +14947,7 @@ FLYWEIGHT_LOWBIT_MATMUL_ROWS(iq1m_matmul_rows, iq1m_value)
 FLYWEIGHT_LOWBIT_MATMUL_ROWS(iq1s_matmul_rows, iq1s_value)
 FLYWEIGHT_LOWBIT_MATMUL_ROWS(iq4nl_matmul_rows, iq4nl_value)
 FLYWEIGHT_LOWBIT_MATMUL_ROWS(q40_matmul_rows, ggml_q4_0_load)
+FLYWEIGHT_LOWBIT_MATMUL_ROWS(q50_matmul_rows, ggml_q5_0_load)
 FLYWEIGHT_LOWBIT_MATMUL_ROWS(q20_matmul_rows, q20_value)
 #undef FLYWEIGHT_LOWBIT_MATMUL_ROWS
 
