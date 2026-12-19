@@ -5423,6 +5423,18 @@ bool qwen_lm_diag_enabled(){
     static const bool enabled=std::getenv("FLYWEIGHT_LM_DIAG")!=nullptr;
     return enabled;
 }
+// One Q5_0 value for the scalar CPU paths below; qwen_q5_0_value further down
+// is the same decode, kept beside tensor_value inside the C-linkage block.
+inline float qwen_q5_0_scalar(const std::uint8_t* data, std::uint64_t index) {
+    const std::uint8_t* base = data + (index / 32) * 22;
+    const int within = static_cast<int>(index % 32);
+    std::uint16_t scale_bits = 0;
+    std::memcpy(&scale_bits, base, 2);
+    const std::uint8_t byte = base[6 + (within & 15)];
+    const int low = within < 16 ? (byte & 15) : (byte >> 4);
+    const int fifth = (base[2 + (within >> 3)] >> (within & 7)) & 1;
+    return qwen_half_value(scale_bits) * static_cast<float>((low | (fifth << 4)) - 16);
+}
 float qwen_quant_dot(const std::uint8_t*packed,std::uint32_t type,const float*input,int elements,std::uint64_t row){
     if(qwen_simd_quant_type(type)&&(flyweight_cpu_features()&2u)!=0&&elements%kBlockElements==0)return qwen_quant_dot_avx512(packed,type,input,elements,row);
     if(type==17&&(flyweight_cpu_features()&2u)!=0&&elements%256==0&&
@@ -5434,6 +5446,9 @@ float qwen_quant_dot(const std::uint8_t*packed,std::uint32_t type,const float*in
     if(type==2&&(flyweight_cpu_features()&2u)!=0&&elements%32==0)
         return qwen_quant_dot_avx512(packed,type,input,elements,row);
     if(type==2&&(flyweight_cpu_features()&1u)!=0&&elements%32==0)
+        return qwen_quant_dot_avx2(packed,type,input,elements,row);
+    // Q5_0 (Nemotron H Q4_K_M's routed up stacks) is the same 32-element block.
+    if(type==6&&(flyweight_cpu_features()&1u)!=0&&elements%32==0)
         return qwen_quant_dot_avx2(packed,type,input,elements,row);
     if(type==40&&(flyweight_cpu_features()&2u)!=0&&elements%kNvfp4BlockElements==0)return qwen_quant_dot_avx512(packed,type,input,elements,row);
     if(type==40&&(flyweight_cpu_features()&1u)!=0&&elements%kNvfp4BlockElements==0)return qwen_quant_dot_avx2(packed,type,input,elements,row);
@@ -5454,6 +5469,13 @@ float qwen_quant_dot(const std::uint8_t*packed,std::uint32_t type,const float*in
         return qwen_quant_dot_avx2(packed,type,input,elements,row);
     if(qwen_simd_quant_type(type)&&(flyweight_cpu_features()&1u)!=0&&elements%kBlockElements==0)return qwen_quant_dot_avx2(packed,type,input,elements,row);
     float result=0.0f;
+    if(type==6){
+        const auto*row_data=packed+row*static_cast<std::uint64_t>(elements/32)*22;
+        for(int block=0;block<elements/32;++block)
+            for(int lane=0;lane<32;++lane)
+                result+=qwen_q5_0_scalar(row_data+block*22,lane)*input[block*32+lane];
+        return result;
+    }
     if(type==2){
         const auto*row_data=packed+row*static_cast<std::uint64_t>(elements/32)*18;
         for(int block=0;block<elements/32;++block){const auto*base=row_data+block*18;std::uint16_t scale_bits=0;std::memcpy(&scale_bits,base,2);const float scale=qwen_half_value(scale_bits);const auto*vector=input+block*32;for(int lane=0;lane<16;++lane){const auto byte=base[2+lane];result+=scale*((byte&15)-8)*vector[lane];result+=scale*((byte>>4)-8)*vector[lane+16];}}
@@ -5788,7 +5810,7 @@ bool qwen_gpu_expert_type_supported(std::uint32_t type) {
 // the CPU, and this makes the silent path unreachable if that stops holding.
 std::string qwen_grouped_expert_unsupported(std::uint32_t type) {
     return "no routed-expert kernel decodes weight type "+std::to_string(type)+
-        "; the expert stacks have to be Q2_K, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, "
+        "; the expert stacks have to be Q2_K, Q4_0, Q5_0, Q4_K, Q5_K, Q6_K, Q8_0, "
         "NVFP4 or an IQ codebook type";
 }
 
@@ -7552,6 +7574,7 @@ void qwen_dequant_row(const std::uint8_t*packed,std::uint32_t type,int elements,
     // super-block gate above and sat scalar for exactly the widths the UD mix
     // promotes to Q8_0.
     if(type==8&&(flyweight_cpu_features()&1u)!=0&&elements%32==0){qwen_dequant_row_avx2(packed,type,elements,row,output);return;}
+    if(type==6&&(flyweight_cpu_features()&1u)!=0&&elements%32==0){qwen_dequant_row_avx2(packed,type,elements,row,output);return;}
     if(qwen_simd_quant_type(type)&&(flyweight_cpu_features()&1u)!=0&&elements%kBlockElements==0){qwen_dequant_row_avx2(packed,type,elements,row,output);return;}
     // Everything past here re-derives a weight's block, group, scale and grid
     // entry per element. It is correct and roughly 10x slower, and nothing
@@ -7581,6 +7604,7 @@ void qwen_dequant_row(const std::uint8_t*packed,std::uint32_t type,int elements,
     else if(type==30){const auto*row_data=reinterpret_cast<const std::uint16_t*>(packed)+base;for(int index=0;index<elements;++index)output[index]=qwen_bf16_value(row_data[index]);}
     else if(type==1){for(int index=0;index<elements;++index){std::uint16_t bits=0;std::memcpy(&bits,packed+(base+index)*2,2);output[index]=qwen_half_value(bits);}}
     else if(type==0){const auto*row_data=reinterpret_cast<const float*>(packed)+base;for(int index=0;index<elements;++index)output[index]=row_data[index];}
+    else if(type==6){const auto*row_data=packed+row*static_cast<std::uint64_t>(elements/32)*22;for(int index=0;index<elements;++index)output[index]=qwen_q5_0_scalar(row_data,index);}
     else if(type==2){
         // Q4_0: f16 scale then 16 bytes of nibbles, low half first (same walk
         // as qwen_quant_dot). Advertised as a CPU expert type, but the row
@@ -7733,6 +7757,14 @@ int qwen_gpu_matvec_by_type(
                 "q40_matvec_transposed_warp", (output_size + 7) / 8, 1, 256, 0,
                 stream, args);
         }
+        // Q5_0: the dense fallback. Prepare repacks dense Q5_0 tensors to
+        // Q8_0 (exactly), so this serves only what reaches a device as Q5_0.
+        case 6: {
+            void* args[] = {&matrix, &input, &output, &input_size, &output_size};
+            return flyweight_gpu_launch_named(
+                "q50_matvec_transposed_warp", (output_size + 7) / 8, 1, 256, 0,
+                stream, args);
+        }
         case 8: return flyweight_gpu_q8_matvec_transposed(matrix, input, output, input_size, output_size, stream);
         case 10: return flyweight_gpu_q2k_matvec_transposed(matrix, input, output, input_size, output_size, stream);
         case 42: {
@@ -7799,7 +7831,7 @@ constexpr int kQwenMatvecUnsupported = -1000000;
 // is a load-time "type is unsupported" naming a number and nothing else.
 bool qwen_matvec_supported(std::uint32_t type) {
     switch (type) {
-        case 1: case 2: case 8: case 10: case 11: case 12: case 13: case 14:
+        case 1: case 2: case 6: case 8: case 10: case 11: case 12: case 13: case 14:
         case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23:
         case 29: case 30: case 40: case 42:
             return true;
@@ -7833,6 +7865,14 @@ int qwen_matvec_driver(
             void* args[] = {&matrix, &input, &output, &input_size, &output_size};
             return flyweight_gpu_launch_named(
                 "q40_matvec_transposed_warp", (output_size + 7) / 8, 1, 256, 0,
+                stream, args);
+        }
+        // Q5_0: the dense fallback. Prepare repacks dense Q5_0 tensors to
+        // Q8_0 (exactly), so this serves only what reaches a device as Q5_0.
+        case 6: {
+            void* args[] = {&matrix, &input, &output, &input_size, &output_size};
+            return flyweight_gpu_launch_named(
+                "q50_matvec_transposed_warp", (output_size + 7) / 8, 1, 256, 0,
                 stream, args);
         }
         case 8: return flyweight_gpu_q8_matvec_transposed(matrix, input, output, input_size, output_size, stream);
@@ -19866,6 +19906,25 @@ inline float qwen_q5_0_value(const uint8_t* data, uint64_t index) {
            (static_cast<float>(low | fifth) - 16.0f);
 }
 
+// Q5_0 -> Q8_0 without a float round trip: the same fp16 scale, and each code
+// widened to the int8 q-16. Exact, where pack_q8_0 would pick a new amax/127
+// scale and re-round every value.
+void qwen_q5_0_to_q8_0(const uint8_t* source, uint64_t blocks, uint8_t* out) {
+    for (uint64_t block = 0; block < blocks; ++block) {
+        const uint8_t* base = source + block * 22;
+        uint8_t* target = out + block * kQ8BlockSize;
+        std::memcpy(target, base, 2);
+        uint32_t plane = 0;
+        std::memcpy(&plane, base + 2, 4);
+        for (int within = 0; within < 32; ++within) {
+            const uint8_t byte = base[6 + (within & 15)];
+            const int low = within < 16 ? (byte & 15) : (byte >> 4);
+            const int quant = low | static_cast<int>(((plane >> within) & 1u) << 4);
+            target[2 + within] = static_cast<uint8_t>(static_cast<int8_t>(quant - 16));
+        }
+    }
+}
+
 float tensor_value(const uint8_t*data,uint32_t type,uint64_t index){if(type==6)return qwen_q5_0_value(data,index);if(type==0){float value;std::memcpy(&value,data+index*4,4);return value;}if(type==1){uint16_t value;std::memcpy(&value,data+index*2,2);return half_to_float(value);}if(type==30){uint16_t value;std::memcpy(&value,data+index*2,2);uint32_t bits=static_cast<uint32_t>(value)<<16;float result;std::memcpy(&result,&bits,4);return result;}if(type==8){uint64_t block=index/32,within=index%32;uint16_t scale;std::memcpy(&scale,data+block*kQ8BlockSize,2);int8_t quant;std::memcpy(&quant,data+block*kQ8BlockSize+2+within,1);return half_to_float(scale)*static_cast<float>(quant);}if(type==40)return qwen_nvfp4_value(data,index);if(type==42)return qwen_q2_0_value(data,index);if(type==20)return qwen_iq4nl_value(data,index);if(type==10)return qwen_q2k_value(data,index);if(type==11)return qwen_q3k_value(data,index);if(type==16)return qwen_iq2xxs_value(data,index);if(type==18)return qwen_iq3xxs_value(data,index);if(type==22)return qwen_iq2s_value(data,index);if(type==21)return qwen_iq3s_value(data,index);if(type==17)return qwen_iq2xs_value(data,index);if(type==23)return qwen_iq4xs_value(data,index);if(type==29)return qwen_iq1m_value(data,index);if(type==12)return qwen_q4k_value(data,index);if(type==13)return qwen_q5_value(data,index);if(type==14)return qwen_q6_value(data,index);throw std::runtime_error("unsupported Qwen CPU tensor type");}
 int flyweight_v2_dspark_encode(const FlyweightV2Model*m,const float*features,uint64_t elements,float*output,uint64_t output_elements){return guarded([&]{
     if(!m||!features||!output)throw std::runtime_error("DSpark encoder arguments are required");
@@ -20995,7 +21054,14 @@ std::vector<std::string> raon_pretokenize(const std::string& text) {
 // the uncased letters and marks belonging to both sides. And digits group in
 // threes from the RIGHT of their run, the way thousands are read: "12345" is
 // "12", "345".
-std::vector<std::string> tekken_v15_pretokenize(const std::string& text) {
+//
+// `single_digits` gives the v3 pattern llama.cpp names plain "tekken", which
+// is the same expression with \p{N} in place of the two digit alternatives.
+// Nemotron H checkpoints that carry Mistral's vocabulary ship it under that
+// name (Mistral 5's "tekken" is renamed to tekken-v15 at load, since its
+// tekken.json says v15).
+std::vector<std::string> tekken_v15_pretokenize(const std::string& text,
+                                                bool single_digits=false) {
     const auto decoded=gguf_utf8_decode(text);
     const std::size_t count=decoded.code.size();
     std::vector<std::string> pieces;
@@ -21042,7 +21108,7 @@ std::vector<std::string> tekken_v15_pretokenize(const std::string& text) {
         if(is_number(first)){
             std::size_t run=0;
             while(at+run<count&&is_number(code[at+run]))++run;
-            take(at+(run%3?run%3:3));
+            take(at+(single_digits?1:(run%3?run%3:3)));
             continue;
         }
         {
@@ -21080,6 +21146,7 @@ std::vector<std::string> gguf_pretokenize(const FlyweightV2Model& m,
                                           const std::string& text) {
     if(m.tokenizer_pre=="raon")return raon_pretokenize(text);
     if(m.tokenizer_pre=="tekken-v15")return tekken_v15_pretokenize(text);
+    if(m.tokenizer_pre=="tekken")return tekken_v15_pretokenize(text,true);
     // llama.cpp gives `qwen4` the Qwen3.5 regex plus ignore_merges (below).
     if(m.tokenizer_pre=="qwen35"||m.tokenizer_pre=="qwen4")return qwen35_pretokenize(text);
     if(m.tokenizer_pre=="k2-horizon")return k2_horizon_pretokenize(text);
@@ -21148,7 +21215,8 @@ int flyweight_v2_tokenize(const FlyweightV2Model*m,const char*text,uint32_t*toke
        m->tokenizer_pre=="qwen2"||m->tokenizer_pre=="bailingmoe2"||
        m->tokenizer_pre=="bailingmoe3"||m->tokenizer_pre=="lfm2"||
        m->tokenizer_pre=="pixtral"||m->tokenizer_pre=="raon"||
-        m->tokenizer_pre=="inkling2"||m->tokenizer_pre=="tekken-v15"){
+        m->tokenizer_pre=="inkling2"||m->tokenizer_pre=="tekken-v15"||
+        m->tokenizer_pre=="tekken"){
         // Control tokens are split out by exact match first: they are ordinary
         // text to BPE, and Laguna spells them with characters whose merges would
         // never reassemble the single reserved id.
@@ -21161,7 +21229,8 @@ int flyweight_v2_tokenize(const FlyweightV2Model*m,const char*text,uint32_t*toke
         // table alone does not guarantee. Qwen4's tokenizer is
         // tiktoken-encoded and sets it too.
         const bool ignore_merges=m->tokenizer_pre=="lfm2"||m->tokenizer_pre=="pixtral"||
-            m->tokenizer_pre=="qwen4"||m->tokenizer_pre=="tekken-v15";
+            m->tokenizer_pre=="qwen4"||m->tokenizer_pre=="tekken-v15"||
+            m->tokenizer_pre=="tekken";
         auto flush=[&](size_t end){
             if(end<=plain)return;
             const auto segment=input.substr(plain,end-plain);
@@ -23315,6 +23384,36 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     static_cast<unsigned long long>(growth/(1024ull*1024)));
             }
         }
+        // Q5_0 dense tensors reach the device as Q8_0. Nemotron H packed as
+        // Q4_K_M stores attention q/k/v, ssm_in and the shared up projection
+        // in it, and Q5_0 has only the reconstruct-in-float kernels, so prefill
+        // would run those through q50_matmul_rows at four rows a block where
+        // Q8_0 takes the MMQ. The conversion is exact: a Q5_0 value is
+        // d*(q-16) with q-16 in [-16, 15], an int8 under the same fp16 scale
+        // (qwen_q5_0_to_q8_0 copies the scale and widens the codes). It costs
+        // 34/22 of those tensors' bytes. The embedding table stays Q5_0 --
+        // qwen_q50_embedding gathers it, and a host-resident table is staged
+        // as raw file rows -- unless it doubles as the head.
+        {
+            std::uint64_t converted=0,growth=0;
+            for(std::uint64_t index=0;index<persistent.size();++index){
+                if(!persistent[index])continue;
+                const auto& tensor=runtime->model->tensors[index];
+                if(tensor.type!=6)continue;
+                if(index==runtime->token_embeddings&&index!=runtime->lm_head)continue;
+                runtime->device_tensor_types[index]=8;
+                ++converted;
+                growth+=tensor.size/22*kQ8BlockSize-tensor.size;
+            }
+            if(converted){
+                runtime->static_tensor_bytes+=growth;
+                std::fprintf(stderr,
+                    "[flyweight] Q5_0 dense: %llu tensors repacked to Q8_0 "
+                    "(exact, %llu MiB added)\n",
+                    static_cast<unsigned long long>(converted),
+                    static_cast<unsigned long long>(growth/(1024ull*1024)));
+            }
+        }
         // All-NVFP4 checkpoints (llama.cpp file_type 39) quantize the dense
         // projections, the embedding table, and sometimes the head to type 40
         // as well, not just the expert stacks. The dense tensors now run from
@@ -24639,7 +24738,9 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 widened.resize(elements);
                 packed.resize(device_bytes);
                 const auto* source=tensor_data(*runtime->model,t);
-                if(t.type==30){
+                if(t.type==6){
+                    qwen_q5_0_to_q8_0(source,device_bytes/kQ8BlockSize,packed.data());
+                }else if(t.type==30){
                     const auto* halves=
                         reinterpret_cast<const std::uint16_t*>(source);
                     for(std::uint64_t i=0;i<elements;++i)
@@ -24654,7 +24755,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     for(std::uint64_t i=0;i<elements;++i)
                         widened[i]=tensor_value(source,t.type,i)*nvfp4_scale;
                 }
-                pack_q8_0(widened.data(),elements,packed.data());
+                if(t.type!=6)pack_q8_0(widened.data(),elements,packed.data());
                 if(flyweight_gpu_upload_sync(runtime->device_tensors[index],packed.data(),device_bytes)!=0)throw std::runtime_error("failed to upload requantized native Qwen static tensor");
             }else if(qwen_device_type(*runtime,index)==0&&t.type!=0){
                 // Conv1d weights widened to f32; see the loop in prepare.

@@ -126,6 +126,19 @@ inline constexpr QwenFormatKernels kQwenFormats[] = {
      .matmul_rows_grid = RowsMatmulGrid::quad_pack,
      .grouped_expert_prefix = "q40",
      .cpu_expert = true},
+    // GGML type 6 is Q5_0, Q4_0 with a fifth bit per value. Nemotron H packed
+    // as Q4_K_M ships its embedding, attention q/k/v, ssm_in, shared up and
+    // routed up stacks in it. Prepare repacks the dense ones to Q8_0, which is
+    // exact (d*(q-16) with |q-16| <= 16 is an int8 under the same scale), so
+    // they reach the Q8 MMQ; the float kernels here are the fallback, the
+    // embedding gather reads the host-staged rows as they are, and the routed
+    // stacks take the grouped kernels and the CPU dot.
+    {.type = 6, .family = "q50",
+     .matmul_rows = "q50_matmul_rows",
+     .matmul_rows_grid = RowsMatmulGrid::quad_pack,
+     .embedding = "qwen_q50_embedding", .embedding_rows = "qwen_q50_embedding_rows",
+     .grouped_expert_prefix = "q50",
+     .cpu_expert = true},
     // Q8_0 dense tensors take the Q8-activation group kernels like the
     // K-quants do; the per-element f32 kernels below them stay as the
     // fallback for row widths that are not a multiple of 256.

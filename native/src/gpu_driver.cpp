@@ -1630,6 +1630,9 @@ extern "C" int flyweight_gpu_compile(
              // Q4_0 dense: the hyper-connection up projections of a Q2_K
              // qwen4exp, whose 320-wide rows no K-quant can tile.
              "q40_matmul_rows", "q40_matvec_transposed_warp",
+             // Q5_0 dense and embedding: Nemotron H packed as Q4_K_M.
+             "q50_matmul_rows", "q50_matvec_transposed_warp",
+             "qwen_q50_embedding", "qwen_q50_embedding_rows",
              // Fused block-major MoE (one launch per layer)
              "iq1s_block_swiglu", "iq4nl_block_swiglu", "iq2xxs_block_swiglu",
              "iq1s_block_accumulate", "iq4nl_block_accumulate",
@@ -1749,6 +1752,9 @@ extern "C" int flyweight_gpu_compile(
              "q40_grouped_swiglu", "q40_grouped_swiglu_rows",
              "q40_grouped_relu2", "q40_grouped_relu2_rows",
              "q40_grouped_accumulate", "q40_grouped_accumulate_rows",
+             "q50_grouped_swiglu", "q50_grouped_swiglu_rows",
+             "q50_grouped_relu2", "q50_grouped_relu2_rows",
+             "q50_grouped_accumulate", "q50_grouped_accumulate_rows",
              "iq2xs_grouped_swiglu", "iq2xs_grouped_swiglu_rows",
              "iq2xs_grouped_relu2", "iq2xs_grouped_relu2_rows",
              "iq2xs_grouped_accumulate", "iq2xs_grouped_accumulate_rows",
@@ -2036,6 +2042,7 @@ extern "C" int flyweight_gpu_compile(
              // Nemotron H Mamba-2 / latent MoE
              "nemotron_ssm_conv_step", "nemotron_ssm_conv_rows",
              "nemotron_ssm_step", "nemotron_ssm_scan_rows",
+             "nemotron_ssm_scan_rows_warp",
              "nemotron_ssm_norm", "nemotron_ssm_norm_rows",
              "nemotron_relu2_mul", "nemotron_relu2_rows",
              // qwen4exp QSA indexer (phase 3)
