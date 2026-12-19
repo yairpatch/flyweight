@@ -387,7 +387,8 @@ for case in cases:
     runtime.prepare()
     produced = []
     runtime.generate(case["prompt"], case["count"], produced.append)
-    result.append({"tokens": produced, "hits": runtime.info["expert_cache_hits"]})
+    result.append({"tokens": produced, "hits": runtime.info["expert_cache_hits"],
+                   "streamed": runtime.info["prefill_streamed_bytes"]})
     runtime.close()
 print(json.dumps(result))
 """
@@ -422,12 +423,12 @@ class NemotronQuantizedTests(unittest.TestCase):
         cls.expected = reference_greedy(cls.spec, cls.weights, cls.PROMPT, 8)
         cls.expected_long = reference_greedy(cls.spec, cls.weights, cls.LONG, 6)
 
-    def _run(self, cases):
+    def _run(self, cases, **extra_environment):
         if not V2Model.gpu_info()["available"]:
             raise unittest.SkipTest("native CUDA runtime is unavailable")
         environment = dict(os.environ, FLYWEIGHT_IQ2_Q8_DECODE="0",
                            FLYWEIGHT_Q8_ACTIVATIONS="0",
-                           FLYWEIGHT_NVFP4_PREFILL_TC="0")
+                           FLYWEIGHT_NVFP4_PREFILL_TC="0", **extra_environment)
         completed = subprocess.run(
             [sys.executable, "-c", _QUANTIZED_RUNS, str(self.path), json.dumps(cases)],
             env=environment, capture_output=True, text=True, timeout=900)
@@ -470,6 +471,20 @@ class NemotronQ50Tests(NemotronQuantizedTests):
     placement against the same float64 forward."""
 
     SPEC = {"q5_0": True}
+
+    def test_streamed_prefill_experts_match_the_reference(self):
+        # Under auto the prompt's routed experts run on the host, except the
+        # densest, which stream to the card for the routed MMQ (Q5_0 up,
+        # Q8_0 down) while the host sweeps the rest. That path quantizes
+        # the expert inputs to int8, so it is forced on alone here.
+        cases = [{"options": {"expert_mode": "auto", "context_limit": 256}, "rows": None,
+                  "prompt": self.LONG, "count": 6}]
+        result, = self._run(cases, FLYWEIGHT_NEMOTRON_STREAM="1")
+        self.assertGreater(result["streamed"], 0, "no expert streamed")
+        self.assertEqual(result["tokens"], self.expected_long)
+        off, = self._run(cases, FLYWEIGHT_NEMOTRON_STREAM="0")
+        self.assertEqual(off["streamed"], 0)
+        self.assertEqual(off["tokens"], self.expected_long)
 
 
 class NemotronTekkenTests(unittest.TestCase):

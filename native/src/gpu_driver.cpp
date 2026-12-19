@@ -1648,6 +1648,7 @@ extern "C" int flyweight_gpu_compile(
              "nvfp4_quantize_rows", "nvfp4_fp4_routed", "nvfp4_fp4_routed_w",
              "nvfp4_fp4_routed_swiglu", "nvfp4_fp4_routed_swiglu_w",
              "q3k_q8_mmq_routed", "q6k_q8_mmq_routed", "q80_q8_mmq_routed",
+             "q50_q8_mmq_routed", "q50_q8_mmq_routed_w",
              // The asymmetric K-quants, through the _MIN routed macro
              "q4k_q8_mmq_routed", "q5k_q8_mmq_routed",
              "q2k_q8_mmq_routed",

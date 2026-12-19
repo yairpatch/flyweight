@@ -10686,6 +10686,41 @@ FLYWEIGHT_Q8_WMMA(q80_q8_mmq_wmma, q80_q8_decode, 272, true)
 // that starts 2-mod-4 still decodes the block it was handed.
 FLYWEIGHT_Q8_MMQ_ROUTED(q80_q8_mmq_routed, q80_q8_decode, 34, 5, 0)
 FLYWEIGHT_Q8_MMQ_ROUTED_SHAPED(q80_q8_mmq_routed_w, q80_q8_decode, 34, 5, 0, FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS)
+// Q5_0 for the routed MMQ: one 22-byte block is one Q8 group. Each byte is
+// the signed value q-16 directly -- the nibble OR'd with 0xF0 wherever the
+// fifth bit is clear, ggml's construction -- so the int8 MMA sees the exact
+// weight. The plane's bits for four consecutive elements spread to bit 4 of
+// four bytes; times 15 that is 0xF0 in each byte whose bit is set.
+__device__ __forceinline__ unsigned int q50_spread4(unsigned int bits) {
+    return ((bits & 1u) << 4) | ((bits & 2u) << 11) |
+           ((bits & 4u) << 18) | ((bits & 8u) << 25);
+}
+
+__device__ __forceinline__ void q50_q8_decode(
+    const unsigned char* row_data, const int linear_group,
+    int* words, float* scale_low, float* scale_high) {
+    const unsigned char* base = row_data + (long long)linear_group * 22;
+    unsigned int plane;
+    memcpy(&plane, base + 2, 4);
+    unsigned int codes[4];
+    memcpy(codes, base + 6, 16);
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        const unsigned int word = codes[step];
+        const unsigned int low_set = q50_spread4((plane >> (step * 4)) & 15u) * 15u;
+        const unsigned int high_set = q50_spread4((plane >> (16 + step * 4)) & 15u) * 15u;
+        words[step] = (int)((word & 0x0f0f0f0fu) | (~low_set & 0xf0f0f0f0u));
+        words[step + 4] =
+            (int)(((word >> 4) & 0x0f0f0f0fu) | (~high_set & 0xf0f0f0f0u));
+    }
+    const float d = __half2float(*((const __half*)base));
+    *scale_low = d;
+    *scale_high = d;
+}
+
+// Nemotron H Q4_K_M's routed up stacks on the streamed prefill path.
+FLYWEIGHT_Q8_MMQ_ROUTED(q50_q8_mmq_routed, q50_q8_decode, 22, 5, 0)
+FLYWEIGHT_Q8_MMQ_ROUTED_SHAPED(q50_q8_mmq_routed_w, q50_q8_decode, 22, 5, 0, FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS)
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
 // q80_q8_gemm: the dense Q8_0 x Q8 prefill GEMM, a drop-in for q80_q8_mmq
