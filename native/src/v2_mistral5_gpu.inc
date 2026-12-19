@@ -314,6 +314,9 @@ private:
     // routes per read of an expert's weights. 0 picks by the routes per
     // expert; FLYWEIGHT_MISTRAL5_MMQ_SLOTS=32, 64 or 128 fixes it.
     int mmq_width_ = 0;
+    // Up to this many rows, dense products read their weights once through
+    // the one-row kernels' arithmetic (FLYWEIGHT_MISTRAL5_FEW_ROWS).
+    int few_rows_ = 8;
     // Tokens after which an expert's past use counts half.
     static constexpr double kHalfLife = 1024.0;
     // Copying an expert over costs about as much host memory traffic as
@@ -512,7 +515,7 @@ private:
                  "mistral5_attention_append", "mistral5_rotate_heads", "mistral5_index_scores", "mistral5_index_select",
                  "mistral5_attention_scores", "mistral5_attention_values", "mistral5_route",
                  "mistral5_expert_rows", "mistral5_expert_tile", "mistral5_expert_combine",
-                 "mistral5_q8_matvec", "mistral5_attention_reduce", "mistral5_expert_mmq",
+                 "mistral5_q8_matvec", "mistral5_q8_matvec_rows", "mistral5_attention_reduce", "mistral5_expert_mmq",
                  "mistral5_expert_mmq64", "mistral5_expert_mmq128", "mistral5_attention_mma",
                  "mistral5_attention_merge",
                  "mistral5_activate_q8",
@@ -852,6 +855,8 @@ private:
         expert_mmq_ = tensor_cores_ && !(mmq_setting && mmq_setting[0] == '0');
         const char* attention_setting = std::getenv("FLYWEIGHT_MISTRAL5_ATTENTION_MMA");
         attention_mma_ = tensor_cores_ && !(attention_setting && attention_setting[0] == '0');
+        if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_FEW_ROWS"))
+            few_rows_ = std::max(1, std::atoi(setting));
         if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_MMQ_SLOTS")) {
             const int slots = std::atoi(setting);
             if (slots == 32 || slots == 64 || slots == 128) mmq_width_ = slots;
@@ -1142,6 +1147,28 @@ private:
             check(qwen_gpu_matvec_by_type(stack.type, matrix, input, output, inputs, outputs, stream_),
                   "matrix-vector product");
             return;
+        }
+        // A few rows (a draft's verification) read the weights once, through
+        // the one-row kernels' arithmetic: the tiled products took 70 ms for
+        // two rows where one row takes 9.
+        if (rows <= few_rows_) {
+            if (stack.type == 8) {
+                for (int r = 0; r < rows; r += 8)
+                    launch("mistral5_q8_matvec_rows", tiles(outputs, 8), 1, 256, 0, matrix,
+                           input + static_cast<std::uint64_t>(r) * inputs * sizeof(float),
+                           output + static_cast<std::uint64_t>(r) * outputs * sizeof(float),
+                           inputs, outputs, std::min(8, rows - r));
+                return;
+            }
+            if (stack.type == 0 || stack.type == 30) {
+                for (int r = 0; r < rows; ++r)
+                    check(qwen_gpu_matvec_by_type(
+                              stack.type, matrix,
+                              input + static_cast<std::uint64_t>(r) * inputs * sizeof(float),
+                              output + static_cast<std::uint64_t>(r) * outputs * sizeof(float),
+                              inputs, outputs, stream_), "matrix-vector product");
+                return;
+            }
         }
         if (stack.type == 0 || stack.type == 30) {
             launch(stack.type == 0 ? "f32_matmul_tiled64" : "bf16_matmul_tiled64",

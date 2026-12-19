@@ -1518,6 +1518,57 @@ void mistral5_q8_matvec(
         sum += __shfl_down_sync(0xffffffffu, sum, offset);
     if (lane == 0) output[row] = sum;
 }
+
+// mistral5_q8_matvec over up to 8 rows: each weight block is read once for
+// all of them. A row's sum takes exactly the one-row kernel's steps, so a
+// few rows (a draft's verification) give the logits one-token decode does.
+extern "C" __global__ __launch_bounds__(256)
+void mistral5_q8_matvec_rows(
+    const unsigned char* packed, const float* vectors, float* output, int inputs, int outputs,
+    int rows
+) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
+    if (row >= outputs) return;
+    const int blocks = inputs >> 5, part = lane & 3;
+    const unsigned char* data = packed + (long long)row * blocks * 34;
+    float sum[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) sum[r] = 0.0f;
+    for (int b = lane >> 2; b < blocks; b += 8) {
+        const unsigned char* block = data + b * 34;
+        const float scale = __half2float(__ushort_as_half(*(const unsigned short*)block));
+        const unsigned short* codes = (const unsigned short*)(block + 2 + part * 8);
+        const unsigned int c0 = codes[0], c1 = codes[1], c2 = codes[2], c3 = codes[3];
+        const float w0 = (float)(signed char)(c0 & 255u), w1 = (float)(signed char)(c0 >> 8);
+        const float w2 = (float)(signed char)(c1 & 255u), w3 = (float)(signed char)(c1 >> 8);
+        const float w4 = (float)(signed char)(c2 & 255u), w5 = (float)(signed char)(c2 >> 8);
+        const float w6 = (float)(signed char)(c3 & 255u), w7 = (float)(signed char)(c3 >> 8);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r >= rows) break;
+            const float4* x = (const float4*)(vectors + (long long)r * inputs + b * 32 + part * 8);
+            const float4 low = __ldg(x), high = __ldg(x + 1);
+            float part_sum = w0 * low.x;
+            part_sum = fmaf(w1, low.y, part_sum);
+            part_sum = fmaf(w2, low.z, part_sum);
+            part_sum = fmaf(w3, low.w, part_sum);
+            part_sum = fmaf(w4, high.x, part_sum);
+            part_sum = fmaf(w5, high.y, part_sum);
+            part_sum = fmaf(w6, high.z, part_sum);
+            part_sum = fmaf(w7, high.w, part_sum);
+            sum[r] = fmaf(part_sum, scale, sum[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r >= rows) break;
+        float s = sum[r];
+        for (int offset = 16; offset > 0; offset >>= 1)
+            s += __shfl_down_sync(0xffffffffu, s, offset);
+        if (lane == 0) output[(long long)r * outputs + row] = s;
+    }
+}
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
 // ---- The vision tower (v2_mistral5_vision.inc) -------------------------------
