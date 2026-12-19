@@ -783,12 +783,29 @@ def cached(rows: np.ndarray, cache_type: str, head_dim: int = 0, stream: int = 0
     return (levels * scale).reshape(len(rows), -1)[:, : rows.shape[1]]
 
 
+def mx8_round(x: np.ndarray) -> np.ndarray:
+    """MXFP8 as the device's MX expert kernel rounds activations: blocks of 32
+    along the last axis, scaled by the smallest power of two that keeps them
+    within E4M3's 448, each value rounded to E4M3 (nearest, ties to even)."""
+    blocks = x.reshape(*x.shape[:-1], -1, 32)
+    largest = np.abs(blocks).max(-1, keepdims=True)
+    exponent = np.where(largest > 0, np.ceil(np.log2(np.maximum(largest, 1e-300) / 448.0)), 0.0)
+    scale = np.exp2(np.clip(exponent, -127, 127))
+    v = blocks / scale
+    magnitude = np.abs(v)
+    step = np.exp2(np.maximum(np.floor(np.log2(np.maximum(magnitude, 2.0**-6))), -6.0) - 3.0)
+    rounded = np.minimum(np.round(magnitude / step) * step, 448.0) * np.sign(v)
+    return (rounded * scale).reshape(x.shape)
+
+
 def reference_logits(
     spec: Mistral5Spec, tokens: list[int], cache_types: tuple[str, str] = ("f32", "f32"),
-    embedded: tuple[list[int], np.ndarray] | None = None,
+    embedded: tuple[list[int], np.ndarray] | None = None, mx_experts: bool = False,
 ) -> np.ndarray:
     """float64 logits for every position: [tokens, vocabulary]. `embedded`,
-    (positions, rows), replaces those tokens' embeddings."""
+    (positions, rows), replaces those tokens' embeddings. `mx_experts` rounds
+    the routed experts' inputs to MXFP8 (mx8_round), as the MX kernel does."""
+    quantize = mx8_round if mx_experts else (lambda x: x)
     w = {name: values.astype(np.float64) for name, values in spec.tensors.items()}
     count = len(tokens)
     inputs = w["token_embd.weight"][tokens]
@@ -869,8 +886,8 @@ def reference_logits(
             chosen = np.argsort(-rank, kind="stable")[: spec.used]
             share = _sigmoid(logits[t, chosen])
             for expert, weight in zip(chosen, share / share.sum() * spec.expert_scale):
-                hidden = activate(w[stem + "ffn_up_exps.weight"][expert] @ latent[t])
-                total[t] += weight * (w[stem + "ffn_down_exps.weight"][expert] @ hidden)
+                hidden = activate(w[stem + "ffn_up_exps.weight"][expert] @ quantize(latent[t]))
+                total[t] += weight * (w[stem + "ffn_down_exps.weight"][expert] @ quantize(hidden))
         return _rms(total, w[stem + "moe_up_norm.weight"], spec.epsilon) @ w[stem + "moe_up_proj.weight"].T
 
     for index, (mixer, feed_kind, _, _) in enumerate(spec.blocks()):

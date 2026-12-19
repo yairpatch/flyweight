@@ -1457,6 +1457,254 @@ void NAME(                                                                      
 MISTRAL5_EXPERT_MMQ(mistral5_expert_mmq, 32)
 MISTRAL5_EXPERT_MMQ(mistral5_expert_mmq64, 64)
 MISTRAL5_EXPERT_MMQ(mistral5_expert_mmq128, 128)
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// --- Experts many tokens chose, on the block-scaled tensor cores -------------
+// (mma.m16n8k32 kind::mxf8f6f4, sm_120a / sm_121a only: elsewhere these
+// kernels do not exist and the int8 MMQ above runs.)
+//
+// The expert's MXFP4 blocks go in as they are stored and the activations as
+// MXFP8 (E4M3 values, a power-of-two scale per 32: what the model was
+// trained with), and the hardware applies both scales: no per-output scale
+// work, which is what held the int8 kernel to a sixth of the tensor cores'
+// rate. Same tables, grid and slot rules as mistral5_expert_mmq_t; the
+// activations are E4M3 bytes [row][width] and UE8M0 scales [row][width / 32],
+// and `mx` set makes the outputs the down projection's MXFP8 input (clamped
+// squared ReLU) instead of floats. Width and height are multiples of 128.
+//
+// 256 threads: two warps over the slots and four over 128 weight rows, a warp
+// SLOTS / 2 slots x 32 rows. K moves 128 values a stage through a three-stage
+// cp.async ring.
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+#define MISTRAL5_MX_STAGES 3
+#define MISTRAL5_MX_A_PITCH 144
+#define MISTRAL5_MX_B_PITCH 80
+
+__device__ __forceinline__ void mistral5_mx_cp16(void* destination, const void* source) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"((unsigned)__cvta_generic_to_shared(destination)), "l"(source));
+}
+__device__ __forceinline__ void mistral5_mx_cp4(void* destination, const void* source) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
+                 :: "r"((unsigned)__cvta_generic_to_shared(destination)), "l"(source));
+}
+
+// Four E2M1 codes (a u16's nibbles, lowest first) in the byte containers
+// kind::mxf8f6f4 reads them from: bits 5-2 of each byte.
+__device__ __forceinline__ unsigned mistral5_e2m1_containers(unsigned codes) {
+    const unsigned low = codes & 0x0F0Fu, high = (codes >> 4) & 0x0F0Fu;
+    return __byte_perm(low, high, 0x5140) << 2;
+}
+
+__device__ __forceinline__ void mistral5_mx_mma(float* c, const unsigned* a, unsigned b0, unsigned b1,
+                                               unsigned scale_a, unsigned scale_b) {
+    const unsigned short zero = 0;
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X"
+        ".f32.e4m3.e2m1.f32.ue8m0 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3}, %10, {%11,%12}, %13, {%14,%15};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+          "r"(scale_a), "h"(zero), "h"(zero), "r"(scale_b), "h"(zero), "h"(zero));
+}
+
+// The MX scale of a block whose largest magnitude is `largest`: the smallest
+// power of two that keeps every value within E4M3's 448, as its UE8M0 byte.
+__device__ __forceinline__ int mistral5_mx_exponent(float largest) {
+    if (!(largest > 0.0f)) return 0;
+    const int e = (int)ceilf(log2f(largest / 448.0f));
+    return max(-127, min(127, e));
+}
+__device__ __forceinline__ unsigned short mistral5_e4m3x2(float low, float high) {
+    unsigned short out;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(out) : "f"(high), "f"(low));
+    return out;
+}
+
+template <int SLOTS>
+__device__ __forceinline__ void mistral5_expert_mx_t(
+    const unsigned long long* matrices, const int* slot_routes, const unsigned char* vectors,
+    const unsigned char* vector_scales, float* outputs, int width, int height, int used, int scatter,
+    unsigned char* mx, unsigned char* mx_scales, float clamp, unsigned char* stages, int* slot_row
+) {
+    constexpr int MT = SLOTS / 32;
+    constexpr int A_BYTES = SLOTS * MISTRAL5_MX_A_PITCH, A_SCALES = SLOTS * 4;
+    constexpr int B_BYTES = MISTRAL5_MMQ_ROWS * MISTRAL5_MX_B_PITCH;
+    constexpr int STAGE = A_BYTES + A_SCALES + B_BYTES + MISTRAL5_MMQ_ROWS * 4;
+    const int row_base = blockIdx.x * MISTRAL5_MMQ_ROWS;
+    const int tile = blockIdx.y;
+    if (row_base >= height) return;
+    const int slot_base = tile * SLOTS;
+    const unsigned char* codes = (const unsigned char*)matrices[tile];
+    const int groups = width / 32, code_stride = width / 2;
+    const unsigned char* scales = codes + (long long)height * code_stride;
+    for (int t = threadIdx.x; t < SLOTS; t += blockDim.x) {
+        const int route = slot_routes[slot_base + t];
+        slot_row[t] = route < 0 ? -1 : (used > 0 ? route / used : slot_base + t);
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int warp_m = warp >> 2, warp_n = warp & 3;
+    const int group = lane >> 2, tig = lane & 3;
+    const int k_tiles = width / 128;
+    auto load_stage = [&](int stage, int k_tile) {
+        unsigned char* a = stages + stage * STAGE;
+        unsigned char* a_scales = a + A_BYTES;
+        unsigned char* b = a_scales + A_SCALES;
+        unsigned char* b_scales = b + B_BYTES;
+        for (int i = threadIdx.x; i < SLOTS * 8; i += blockDim.x) {
+            const int t = i >> 3, piece = i & 7;
+            const int row = slot_row[t];
+            unsigned char* to = a + t * MISTRAL5_MX_A_PITCH + piece * 16;
+            if (row >= 0) mistral5_mx_cp16(to, vectors + (long long)row * width + k_tile * 128 + piece * 16);
+            else *(uint4*)to = make_uint4(0u, 0u, 0u, 0u);
+        }
+        for (int t = threadIdx.x; t < SLOTS; t += blockDim.x) {
+            const int row = slot_row[t];
+            if (row >= 0) mistral5_mx_cp4(a_scales + t * 4, vector_scales + (long long)row * groups + k_tile * 4);
+            else *(unsigned*)(a_scales + t * 4) = 0u;
+        }
+        for (int i = threadIdx.x; i < MISTRAL5_MMQ_ROWS * 4; i += blockDim.x) {
+            const int r = i >> 2, piece = i & 3;
+            mistral5_mx_cp16(b + r * MISTRAL5_MX_B_PITCH + piece * 16,
+                             codes + (long long)(row_base + r) * code_stride + k_tile * 64 + piece * 16);
+        }
+        for (int r = threadIdx.x; r < MISTRAL5_MMQ_ROWS; r += blockDim.x)
+            mistral5_mx_cp4(b_scales + r * 4, scales + (long long)(row_base + r) * groups + k_tile * 4);
+    };
+    float acc[MT][4][4];
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r)
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) acc[mt][r][i] = 0.0f;
+    const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
+    const int a_column = (lane >> 4) << 4;
+    const int scale_row = ((lane & 1) << 3) | (lane >> 2);
+    #pragma unroll
+    for (int s = 0; s < MISTRAL5_MX_STAGES - 1; ++s) {
+        if (s < k_tiles) load_stage(s, s);
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
+        asm volatile("cp.async.wait_group %0;\n" :: "n"(MISTRAL5_MX_STAGES - 2));
+        __syncthreads();
+        const int next = k_tile + MISTRAL5_MX_STAGES - 1;
+        if (next < k_tiles) load_stage(next % MISTRAL5_MX_STAGES, next);
+        asm volatile("cp.async.commit_group;\n" ::);
+        const unsigned char* a = stages + (k_tile % MISTRAL5_MX_STAGES) * STAGE;
+        const unsigned char* a_scales = a + A_BYTES;
+        const unsigned char* b = a_scales + A_SCALES;
+        const unsigned char* b_scales = b + B_BYTES;
+        #pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            unsigned b0[4], b1[4], b_scale[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int n = warp_n * 32 + r * 8 + group;
+                const unsigned char* block = b + n * MISTRAL5_MX_B_PITCH + step * 16;
+                b0[r] = mistral5_e2m1_containers(*(const unsigned short*)(block + 2 * tig));
+                b1[r] = mistral5_e2m1_containers(*(const unsigned short*)(block + 8 + 2 * tig));
+                b_scale[r] = b_scales[n * 4 + step];
+            }
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const int row = warp_m * (SLOTS / 2) + mt * 16;
+                unsigned frag[4];
+                const unsigned address = (unsigned)__cvta_generic_to_shared(
+                    a + (row + a_row) * MISTRAL5_MX_A_PITCH + step * 32 + a_column);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3]) : "r"(address));
+                const unsigned a_scale = a_scales[(row + scale_row) * 4 + step];
+                #pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    mistral5_mx_mma(acc[mt][r], frag, b0[r], b1[r], a_scale, b_scale[r]);
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int t = warp_m * (SLOTS / 2) + mt * 16 + group + 8 * h;
+            const int route = slot_routes[slot_base + t];
+            if (mx) {
+                // The warp's 32 rows are one MX block of this slot, spread
+                // over the four lanes that share `group`.
+                float value[8];
+                float largest = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    #pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        value[r * 2 + c] = mistral5_relu2(acc[mt][r][2 * h + c], clamp);
+                        largest = fmaxf(largest, value[r * 2 + c]);
+                    }
+                largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, 1));
+                largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, 2));
+                if (route < 0) continue;
+                const int e = mistral5_mx_exponent(largest);
+                const float inverse = exp2f((float)-e);
+                unsigned char* out = mx + (long long)(slot_base + t) * height + row_base + warp_n * 32;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    *(unsigned short*)(out + r * 8 + tig * 2) =
+                        mistral5_e4m3x2(value[r * 2] * inverse, value[r * 2 + 1] * inverse);
+                if (tig == 0)
+                    mx_scales[(long long)(slot_base + t) * (height / 32) + (row_base + warp_n * 32) / 32] =
+                        (unsigned char)(e + 127);
+                continue;
+            }
+            if (route < 0) continue;
+            float* out = outputs + (long long)(scatter ? route : slot_base + t) * height + row_base + warp_n * 32;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                *(float2*)(out + r * 8 + tig * 2) = make_float2(acc[mt][r][2 * h], acc[mt][r][2 * h + 1]);
+        }
+}
+
+#define MISTRAL5_EXPERT_MX(NAME, SLOTS)                                                         \
+extern "C" __global__ __launch_bounds__(256, 1)                                                 \
+void NAME(                                                                                      \
+    const unsigned long long* matrices, const int* slot_routes, const unsigned char* vectors,  \
+    const unsigned char* vector_scales, float* outputs, int width, int height, int used,       \
+    int scatter, unsigned char* mx, unsigned char* mx_scales, float clamp                      \
+) {                                                                                             \
+    extern __shared__ __align__(16) unsigned char mistral5_mx_stages[];                         \
+    __shared__ int slot_row[SLOTS];                                                             \
+    mistral5_expert_mx_t<SLOTS>(matrices, slot_routes, vectors, vector_scales, outputs, width,  \
+                                height, used, scatter, mx, mx_scales, clamp,                    \
+                                mistral5_mx_stages, slot_row);                                  \
+}
+MISTRAL5_EXPERT_MX(mistral5_expert_mx, 32)
+MISTRAL5_EXPERT_MX(mistral5_expert_mx64, 64)
+MISTRAL5_EXPERT_MX(mistral5_expert_mx128, 128)
+
+// Rows of floats as MXFP8 blocks of 32 (E4M3 bytes, a UE8M0 scale each): a
+// warp a block. Grid (width / 256, rows), 256 threads.
+extern "C" __global__ __launch_bounds__(256)
+void mistral5_quantize_mx8_rows(const float* input, unsigned char* out, unsigned char* out_scales,
+                                int width) {
+    const int row = blockIdx.y;
+    const int column = blockIdx.x * 256 + threadIdx.x;
+    const bool live = column < width;
+    const float value = live ? input[(long long)row * width + column] : 0.0f;
+    float largest = fabsf(value);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, offset));
+    const int e = mistral5_mx_exponent(largest);
+    const float scaled = value * exp2f((float)-e);
+    // Pairs: the even lane stores both bytes.
+    const float neighbour = __shfl_down_sync(0xffffffffu, scaled, 1);
+    if (live && (threadIdx.x & 1) == 0)
+        *(unsigned short*)(out + (long long)row * width + column) = mistral5_e4m3x2(scaled, neighbour);
+    if (live && (threadIdx.x & 31) == 0)
+        out_scales[(long long)row * (width / 32) + column / 32] = (unsigned char)(e + 127);
+}
+#endif
 
 // The clamped squared ReLU of each row, quantized to Q8 blocks for the down
 // projection: int8 values and a half scale per 32. Grid (width / 256, rows).

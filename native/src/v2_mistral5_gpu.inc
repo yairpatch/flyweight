@@ -266,6 +266,9 @@ private:
 
     // Routed experts.
     bool device_experts_ = false, expert_mmq_ = false;
+    // The batched experts on the block-scaled tensor cores (MXFP8 activations;
+    // sm_120a): FLYWEIGHT_MISTRAL5_EXPERT_MX=0 keeps the int8 MMQ.
+    bool expert_mx_ = false;
     // q80_q8_gemm for the Q8_0 products of chunks; FLYWEIGHT_MISTRAL5_Q80_GEMM=0
     // keeps q80_q8_mmq. Its dynamic shared memory: two stages of a 128-row
     // weight window, 128 activation rows and their scales.
@@ -310,6 +313,8 @@ private:
     static constexpr int kRing = 32, kRingBatch = 8;
     // Route slots per tile of the tensor-core expert kernel (MISTRAL5_MMQ_SLOTS).
     static constexpr int kMmqSlots = 32;
+    // MUST match MISTRAL5_MX_STAGES, _A_PITCH and _B_PITCH in the kernels.
+    static constexpr std::uint32_t kMxStages = 3, kMxAPitch = 144, kMxBPitch = 80;
     // A launch's tiles may be wider (mistral5_expert_mmq64, _mmq128): more
     // routes per read of an expert's weights. 0 picks by the routes per
     // expert; FLYWEIGHT_MISTRAL5_MMQ_SLOTS=32, 64 or 128 fixes it.
@@ -878,6 +883,12 @@ private:
                 layer->latent == expert_layers_[0]->latent && layer->hidden == expert_layers_[0]->hidden &&
                 layer->count == expert_layers_[0]->count;
         expert_mmq_ = expert_mmq_ && device_experts_;
+        {
+            const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_EXPERT_MX");
+            expert_mx_ = expert_mmq_ && !(setting && setting[0] == '0') &&
+                flyweight_gpu_kernel_available("mistral5_expert_mx128") &&
+                expert_layers_[0]->latent % 128 == 0 && expert_layers_[0]->hidden % 128 == 0;
+        }
         if (device_experts_) {
             const std::uint64_t weights =
                 static_cast<std::uint64_t>(expert_layers_[0]->latent) * expert_layers_[0]->hidden;
@@ -1497,7 +1508,10 @@ private:
         // The routed experts read nothing the mixer writes, so they may start
         // as soon as their inputs are here, and their uploads with them.
         if (device_experts_) {
-            if (expert_mmq_ && count > 1)
+            if (expert_mx_ && count > 1)
+                launch("mistral5_quantize_mx8_rows", tiles(latent, 256), count, 256, 0, latents_, latent_q8_,
+                       latent_q8_scales_, static_cast<int>(latent));
+            else if (expert_mmq_ && count > 1)
                 launch("quantize_q8_blocks_rows", tiles(latent, 256), count, 256, 0, latents_, latent_q8_,
                        latent_q8_scales_, static_cast<int>(latent), static_cast<int>(latent / 32));
             check(flyweight_gpu_event_record(experts_ready_, stream_), "record event");
@@ -1625,6 +1639,20 @@ private:
         const OnExpertStream on_experts(*this);
         const std::uint64_t d_downs = base + tile_count * 8ull, d_routes = d_downs + tile_count * 8ull;
         const int used = static_cast<int>(layer.used), none = 0, scatter = 1;
+        if (expert_mx_) {
+            // MXFP8 activations: latent_q8_ and hidden_q8_ hold E4M3 bytes and
+            // a UE8M0 byte a block.
+            const char* kernel = width == 128 ? "mistral5_expert_mx128"
+                               : width == 64 ? "mistral5_expert_mx64" : "mistral5_expert_mx";
+            const std::uint32_t shared = kMxStages * (width * (kMxAPitch + 4) + 128 * (kMxBPitch + 4));
+            launch(kernel, tiles(F, 128), tile_count, 256, shared, base, d_routes, latent_q8_,
+                   latent_q8_scales_, expert_hidden_, L, F, used, none, hidden_q8_, hidden_q8_scales_,
+                   layer.clamp);
+            const std::uint64_t no_mx = 0;
+            launch(kernel, tiles(L, 128), tile_count, 256, shared, d_downs, d_routes, hidden_q8_,
+                   hidden_q8_scales_, partial_, F, L, none, scatter, no_mx, no_mx, 0.0f);
+            return;
+        }
         const char* kernel = width == 128 ? "mistral5_expert_mmq128"
                            : width == 64 ? "mistral5_expert_mmq64" : "mistral5_expert_mmq";
         // The up projection activates and quantizes its own output (an MX

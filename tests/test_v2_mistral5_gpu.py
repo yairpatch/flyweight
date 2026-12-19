@@ -39,3 +39,34 @@ def test_batched_experts_match_the_reference(tmp_path, monkeypatch, mmq, toleran
             assert _error(runtime.eval(tokens[:150]), expected[149]) < tolerance
             for at in range(150, 160):
                 assert _error(runtime.eval([tokens[at]]), expected[at]) < tolerance, at
+
+
+def test_mx_experts_round_as_mxfp8(tmp_path, monkeypatch):
+    """The block-scaled kernel (sm_120a; expert sides multiples of 128) rounds
+    the experts' inputs to MXFP8 and nothing else: against a reference that
+    rounds the same way it is exact. One chunk, so that every expert has the
+    routes to take the batched kernel (a decoded token's experts are float)."""
+    monkeypatch.setenv("FLYWEIGHT_MISTRAL5_HOST_ROUTES", "0")
+    spec = make_spec(pattern="MEMEME", experts=40, used=5, latent=128, expert_hidden=256)
+    tokens = _tokens(spec, 150)
+    rounded = reference_logits(spec, tokens, mx_experts=True)[-1]
+    exact = reference_logits(spec, tokens)[-1]
+    # A slot: both matrices' codes and scales, each 256-aligned.
+    slot = 2 * (128 * 256 // 2 + 128 * 256 // 32)
+    for cache_slots in (5, 1000):
+        with Mistral5Runtime(
+            V2Model(write_gguf(tmp_path / "m.gguf", spec)), capacity=256, mode="gpu",
+            chunk_tokens=150, expert_cache_bytes=cache_slots * slot,
+        ) as runtime:
+            if not _mx_kernels():
+                pytest.skip("the block-scaled kernels need sm_120a")
+            logits = runtime.eval(tokens)
+            assert _error(logits, rounded) < 1e-3, cache_slots
+            assert _error(logits, exact) > 1e-3   # the rounding is really there
+
+
+def _mx_kernels() -> bool:
+    try:
+        return _library().flyweight_gpu_kernel_available(b"mistral5_expert_mx128") == 1
+    except Exception:
+        return False
