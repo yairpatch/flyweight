@@ -3361,6 +3361,285 @@ void qwen_forward_rows(
     // uploads and kernels), then run the span's routed experts on the CPU.
     // The GPU meanwhile executes whatever work is already queued behind the
     // route downloads.
+    // Nemotron H's half of the prefill expert stream (see the call in
+    // cpu_phase). Returns true when GPU work was queued into `second` (the
+    // GPU share of the routed sum, which the combine adds); false means no
+    // route was claimed and the CPU sweep runs them all.
+    //
+    // Gates: a stream arena (prepare sizes one for Nemotron), int8 tensor
+    // cores, a routed MMQ kernel for both roles at
+    // their widths, a layer no wider than the scratch the prepare-time walk
+    // sized, and room for at least one 32-slot block.
+    // FLYWEIGHT_NEMOTRON_STREAM=0 keeps every route on the CPU.
+    auto nemotron_stream_span=[&](RowsSpan&span,const QwenLayerPlan&layer,
+                                  std::uint32_t layer_number)->bool{
+        // Unset, FLYWEIGHT_Q8_ACTIVATIONS=0 (every int8-activation path off)
+        // turns it off too, since the routed MMQ quantizes the expert inputs;
+        // an explicit FLYWEIGHT_NEMOTRON_STREAM=1 wins over that.
+        static const bool enabled=[]{
+            const char*value=std::getenv("FLYWEIGHT_NEMOTRON_STREAM");
+            if(value)return value[0]!='0';
+            const char*q8=std::getenv("FLYWEIGHT_Q8_ACTIVATIONS");
+            return !(q8&&q8[0]=='0');
+        }();
+        if(!enabled||stream_arena_bytes==0||stream_arena==0||!runtime.int8_tensor_cores||
+           expert_phase!=flyweight::v2::ExpertExecutionPhase::prefill)return false;
+        const int layer_experts=static_cast<int>(layer.expert_count);
+        const int layer_top_k=static_cast<int>(layer.expert_used);
+        const int layer_ff=static_cast<int>(layer.expert_ff);
+        const int expert_in=static_cast<int>(layer.moe_latent?layer.moe_latent:hidden_size);
+        if(layer_experts<=0||layer_experts>experts||layer_top_k>top_k||
+           layer_ff>intermediate||expert_in>hidden_size||
+           rows>static_cast<int>(stream_scratch_rows)||
+           // A tile is at least one 32-slot block; the scratch rows are
+           // the slot capacity of the up/down outputs.
+           stream_scratch_rows<static_cast<std::uint64_t>(flyweight::v2::moe::kMmqBlockSize))
+            return false;
+        const auto up_type=runtime.model->tensors[layer.expert_tensors[0]].type;
+        const auto down_type=runtime.model->tensors[layer.expert_tensors[1]].type;
+        const std::string up_kernel=qwen_routed_mmq_kernel(up_type,expert_in);
+        const std::string down_kernel=qwen_routed_mmq_kernel(down_type,layer_ff);
+        if(up_kernel.empty()||down_kernel.empty()||
+           up_kernel.find("mmq_routed")==std::string::npos)return false;
+        auto routed_is_min=[](std::uint32_t type){
+            return type==10||type==12||type==13;
+        };
+        const bool wide_ok=flyweight_gpu_kernel_available((up_kernel+"_w").c_str())&&
+            flyweight_gpu_kernel_available((down_kernel+"_w").c_str())&&
+            stream_scratch_rows>=128;
+        const int stream_slice=static_cast<int>(layer_number&1u);
+        const std::uint64_t slice_bytes=stream_slice_bytes;
+        const std::uint64_t slice_base=stream_arena+
+            static_cast<std::uint64_t>(stream_slice)*slice_bytes;
+        const auto upload_ready=stream_slice
+            ?runtime.stream_upload_event_pipeline:runtime.stream_upload_event;
+        const auto consumed=stream_slice
+            ?runtime.stream_consumed_event_pipeline:runtime.stream_consumed_event;
+        auto&staged=staged_layers[stream_slice];
+        const auto&up_tensor=runtime.model->tensors[layer.expert_tensors[0]];
+        const auto&down_tensor=runtime.model->tensors[layer.expert_tensors[1]];
+        const std::uint64_t up_bytes=up_tensor.size/static_cast<std::uint64_t>(layer_experts);
+        const std::uint64_t down_bytes=down_tensor.size/static_cast<std::uint64_t>(layer_experts);
+        const std::uint64_t stride=device_align(up_bytes+down_bytes);
+        if(!slice_bytes||stride>slice_bytes)return false;
+        // Scratch, from this span's stream_scratch slice. Every buffer is no
+        // larger than its Qwen counterpart at the same cap, so the span the
+        // prepare-time walk sized holds it; checked below all the same.
+        const std::uint64_t cap=stream_scratch_rows;
+        std::uint64_t cursor=span.stream_scratch;
+        auto take=[&](std::uint64_t bytes){const auto at=cursor;cursor+=device_align(bytes);return at;};
+        const auto in_q8=take(cap*hidden_size);
+        const auto in_scales=take(cap*(hidden_size/32+1)*sizeof(float));
+        const auto up_out=take(cap*intermediate*sizeof(float));
+        const auto act_q8=take(cap*intermediate);
+        const auto act_scales=take(cap*(intermediate/32+1)*sizeof(float));
+        const auto down_out=take(cap*hidden_size*sizeof(float));
+        const std::uint64_t routes_cap=cap*top_k;
+        const std::uint64_t padded_cap=routes_cap+static_cast<std::uint64_t>(experts)*
+            (flyweight::v2::moe::kMmqWideBlockSize-1);
+        const std::uint64_t blocks_cap=padded_cap/flyweight::v2::moe::kMmqBlockSize+1;
+        const auto up_ptrs=take(static_cast<std::uint64_t>(experts)*sizeof(std::uint64_t));
+        const auto down_ptrs=take(static_cast<std::uint64_t>(experts)*sizeof(std::uint64_t));
+        const auto block_experts_dev=take(blocks_cap*sizeof(std::int32_t));
+        const auto sorted_dev=take(padded_cap*sizeof(std::int32_t));
+        const auto slot_of_route_dev=take(routes_cap*sizeof(std::int32_t));
+        const auto weights_dev=take(routes_cap*sizeof(float));
+        if(cursor-span.stream_scratch>stream_scratch_span)return false;
+        // Per-expert token counts over the live routes.
+        const int routes=rows*layer_top_k;
+        std::vector<int> tokens_of(static_cast<std::size_t>(layer_experts),0);
+        for(int route=0;route<routes;++route){
+            if(weights_host[route]==0.0f)continue;
+            const int expert=selected_host[route];
+            if(expert<0||expert>=layer_experts)return false;
+            ++tokens_of[expert];
+        }
+        std::vector<StreamGroup> groups;
+        std::vector<std::int32_t> group_of;
+        if(staged.layer==static_cast<std::int64_t>(layer_number)){
+            // The other half of this layer staged already: reuse its experts.
+            groups=staged.groups;
+            group_of=staged.group_of;
+        }else{
+            std::vector<int> order;
+            for(int expert=0;expert<layer_experts;++expert)
+                if(tokens_of[expert])order.push_back(expert);
+            std::sort(order.begin(),order.end(),[&](int a,int b){
+                return tokens_of[a]!=tokens_of[b]?tokens_of[a]>tokens_of[b]:a<b;});
+            group_of.assign(static_cast<std::size_t>(layer_experts),-1);
+            const int floor=std::max(1,static_cast<int>(runtime.prefill_stream_token_floor));
+            std::uint64_t used=0;
+            std::vector<int> picks;
+            for(const int expert:order){
+                if(tokens_of[expert]<floor||used+stride>slice_bytes)break;
+                group_of[expert]=static_cast<std::int32_t>(groups.size());
+                groups.push_back({expert,slice_base+used,0,0});
+                picks.push_back(expert);
+                used+=stride;
+            }
+            if(picks.empty())return false;
+            if(flyweight_gpu_stream_wait_event(runtime.prefetch_stream,consumed)!=0)
+                throw std::runtime_error("native Nemotron H expert stream fence failed");
+            const auto*up_source=tensor_data(*runtime.model,up_tensor);
+            const auto*down_source=tensor_data(*runtime.model,down_tensor);
+            if(layer.expert_dma){
+                for(std::size_t slot=0;slot<picks.size();++slot){
+                    const auto at=slice_base+slot*stride;
+                    if(flyweight_gpu_upload(at,up_source+static_cast<std::uint64_t>(picks[slot])*up_bytes,
+                           up_bytes,runtime.prefetch_stream)!=0||
+                       flyweight_gpu_upload(at+up_bytes,down_source+static_cast<std::uint64_t>(picks[slot])*down_bytes,
+                           down_bytes,runtime.prefetch_stream)!=0)
+                        throw std::runtime_error("native Nemotron H expert stream DMA failed");
+                }
+            }else{
+                if(!stream_mirror)return false;
+                auto&uploads=runtime.stream_mirror_uploads[stream_slice];
+                const int mirror_slot=static_cast<int>(uploads%static_cast<std::uint64_t>(stream_mirror_slots));
+                const auto mirror_event=runtime.stream_mirror_events[stream_slice][mirror_slot];
+                auto*mirror=static_cast<unsigned char*>(stream_mirror)+
+                    static_cast<std::uint64_t>(mirror_slot)*stream_arena_bytes+(slice_base-stream_arena);
+                if(uploads>=static_cast<std::uint64_t>(stream_mirror_slots)&&
+                   flyweight_gpu_event_sync(mirror_event)!=0)
+                    throw std::runtime_error("native Nemotron H expert stream mirror sync failed");
+                const auto count=static_cast<std::int64_t>(picks.size());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic,1) num_threads(qwen_cpu_thread_count(runtime))
+#endif
+                for(std::int64_t task=0;task<count*2;++task){
+                    const auto slot=static_cast<std::uint64_t>(task/2);
+                    const bool down=(task&1)!=0;
+                    std::memcpy(mirror+slot*stride+(down?up_bytes:0),
+                        (down?down_source:up_source)+
+                            static_cast<std::uint64_t>(picks[slot])*(down?down_bytes:up_bytes),
+                        down?down_bytes:up_bytes);
+                }
+                if(flyweight_gpu_upload(slice_base,mirror,used,runtime.prefetch_stream)!=0||
+                   flyweight_gpu_event_record(mirror_event,runtime.prefetch_stream)!=0)
+                    throw std::runtime_error("native Nemotron H expert stream upload failed");
+                ++uploads;
+            }
+            if(flyweight_gpu_event_record(upload_ready,runtime.prefetch_stream)!=0)
+                throw std::runtime_error("native Nemotron H expert stream fence failed");
+            runtime.prefill_streamed_bytes+=static_cast<std::uint64_t>(picks.size())*(up_bytes+down_bytes);
+            staged.layer=static_cast<std::int64_t>(layer_number);
+            staged.groups=groups;
+            staged.group_of=group_of;
+        }
+        if(flyweight_gpu_stream_wait_event(runtime.stream,upload_ready)!=0)
+            throw std::runtime_error("native Nemotron H expert stream fence failed");
+        // Claim the staged experts' routes: the GPU keeps their weights, the
+        // host copy is zeroed so the CPU sweep skips them.
+        std::vector<std::int32_t> route_group(static_cast<std::size_t>(routes),-1);
+        std::vector<float> route_weights(static_cast<std::size_t>(routes),0.0f);
+        bool any=false;
+        for(int route=0;route<routes;++route){
+            if(weights_host[route]==0.0f)continue;
+            const int group=group_of[selected_host[route]];
+            if(group<0)continue;
+            route_group[route]=group;
+            route_weights[route]=weights_host[route];
+            weights_host[route]=0.0f;
+            any=true;
+        }
+        if(!any){
+            if(flyweight_gpu_event_record(consumed,runtime.stream)!=0)
+                throw std::runtime_error("native Nemotron H expert stream fence failed");
+            return false;
+        }
+        flyweight::v2::moe::AlignedRoutes aligned;
+        flyweight::v2::moe::align_blocks_mixed(
+            route_group.data(),route_weights.data(),routes,static_cast<int>(groups.size()),
+            flyweight::v2::moe::kMmqBlockSize,flyweight::v2::moe::kMmqWideBlockSize,
+            wide_ok?flyweight::v2::moe::kMmqWideMinRoutes:0,aligned);
+        const int blocks=static_cast<int>(aligned.block_experts.size());
+        std::vector<std::int32_t> slot_of_route(static_cast<std::size_t>(routes),-1);
+        for(std::size_t slot=0;slot<aligned.sorted_routes.size();++slot)
+            if(aligned.sorted_routes[slot]>=0)
+                slot_of_route[static_cast<std::size_t>(aligned.sorted_routes[slot])]=
+                    static_cast<std::int32_t>(slot);
+        std::vector<std::uint64_t> up_table,down_table;
+        for(const auto&group:groups){
+            up_table.push_back(group.matrix);
+            down_table.push_back(group.matrix+up_bytes);
+        }
+        if(flyweight_gpu_upload(up_ptrs,up_table.data(),up_table.size()*sizeof(std::uint64_t),runtime.stream)!=0||
+           flyweight_gpu_upload(down_ptrs,down_table.data(),down_table.size()*sizeof(std::uint64_t),runtime.stream)!=0||
+           flyweight_gpu_upload(block_experts_dev,aligned.block_experts.data(),
+               aligned.block_experts.size()*sizeof(std::int32_t),runtime.stream)!=0||
+           flyweight_gpu_upload(sorted_dev,aligned.sorted_routes.data(),
+               aligned.sorted_routes.size()*sizeof(std::int32_t),runtime.stream)!=0||
+           flyweight_gpu_upload(slot_of_route_dev,slot_of_route.data(),
+               slot_of_route.size()*sizeof(std::int32_t),runtime.stream)!=0||
+           flyweight_gpu_upload(weights_dev,route_weights.data(),
+               route_weights.size()*sizeof(float),runtime.stream)!=0)
+            throw std::runtime_error("native Nemotron H routed table upload failed");
+        auto quantize=[&](std::uint64_t input,std::uint64_t q8,std::uint64_t scales,int width,int count){
+            int scale_stride=(width/32)*2;
+            void*args[]={&input,&q8,&scales,&width,&scale_stride};
+            launch("quantize_q8_blocks_rows",(width+255)/256,static_cast<std::uint32_t>(count),256,args);
+        };
+        const std::uint64_t expert_input=layer.moe_latent?fourth:normalized;
+        quantize(expert_input,in_q8,in_scales,expert_in,rows);
+        if(flyweight_gpu_memset(second,0,static_cast<std::uint64_t>(rows)*expert_in*sizeof(float),
+               runtime.stream)!=0)
+            throw std::runtime_error("native Nemotron H routed output reset failed");
+        int in_stride=(expert_in/32)*2,ff_stride=(layer_ff/32)*2;
+        int token_major=layer_top_k,slot_major=0;
+        for(int pass=0;pass<2;++pass){
+            const bool wide=pass==0;
+            const int pass_begin=wide?0:aligned.wide_blocks;
+            const int pass_end=wide?aligned.wide_blocks:blocks;
+            const int pass_slots=wide?0:aligned.wide_slots;
+            const int block_size=wide?flyweight::v2::moe::kMmqWideBlockSize
+                                     :flyweight::v2::moe::kMmqBlockSize;
+            const std::string suffix=wide?"_w":"";
+            const int tile_blocks=std::max(1,static_cast<int>(cap)/block_size);
+            for(int begin=pass_begin;begin<pass_end;begin+=tile_blocks){
+                const int count=std::min(tile_blocks,pass_end-begin);
+                int slots=count*block_size;
+                int slot_begin=pass_slots+(begin-pass_begin)*block_size;
+                std::uint64_t tile_experts=block_experts_dev+
+                    static_cast<std::uint64_t>(begin)*sizeof(std::int32_t);
+                std::uint64_t tile_sorted=sorted_dev+
+                    static_cast<std::uint64_t>(slot_begin)*sizeof(std::int32_t);
+                int tile_count=count;
+                auto routed=[&](const std::string&name,bool is_min,std::uint64_t table,
+                                std::uint64_t input,std::uint64_t scales,std::uint64_t output,
+                                int in_size,int out_size,int*token_map,int*scale_stride){
+                    std::uint64_t no_scales=0;
+                    void*args[]={&table,&tile_experts,&tile_sorted,&input,&scales,&output,
+                                 &in_size,&out_size,token_map,scale_stride,&tile_count,&no_scales};
+                    const bool min_shape=is_min&&!wide;
+                    const std::uint32_t row_tile=min_shape?64u:128u;
+                    launch((name+suffix).c_str(),
+                           (static_cast<std::uint32_t>(out_size)+row_tile-1)/row_tile,
+                           static_cast<std::uint32_t>(count),min_shape?512u:256u,args);
+                };
+                routed(up_kernel,routed_is_min(up_type),up_ptrs,in_q8,in_scales,up_out,
+                       expert_in,layer_ff,&token_major,&in_stride);
+                int elements=slots*layer_ff;
+                std::uint64_t relu_in=up_out,relu_out=up_out;
+                void*relu_args[]={&relu_in,&relu_out,&elements};
+                launch("nemotron_relu2_mul",(static_cast<std::uint32_t>(elements)+255)/256,1,256,relu_args);
+                quantize(up_out,act_q8,act_scales,layer_ff,slots);
+                routed(down_kernel,routed_is_min(down_type),down_ptrs,act_q8,act_scales,down_out,
+                       layer_ff,expert_in,&slot_major,&ff_stride);
+                int width=expert_in,tile_rows=rows,k=layer_top_k;
+                std::uint64_t fold_source=down_out,fold_map=slot_of_route_dev,
+                    fold_weights=weights_dev,fold_target=second;
+                void*fold_args[]={&fold_source,&fold_map,&fold_weights,&fold_target,
+                                  &width,&tile_rows,&k,&slot_begin,&slots};
+                launch("qwen_slot_accumulate_rows",(static_cast<std::uint32_t>(width)+255)/256,
+                       static_cast<std::uint32_t>(rows),256,fold_args);
+            }
+        }
+        if(flyweight_gpu_event_record(consumed,runtime.stream)!=0)
+            throw std::runtime_error("native Nemotron H expert stream fence failed");
+        // The table uploads above are asynchronous from pageable vectors; the
+        // driver copies pageable memory before returning, so the vectors may
+        // go out of scope here.
+        return true;
+    };
     auto cpu_phase=[&](RowsSpan&span,std::uint32_t layer_number){
         install_span(span);
         const QwenRouteEpoch route_epoch(runtime);
@@ -3415,13 +3694,20 @@ void qwen_forward_rows(
                         static_cast<std::uint32_t>(selected_host[route]));
             }
         if(nemotron_cpu_layer){
+            // Prefill expert streaming for Nemotron H: the densest routed
+            // experts of this span go to the card (up + down, two roles) and
+            // run through the routed block-table MMQ -- up, relu², requantize,
+            // down, weighted slot sum into `second` -- while the CPU sweeps
+            // the routes left over. The claimed routes are zeroed on the host
+            // so nemotron_cpu_moe_rows skips them; the combine adds the two.
+            const bool streamed=nemotron_stream_span(span,layer,layer_number);
             const auto cpu_expert_started=std::chrono::steady_clock::now();
             nemotron_cpu_moe_rows(runtime,layer,rows,selected_host,weights_host,
                 input_host,activated_host,down_host,output_host);
             runtime.prefill_expert_nanoseconds+=
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now()-cpu_expert_started).count();
-            span.gpu_experts=false;
+            span.gpu_experts=streamed;
             span.cpu_ran=true;
             span.latent_layer=layer.moe_latent?&layer:nullptr;
             return;

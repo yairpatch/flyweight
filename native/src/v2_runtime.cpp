@@ -5713,6 +5713,7 @@ std::string qwen_grouped_expert_kernel(std::uint32_t type, const char* suffix) {
 std::string qwen_routed_mmq_kernel(std::uint32_t type, int in_size) {
     const char* family = nullptr;
     switch (type) {
+        case 6: family = "q50"; break;
         case 8: family = "q80"; break;
         case 10: family = "q2k"; break;
         case 11: family = "q3k"; break;
@@ -5733,7 +5734,7 @@ std::string qwen_routed_mmq_kernel(std::uint32_t type, int in_size) {
         default: break;
     }
     if (!family) return {};
-    const int unit = (type == 8 || type == 20) ? 32 : (type == 40 || type == 42) ? 64 : 256;
+    const int unit = (type == 6 || type == 8 || type == 20) ? 32 : (type == 40 || type == 42) ? 64 : 256;
     return in_size % unit == 0 ? std::string(family) + "_q8_mmq_routed"
                                : std::string();
 }
@@ -23688,10 +23689,10 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             return (routed_env?routed_env[0]=='1':runtime->options.routed_moe!=0)&&
                 qwen_routed_mmq_available(*runtime);
         }();
-        if(runtime->nemotron)
-            stream_request=0;
-        else if(stream_auto)
-            stream_request=routed_stream?256:48;
+        // Nemotron H streams through the routed MMQ alone (its own path in
+        // the rows forward), so it takes the routed budget.
+        if(stream_auto)
+            stream_request=(routed_stream||runtime->nemotron)?256:48;
         // Pinned→device bandwidth probe (ExLlama EXL3_MOE_STREAM_T pattern):
         // scale the auto MiB budget with sqrt(bw/25) and raise the per-expert
         // token floor when the link is slow. Explicit MiB is left alone; the
@@ -23708,8 +23709,9 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 runtime->prefill_stream_pcie_gbs=static_cast<float>(bw);
                 if(stream_auto){
                     const double scale=std::sqrt(bw/25.0);
-                    const std::int64_t lo=routed_stream?48:32;
-                    const std::int64_t hi=routed_stream?384:96;
+                    const bool routed_budget=routed_stream||runtime->nemotron;
+                    const std::int64_t lo=routed_budget?48:32;
+                    const std::int64_t hi=routed_budget?384:96;
                     stream_request=std::clamp<std::int64_t>(
                         static_cast<std::int64_t>(std::lround(
                             static_cast<double>(stream_request)*scale)),
