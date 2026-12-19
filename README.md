@@ -685,9 +685,14 @@ when serving.
   relu² experts yet), so `--expert-mode auto` keeps them there and `resident`
   is refused; its `--parallel` slots decode one after another.
 - Mistral 5 ignores `--expert-mode`, `-ngl` and `--cache-dir`;
-  `--gpu-cache-mib` sizes its expert cache. Its KV cache is `f16` or `q8_0`:
-  `turbo3` and `turbo4` become `q8_0`, with a notice. Its `--parallel` slots
-  decode one after another.
+  `--gpu-cache-mib` sizes its expert cache. Its KV cache takes every
+  `--cache-type` on the GPU (on the CPU it stays `f32`); with `turbo3` or
+  `turbo4` keys, the sparse-attention index keys are kept in `q8_0`, and
+  `auto` stops at `q8_0`. Its cache is small (8 attention layers of one 256-wide
+  key and value head, 10 KB a position in f16) and attention reads only the best
+  2,048 positions, so a smaller type buys context length, not speed: `q8_0`
+  and `turbo4` decode a little slower than `f16`. Its `--parallel` slots decode
+  one after another.
 - Text is not NFC-normalized before tokenizing, so a decomposed accent can
   tokenize differently from the reference tokenizer.
 - Special-token spellings inside message content (`<|im_start|>`,

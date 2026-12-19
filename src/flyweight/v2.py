@@ -2063,7 +2063,7 @@ class _Mistral5Stats(ctypes.Structure):
     ]
 
 
-MISTRAL5_CACHE_TYPES = ("f16", "q8_0")
+MISTRAL5_CACHE_TYPES = ("f32", "f16", "bf16", "q8_0", "turbo3", "turbo4")
 
 
 def is_mistral5_folder(path: "str | Path | None") -> bool:
@@ -2102,24 +2102,16 @@ def open_mistral5_vision(
 
 def mistral5_cache_types(
     cache_type_k: str | None, cache_type_v: str | None, capacity: int
-) -> tuple[str, str, str]:
+) -> tuple[str, str]:
     """The attention cache types Mistral 5 gives a --cache-type-k/v pair.
 
-    It stores f16 and q8_0. Another type becomes the nearest of the two, and the
-    third value says so, for the user. ``auto`` leaves f16 above 32K tokens, as
-    it does for the other models.
+    ``auto`` leaves f16 for q8_0 above 32K tokens, as it does for the other
+    models; every other type is stored as asked.
     """
-    nearest = {
-        "f32": "f16", "bf16": "f16", "turbo3": "q8_0", "turbo4": "q8_0",
-        "auto": "q8_0" if capacity > 32768 else "f16",
-    }
-    asked = (cache_type_k or "f16", cache_type_v or "f16")
-    key, value = (nearest.get(name, name) for name in asked)
-    replaced = [f"{name} -> {used}" for name, used in dict(zip(asked, (key, value))).items()
-                if name != used and name != "auto"]
-    note = ("Mistral 5 keeps its attention cache in f16 or q8_0: "
-            + ", ".join(replaced)) if replaced else ""
-    return key, value, note
+    auto = "q8_0" if capacity > 32768 else "f16"
+    key, value = (auto if name == "auto" else name
+                  for name in (cache_type_k or "f16", cache_type_v or "f16"))
+    return key, value
 
 
 class Mistral5Runtime:

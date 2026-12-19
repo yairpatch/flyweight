@@ -32,9 +32,17 @@ public:
             return nullptr;
         reason = unsupported(weights);
         if (!reason.empty()) return nullptr;
-        for (const auto type : {options.cache_type_k, options.cache_type_v})
-            if (type != kCacheF16 && type != kCacheQ8)
-                throw std::runtime_error("mistral5 keeps its attention cache in f16 or q8_0 only");
+        for (const auto type : {options.cache_type_k, options.cache_type_v}) {
+            if (type < kCacheF32 || type > kCacheTurbo4)
+                throw std::runtime_error("mistral5 keeps its attention cache in f32, f16, bf16, "
+                                         "q8_0, turbo3 or turbo4");
+            // A turbo row rotates whole heads (TURBO_MAX_DIM in the Qwen corpus).
+            const auto dim = weights.geometry.head_dim;
+            if (type >= kCacheTurbo3 && (dim < 32 || dim > 512 || (dim & (dim - 1)) != 0))
+                throw std::runtime_error("a turbo3/turbo4 attention cache needs a head size that "
+                                         "is a power of two from 32 to 512, not " +
+                                         std::to_string(dim));
+        }
         if (!flyweight_gpu_available() || flyweight_gpu_init(options.device) != 0) {
             reason = "no usable GPU";
             return nullptr;
@@ -74,6 +82,22 @@ public:
 
     void run(std::uint32_t slot, const std::uint32_t* tokens, int count, float* logits,
              const Embedded& embedded = {}) {
+        if (lend_max_ && count > base_chunk_) {
+            const int rows = std::min(lend_max_, (count + kMicro - 1) / kMicro * kMicro);
+            lend(rows);
+            struct GiveBack {
+                DeviceForward& self;
+                ~GiveBack() {
+                    try { self.give_back(); } catch (...) {}
+                }
+            } give_back_after{*this};
+            for (int at = 0; at < count; at += rows) {
+                const int take = std::min(rows, count - at);
+                forward(sequences_[slot], tokens + at, take, at + take == count ? logits : nullptr,
+                        embedded, static_cast<std::uint32_t>(at));
+            }
+            return;
+        }
         for (int at = 0; at < count; at += chunk_) {
             const int take = std::min(chunk_, count - at);
             forward(sequences_[slot], tokens + at, take, at + take == count ? logits : nullptr,
@@ -122,7 +146,7 @@ public:
             out.image_max_tokens = vision_->max_tokens();
             out.vision_bytes = vision_->bytes();
         }
-        out.chunk_tokens = static_cast<std::uint32_t>(chunk_);
+        out.chunk_tokens = static_cast<std::uint32_t>(lend_max_ ? lend_max_ : chunk_);
         out.expert_slots = cache_slots_;
         out.expert_total = static_cast<std::uint32_t>(slot_of_.size());
         out.dense_bytes = dense_bytes_;
@@ -176,8 +200,15 @@ private:
 
     const Weights& w_;
     const std::uint32_t capacity_;
-    const bool key_q8_, value_q8_;         // the attention cache: Q8_0 or half floats
+    // The attention cache's types, as cache type codes; the index keys are
+    // stored as the keys are, or as Q8_0 beside turbo keys.
+    const std::int32_t key_type_, value_type_, index_type_;
     int chunk_ = 0, micro_ = 0, query_rows_ = 0;
+    // Lending: the chunk buffers live in base_region_ for base_chunk_ rows;
+    // a longer read carves them for up to lend_max_ rows out of the expert
+    // arena's last lent_slots_ slots instead, and gives them back after.
+    int base_chunk_ = 0, lend_max_ = 0, lent_slots_ = 0;
+    std::uint64_t base_region_ = 0;
     int max_inputs_ = 0, raw_width_ = 0;
     bool tensor_cores_ = false, vision_tensor_cores_ = false;
     std::uint64_t stream_ = 0, copy_stream_ = 0, routed_event_ = 0;
@@ -202,6 +233,15 @@ private:
     std::uint64_t lanes_ = 0;                                    // T
     std::uint64_t input_ = 0, update_ = 0, second_ = 0;          // M x hidden
     std::uint64_t raw_ = 0, convolved_ = 0, mixed_ = 0, hidden_ = 0;   // M
+    // The chunked delta product (see mistral5_delta_expand): M x updates
+    // steps in the WY kernels' layout, their intermediates, and a padded
+    // state. wy_constants_ holds Qwen's per-head decay factor and bias, -1
+    // and 0. Off (wy_ false) the sequential kernel walks the tokens.
+    bool wy_ = false, attention_mma_ = false;
+    int wy_min_rows_ = 32;
+    std::uint64_t wy_rows_ = 0, wy_beta_logits_ = 0, wy_decay_logits_ = 0, wy_attn_ = 0, wy_pmat_ = 0;
+    std::uint64_t wy_gcum_ = 0, wy_beta_ = 0, wy_qinv_ = 0, wy_kinv_ = 0, wy_w_ = 0, wy_u_ = 0;
+    std::uint64_t wy_core_ = 0, wy_state_ = 0, wy_constants_ = 0;
     std::uint64_t q8_ = 0, q8_scales_ = 0;                       // M
     std::uint64_t index_queries_ = 0, scores_ = 0, selected_ = 0, attention_logits_ = 0;
     std::uint64_t attention_parts_ = 0;                          // kValueSplits x one row's heads
@@ -226,6 +266,11 @@ private:
 
     // Routed experts.
     bool device_experts_ = false, expert_mmq_ = false;
+    // q80_q8_gemm for the Q8_0 products of chunks; FLYWEIGHT_MISTRAL5_Q80_GEMM=0
+    // keeps q80_q8_mmq. Its dynamic shared memory: two stages of a 128-row
+    // weight window, 128 activation rows and their scales.
+    bool q80_gemm_ = false;
+    static constexpr std::uint32_t kQ80GemmShared = 2u * (128u * 144u + 128u * 144u + 128u * 8u);
     int batch_routes_ = 0, host_routes_ = 16;
     std::uint64_t arena_ = 0, slot_bytes_ = 0, down_offset_ = 0;
     std::uint32_t cache_slots_ = 0;
@@ -242,15 +287,33 @@ private:
     std::vector<int> route_count_, route_order_;
     std::vector<Work> resident_work_, stream_work_, host_work_;
     std::uint64_t hits_ = 0, misses_ = 0, uploads_ = 0;
+    // FLYWEIGHT_MISTRAL5_TIMING=1: where the host spends a forward of 32 rows or
+    // more, on stderr. Seconds waiting for routes, staging experts, waiting for
+    // ring entries, computing experts, and the whole forward.
+    struct Timing {
+        bool on = false;
+        double routes = 0, stage = 0, ring = 0, host = 0;
+        std::uint64_t uploads = 0;
+    } timing_;
+    static double now() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     std::unique_ptr<VisionTower> vision_;
 
-    static constexpr std::int32_t kCacheF16 = 1, kCacheQ8 = 3;   // as in flyweight_v2.h
+    // As in flyweight_v2.h.
+    static constexpr std::int32_t kCacheF32 = 0, kCacheF16 = 1, kCacheBF16 = 2, kCacheQ8 = 3,
+                                  kCacheTurbo3 = 4, kCacheTurbo4 = 5;
     static constexpr int kMicro = 512;
+    static constexpr std::uint32_t kMaxChunk = 16384;
     // The most pieces a few query rows' attention values are split into.
     static constexpr int kValueSplits = 32;
     static constexpr int kRing = 32, kRingBatch = 8;
     // Route slots per tile of the tensor-core expert kernel (MISTRAL5_MMQ_SLOTS).
     static constexpr int kMmqSlots = 32;
+    // A launch's tiles may be wider (mistral5_expert_mmq64, _mmq128): more
+    // routes per read of an expert's weights. 0 picks by the routes per
+    // expert; FLYWEIGHT_MISTRAL5_MMQ_SLOTS=32, 64 or 128 fixes it.
+    int mmq_width_ = 0;
     // Tokens after which an expert's past use counts half.
     static constexpr double kHalfLife = 1024.0;
     // Copying an expert over costs about as much host memory traffic as
@@ -260,8 +323,15 @@ private:
 
     DeviceForward(const Weights& weights, const FlyweightV2Mistral5Options& options,
                   std::uint32_t capacity)
-        : w_(weights), capacity_(capacity), key_q8_(options.cache_type_k == kCacheQ8),
-          value_q8_(options.cache_type_v == kCacheQ8) {}
+        : w_(weights), capacity_(capacity), key_type_(options.cache_type_k),
+          value_type_(options.cache_type_v),
+          index_type_(options.cache_type_k >= kCacheTurbo3 ? kCacheQ8 : options.cache_type_k) {}
+
+    static const char* type_name(std::int32_t type) {
+        static const char* const names[] = {"f32", "f16", "bf16", "q8_0", "turbo3", "turbo4"};
+        return names[type];
+    }
+    static bool turbo(std::int32_t type) { return type >= kCacheTurbo3; }
 
     static void check(int status, const char* what) {
         if (status != 0)
@@ -436,11 +506,15 @@ private:
         for (const char* name : {
                  "mistral5_lane_init", "mistral5_lane_read", "mistral5_lane_write",
                  "mistral5_activate", "mistral5_layer_norm", "mistral5_delta_convolve",
-                 "mistral5_delta_chunk",
-                 "mistral5_attention_append", "mistral5_index_scores", "mistral5_index_select",
+                 "mistral5_delta_chunk", "mistral5_delta_expand", "mistral5_delta_state_copy",
+                 "mistral5_delta_finish", "mistral5_delta_history", "qwen_delta_wy_scores",
+                 "qwen_delta_wy_solve", "qwen_delta_state_pass",
+                 "mistral5_attention_append", "mistral5_rotate_heads", "mistral5_index_scores", "mistral5_index_select",
                  "mistral5_attention_scores", "mistral5_attention_values", "mistral5_route",
                  "mistral5_expert_rows", "mistral5_expert_tile", "mistral5_expert_combine",
                  "mistral5_q8_matvec", "mistral5_attention_reduce", "mistral5_expert_mmq",
+                 "mistral5_expert_mmq64", "mistral5_expert_mmq128", "mistral5_attention_mma",
+                 "mistral5_attention_merge",
                  "mistral5_activate_q8",
                  "f32_matmul_tiled64", "bf16_matmul_tiled64", "qwen_f16_matmul_rows",
                  "q8_matmul_tiled", "quantize_q8_blocks_rows"})
@@ -449,12 +523,18 @@ private:
     }
 
     // One position of an attention cache.
-    static std::uint64_t cache_row(std::uint64_t size, bool q8) {
-        return q8 ? (size + 31) / 32 * 34 : size * 2;
+    static std::uint64_t cache_row(std::uint64_t size, std::int32_t type) {
+        switch (type) {
+        case kCacheF32: return size * 4;
+        case kCacheQ8: return (size + 31) / 32 * 34;
+        case kCacheTurbo3: return size / 32 * 14;    // whole heads of a multiple of 32
+        case kCacheTurbo4: return size / 32 * 18;
+        default: return size * 2;
+        }
     }
-    std::uint64_t key_row() const { return cache_row(w_.geometry.kv_size(), key_q8_); }
-    std::uint64_t value_row() const { return cache_row(w_.geometry.kv_size(), value_q8_); }
-    std::uint64_t index_row() const { return cache_row(w_.geometry.index_dim, key_q8_); }
+    std::uint64_t key_row() const { return cache_row(w_.geometry.kv_size(), key_type_); }
+    std::uint64_t value_row() const { return cache_row(w_.geometry.kv_size(), value_type_); }
+    std::uint64_t index_row() const { return cache_row(w_.geometry.index_dim, index_type_); }
 
     std::uint64_t state_bytes(std::uint64_t position) const {
         std::uint64_t total = 8 + recurrent_bytes_;
@@ -484,15 +564,18 @@ private:
 
     // The scratch a chunk of `chunk` tokens needs. Assigns the pointers when
     // `commit` is set; only adds the sizes up otherwise.
-    std::uint64_t workspace(int chunk, bool commit) {
+    // The device buffers of a chunk of `chunk` rows: their size, and with
+    // `commit` their addresses, each allocated, or carved in order from
+    // `carve` (which re-carving with the same chunk reproduces exactly).
+    std::uint64_t workspace(int chunk, bool commit, std::uint64_t carve = 0) {
         const auto& g = w_.geometry;
         const auto& d = g.delta;
         const std::uint64_t T = chunk, M = std::min(chunk, kMicro), n = g.hidden, F = sizeof(float);
         std::uint64_t total = 0;
         const auto take = [&](std::uint64_t& pointer, std::uint64_t bytes) {
             bytes = align(std::max<std::uint64_t>(bytes, 256));
+            if (commit) pointer = carve ? carve + total : alloc(bytes);
             total += bytes;
-            if (commit) pointer = alloc(bytes);
         };
         std::uint64_t raw = 0, convolved = 0, mixed = 0, wide = 0, inputs = n, experts = 0, used = 0, latent = 0, hidden = 0;
         bool attends = false;
@@ -523,6 +606,16 @@ private:
         take(raw_, M * raw * F);
         take(convolved_, M * convolved * F);
         take(mixed_, M * mixed * F);
+        if (wy_) {
+            const std::uint64_t R = M * d.updates, H = d.heads, chunks = (R + 63) / 64;
+            take(wy_rows_, R * 3 * H * 128 * F);
+            for (auto* pointer : {&wy_beta_logits_, &wy_decay_logits_, &wy_gcum_, &wy_beta_, &wy_qinv_, &wy_kinv_})
+                take(*pointer, R * H * F);
+            take(wy_attn_, chunks * H * 64 * 64 * F);
+            take(wy_pmat_, chunks * H * 64 * 64 * F);
+            for (auto* pointer : {&wy_w_, &wy_u_, &wy_core_}) take(*pointer, R * H * 128 * F);
+            take(wy_state_, H * 128 * 128 * F);
+        }
         take(hidden_, M * wide * F);
         take(q8_, M * inputs);
         take(q8_scales_, M * (inputs / 32 + 2) * F);
@@ -570,18 +663,166 @@ private:
             max_inputs_ = static_cast<int>(inputs);
             batch_routes_ = batch;
             table_bytes_ = tables;
-            stage_embedding_ = alloc_host<float>(T * n);
-            stage_logits_ = alloc_host<float>(g.vocab);
-            if (experts) {
-                stage_ids_ = alloc_host<std::int32_t>(T * used);
-                stage_weights_ = alloc_host<float>(T * used);
-                stage_latents_ = alloc_host<float>(T * latent);
-                stage_sums_ = alloc_host<float>(T * latent);
-                stage_mask_ = alloc_host<std::uint8_t>(T * used);
-                stage_tables_ = alloc_host<std::uint8_t>(tables);
-            }
         }
         return total;
+    }
+
+    // The pinned host side of the widest chunk this runtime reads.
+    void stage_host(int chunk) {
+        const auto& g = w_.geometry;
+        const std::uint64_t T = chunk, n = g.hidden;
+        std::uint64_t experts = 0, used = 0, latent = 0;
+        for (const auto& block : w_.blocks) {
+            if (block.layout.feed != Feed::experts) continue;
+            experts = std::max<std::uint64_t>(experts, block.experts.count);
+            used = std::max<std::uint64_t>(used, block.experts.used);
+            latent = std::max<std::uint64_t>(latent, block.experts.latent);
+        }
+        stage_embedding_ = alloc_host<float>(T * n);
+        stage_logits_ = alloc_host<float>(g.vocab);
+        if (experts) {
+            stage_ids_ = alloc_host<std::int32_t>(T * used);
+            stage_weights_ = alloc_host<float>(T * used);
+            stage_latents_ = alloc_host<float>(T * latent);
+            stage_sums_ = alloc_host<float>(T * latent);
+            stage_mask_ = alloc_host<std::uint8_t>(T * used);
+            stage_tables_ = alloc_host<std::uint8_t>(T * used * 32 + (experts + 64) * 1024);
+        }
+    }
+
+    // --- Lending ------------------------------------------------------------------
+
+    // Carve a chunk of `rows` rows out of the arena's last slots. Whatever
+    // occupies them moves out first: a ring entry to another slot, a cached
+    // expert over the weakest one elsewhere when it scores higher (else it
+    // goes), so the cache loses its least used experts.
+    void lend(int rows) {
+        const std::uint64_t bytes = workspace(rows, false);
+        const int total = static_cast<int>(cache_slots_) + kRing;
+        const int count = static_cast<int>((bytes + slot_bytes_ - 1) / slot_bytes_);
+        const int first = total - count;
+        // Nothing queued may still read or write a slot that moves.
+        for (const auto stream : {stream_, copy_stream_, expert_stream_})
+            check(flyweight_gpu_stream_sync(stream), "finish before lending");
+        std::fill(pending_.begin(), pending_.end(), 0);
+        std::vector<int> spare;
+        for (const int slot : free_slots_)
+            if (slot < first) spare.push_back(slot);
+        std::vector<int> outside;   // residents outside, weakest last
+        for (const int key : resident_)
+            if (slot_of_[key] < first) outside.push_back(key);
+        std::sort(outside.begin(), outside.end(),
+                  [&](int a, int b) { return score_[a] > score_[b]; });
+        const auto evict = [&](int key) {
+            slot_of_[key] = -1;
+            const int at = resident_at_[key];
+            resident_[at] = resident_.back();
+            resident_at_[resident_[at]] = at;
+            resident_.pop_back();
+            resident_at_[key] = -1;
+        };
+        // A slot outside for something that has to leave: a spare one, or the
+        // weakest resident's when `score` beats it (a ring entry always does).
+        const auto room = [&](double score) {
+            if (!spare.empty()) {
+                const int slot = spare.back();
+                spare.pop_back();
+                return slot;
+            }
+            if (outside.empty() || score_[outside.back()] >= score) return -1;
+            const int key = outside.back();
+            outside.pop_back();
+            const int slot = slot_of_[key];
+            evict(key);
+            return slot;
+        };
+        for (auto& entry : ring_) {
+            if (entry.slot < first) continue;
+            entry.slot = room(std::numeric_limits<double>::infinity());
+            if (entry.slot < 0) throw std::runtime_error("mistral5 cannot lend the expert ring's slots");
+        }
+        std::vector<int> inside;    // residents inside, strongest first
+        for (const int key : resident_)
+            if (slot_of_[key] >= first) inside.push_back(key);
+        std::sort(inside.begin(), inside.end(), [&](int a, int b) { return score_[a] > score_[b]; });
+        for (const int key : inside) {
+            const int slot = room(score_[key]);
+            if (slot < 0) {
+                evict(key);
+                continue;
+            }
+            check(flyweight_gpu_copy_device(arena_ + static_cast<std::uint64_t>(slot) * slot_bytes_,
+                                            arena_ + static_cast<std::uint64_t>(slot_of_[key]) * slot_bytes_,
+                                            slot_bytes_, stream_), "move an expert");
+            slot_of_[key] = slot;
+        }
+        free_slots_ = std::move(spare);
+        lent_slots_ = count;
+        workspace(rows, true, arena_ + static_cast<std::uint64_t>(first) * slot_bytes_);
+    }
+
+    // The lent slots back to the cache and the chunk buffers back to
+    // base_region_, then the slots filled.
+    void give_back() {
+        if (!lent_slots_) return;
+        for (const auto stream : {stream_, copy_stream_, expert_stream_})
+            check(flyweight_gpu_stream_sync(stream), "finish before giving back");
+        const int total = static_cast<int>(cache_slots_) + kRing;
+        for (int slot = total - lent_slots_; slot < total; ++slot) free_slots_.push_back(slot);
+        lent_slots_ = 0;
+        workspace(base_chunk_, true, base_region_);
+        refill();
+    }
+    // Fill the free slots with the best scored experts not cached. Left
+    // empty, they would be filled by decoding instead, an upload in the way
+    // of each token that misses.
+    void refill() {
+        std::vector<int> keys;
+        for (int key = 0; key < static_cast<int>(slot_of_.size()); ++key)
+            if (slot_of_[key] < 0 && score_[key] > 0) keys.push_back(key);
+        const auto stronger = [&](int a, int b) { return score_[a] > score_[b]; };
+        if (keys.size() > free_slots_.size()) {
+            std::nth_element(keys.begin(), keys.begin() + free_slots_.size(), keys.end(), stronger);
+            keys.resize(free_slots_.size());
+        }
+        std::sort(keys.begin(), keys.end(), stronger);
+        const double mark = timing_.on ? now() : 0.0;
+        const int experts = static_cast<int>(expert_layers_[0]->count);
+        constexpr int kParts = 8;
+        RingEntry* entries[kRing];
+        for (std::size_t next = 0; next < keys.size(); next += kRing) {
+            const int count = static_cast<int>(std::min<std::size_t>(kRing, keys.size() - next));
+            const int* batch = keys.data() + next;
+            for (int i = 0; i < count; ++i) {
+                entries[i] = &ring_[ring_next_];
+                ring_next_ = (ring_next_ + 1) % ring_.size();
+                if (entries[i]->upload_recorded)
+                    check(flyweight_gpu_event_sync(entries[i]->uploaded), "wait for staging");
+            }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(matvec_threads())
+#endif
+            for (int task = 0; task < count * kParts; ++task)
+                stage_expert(*expert_layers_[batch[task / kParts] / experts], batch[task / kParts] % experts,
+                             entries[task / kParts]->stage, task % kParts, kParts);
+            for (int i = 0; i < count; ++i) {
+                auto& entry = *entries[i];
+                const int key = batch[i], slot = free_slots_.back();
+                free_slots_.pop_back();
+                check(flyweight_gpu_upload(arena_ + static_cast<std::uint64_t>(slot) * slot_bytes_,
+                                           entry.stage, slot_bytes_, copy_stream_), "upload an expert");
+                check(flyweight_gpu_event_record(entry.uploaded, copy_stream_), "record event");
+                entry.upload_recorded = true;
+                pending_[slot] = entry.uploaded;
+                slot_of_[key] = slot;
+                resident_at_[key] = static_cast<int>(resident_.size());
+                resident_.push_back(key);
+            }
+        }
+        uploads_ += keys.size();
+        if (timing_.on)
+            std::fprintf(stderr, "[flyweight] mistral5: refilled %zu experts in %.3f s (staging)\n",
+                         keys.size(), now() - mark);
     }
 
     void prepare(const FlyweightV2Mistral5Options& options, std::uint32_t slots) {
@@ -602,11 +843,22 @@ private:
         tensor_cores_ = !flyweight_backend_is_cpu() &&
             info.compute_major * 10 + info.compute_minor >= 80 &&
             flyweight_gpu_kernel_available("q80_q8_mmq");
+        if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_TIMING"))
+            timing_.on = setting[0] == '1';
         if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_HOST_ROUTES"))
             host_routes_ = std::max(0, std::atoi(setting));
         // FLYWEIGHT_MISTRAL5_EXPERT_MMQ=0 keeps batched experts on the float kernel.
         const char* mmq_setting = std::getenv("FLYWEIGHT_MISTRAL5_EXPERT_MMQ");
         expert_mmq_ = tensor_cores_ && !(mmq_setting && mmq_setting[0] == '0');
+        const char* attention_setting = std::getenv("FLYWEIGHT_MISTRAL5_ATTENTION_MMA");
+        attention_mma_ = tensor_cores_ && !(attention_setting && attention_setting[0] == '0');
+        if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_MMQ_SLOTS")) {
+            const int slots = std::atoi(setting);
+            if (slots == 32 || slots == 64 || slots == 128) mmq_width_ = slots;
+        }
+        const char* gemm_setting = std::getenv("FLYWEIGHT_MISTRAL5_Q80_GEMM");
+        q80_gemm_ = tensor_cores_ && !(gemm_setting && gemm_setting[0] == '0') &&
+            flyweight_gpu_kernel_available("q80_q8_gemm");
 
         blocks_.resize(w_.blocks.size());
         for (const auto& block : w_.blocks)
@@ -658,8 +910,23 @@ private:
                                                options.image_max_tokens, vision_tensor_cores_);
         const std::uint64_t fixed = dense + sequence_bytes_ + ring + margin + vision;
         // A chunk of any size needs most of the experts, so a prompt is faster
-        // the fewer chunks it takes.
-        int chunk = options.chunk_tokens ? static_cast<int>(std::min(options.chunk_tokens, 8192u)) : 8192;
+        // the fewer chunks it takes. Unless a chunk size is given (or
+        // FLYWEIGHT_MISTRAL5_LEND=0), only a micro-batch's buffers stay: a
+        // longer read borrows its chunk from the expert cache (lend()).
+        // FLYWEIGHT_MISTRAL5_DELTA_WY=0 keeps the sequential delta kernel;
+        // a number sets the fewest rows the chunked form takes (32).
+        const auto& d = w_.geometry.delta;
+        const char* wy_setting = std::getenv("FLYWEIGHT_MISTRAL5_DELTA_WY");
+        wy_ = d.key_dim == 128 && d.value_dim <= 128 && d.updates > 0 &&
+              std::any_of(w_.blocks.begin(), w_.blocks.end(),
+                          [](const auto& block) { return block.layout.mixer == Mixer::delta; }) &&
+              !(wy_setting && wy_setting[0] == '0');
+        if (wy_setting && std::atoi(wy_setting) > 0) wy_min_rows_ = std::atoi(wy_setting);
+        const char* lend_setting = std::getenv("FLYWEIGHT_MISTRAL5_LEND");
+        const bool lending = device_experts_ && !options.chunk_tokens &&
+            !(lend_setting && lend_setting[0] == '0');
+        int chunk = options.chunk_tokens ? static_cast<int>(std::min(options.chunk_tokens, kMaxChunk))
+                                         : lending ? kMicro : 8192;
         chunk = std::max(1, std::min(chunk, static_cast<int>(capacity_)));
         const int floor = std::min(chunk, 256);
         // An automatic chunk may take at most a fifth of what could hold experts.
@@ -674,22 +941,49 @@ private:
                 std::to_string(slots) + " x " + std::to_string(capacity_) + " tokens, and " +
                 std::to_string(free >> 20) + " MiB is free");
 
-        workspace(chunk, true);
+        base_chunk_ = chunk;
+        if (lending) {
+            base_region_ = alloc(scratch);
+            workspace(chunk, true, base_region_);
+        } else {
+            workspace(chunk, true);
+        }
         load_weights();
+        if (wy_) {
+            std::vector<float> constants(d.heads, -1.0f);
+            constants.resize(2 * d.heads, 0.0f);
+            wy_constants_ = alloc(constants.size() * sizeof(float));
+            check(flyweight_gpu_upload_sync(wy_constants_, constants.data(), constants.size() * sizeof(float)),
+                  "upload delta constants");
+        }
         load_sequences(slots);
         if (options.image_max_tokens)
             vision_ = std::make_unique<VisionTower>(*vision_source, vision_source->config.mistral5.vision,
                                                     w_.geometry.norm_epsilon, options.image_max_tokens,
                                                     vision_tensor_cores_);
         if (device_experts_) load_cache(options, free - fixed - scratch);
+        // The widest lent chunk: up to kMaxChunk rows in steps of a
+        // micro-batch, its buffers at most a third of the cache
+        // (FLYWEIGHT_MISTRAL5_LEND_PERCENT, up to 90).
+        if (lending) {
+            int percent = 33;
+            if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_LEND_PERCENT"))
+                percent = std::clamp(std::atoi(setting), 0, 90);
+            const std::uint64_t budget = static_cast<std::uint64_t>(cache_slots_) * slot_bytes_ * percent / 100;
+            int rows = std::min(static_cast<int>(kMaxChunk), static_cast<int>(capacity_)) / kMicro * kMicro;
+            while (rows > chunk && workspace(rows, false) > budget) rows -= kMicro;
+            lend_max_ = rows > chunk ? rows : 0;
+        }
+        stage_host(std::max(chunk, lend_max_));
         std::fprintf(stderr,
                      "[flyweight] mistral5: GPU ready (dense %.1f GiB, %u sequence(s) %.2f GiB with "
-                     "%s keys and %s values, room for %u of %zu experts, %.1f GiB, chunk %d)\n",
+                     "%s keys and %s values, room for %u of %zu experts, %.1f GiB, chunk %d in %.2f GiB, "
+                     "up to %d lent)\n",
                      static_cast<double>(dense_bytes_) / (1ull << 30), slots,
-                     static_cast<double>(sequence_bytes_) / (1ull << 30), key_q8_ ? "q8_0" : "f16",
-                     value_q8_ ? "q8_0" : "f16", cache_slots_,
+                     static_cast<double>(sequence_bytes_) / (1ull << 30), type_name(key_type_),
+                     type_name(value_type_), cache_slots_,
                      slot_of_.size(), static_cast<double>(cache_slots_ * slot_bytes_) / (1ull << 30),
-                     chunk_);
+                     chunk_, static_cast<double>(scratch) / (1ull << 30), lend_max_);
         if (!device_experts_ && !expert_layers_.empty())
             std::fprintf(stderr, "[flyweight] mistral5: the GPU caches MXFP4 experts only; this "
                                  "checkpoint's all run on the CPU\n");
@@ -860,20 +1154,23 @@ private:
             const int scale_stride = inputs / 32 * 2;
             launch("quantize_q8_blocks_rows", tiles(inputs, 256), rows, 256, 0, input, q8_,
                    q8_scales_, inputs, scale_stride);
+            // Q8_0 on the dense stride takes q80_q8_gemm, about twice the
+            // MMQ's rate; only the rounding of the activation scale differs.
+            if (stack.type == 8 && q80_gemm_ && matrix % 16 == 0) {
+                launch("q80_q8_gemm", tiles(outputs, 128), tiles(rows, 128), 256, kQ80GemmShared, matrix,
+                       q8_, q8_scales_, output, inputs, outputs, rows, scale_stride);
+                return;
+            }
             const auto shape = qwen_mmq_shape();
             const int tile_rows = format->mmq_min ? kQ8MmqMinRows : shape.rows();
             const int tile_tokens = format->mmq_min ? kQ8MmqMinTokens : shape.tokens();
             const int threads = format->mmq_min ? kQ8MmqMinThreads : shape.threads();
             const std::uint32_t shared = format->mmq_dynamic_shared && !format->mmq_min
                 ? qwen_mmq_dynamic_shared(shape) : 0u;
-            for (int first = 0; first < rows; first += tile_tokens) {
-                const int count = std::min(tile_tokens, rows - first);
-                launch(format->matmul_q8_mmq, tiles(outputs, tile_rows), 1, threads, shared, matrix,
-                       q8_ + static_cast<std::uint64_t>(first) * inputs,
-                       q8_scales_ + static_cast<std::uint64_t>(first) * scale_stride * 2,
-                       output + static_cast<std::uint64_t>(first) * outputs * sizeof(float),
-                       inputs, outputs, count, scale_stride);
-            }
+            // One launch, its token tiles on grid.y: the same tiles as one
+            // launch per tile, without queueing them one behind another.
+            launch(format->matmul_q8_mmq, tiles(outputs, tile_rows), tiles(rows, tile_tokens), threads,
+                   shared, matrix, q8_, q8_scales_, output, inputs, outputs, rows, scale_stride);
             return;
         }
         if (format && format->matmul_rows) {
@@ -919,6 +1216,9 @@ private:
         const int n = static_cast<int>(g.hidden);
         // The staging buffers below may still be feeding the previous chunk.
         check(flyweight_gpu_stream_sync(stream_), "finish the previous chunk");
+        const bool timed = timing_.on && count >= 32;
+        const double started = timed ? now() : 0.0;
+        if (timed) timing_ = Timing{true};
         const auto stride = row_bytes(w_.embedding.type, n);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(matvec_threads()) if (count >= 32)
@@ -980,6 +1280,13 @@ private:
             }
         }
         sequence.position += static_cast<std::uint32_t>(count);
+        if (timed) {
+            check(flyweight_gpu_stream_sync(stream_), "finish the forward");
+            std::fprintf(stderr, "[flyweight] mistral5 timing: %d rows %.3f s; host waits for routes %.3f, "
+                         "stages %llu experts %.3f, waits for the ring %.3f, computes experts %.3f\n",
+                         count, now() - started, timing_.routes, static_cast<unsigned long long>(timing_.uploads),
+                         timing_.stage, timing_.ring, timing_.host);
+        }
         if (!logits) {
             // Push the tail of the chunk to the device (WDDM batches commands).
             flyweight_gpu_stream_query(stream_);
@@ -1000,12 +1307,51 @@ private:
         const int channels = static_cast<int>(d.query_size() + d.key_size() + d.value_size());
         launch("mistral5_delta_convolve", tiles(channels, 256), rows, 256, 0, raw_, cache.history,
                block.taps, convolved_, block.mixer_in.outputs, channels, static_cast<int>(g.conv));
-        launch("mistral5_delta_chunk", d.heads, 1, 256, 0, raw_, convolved_, cache.history, cache.delta,
-               block.rates, block.gain, mixed_, rows, block.mixer_in.outputs,
-               static_cast<int>(d.heads), static_cast<int>(d.key_dim), static_cast<int>(d.value_dim),
-               static_cast<int>(d.updates), static_cast<int>(d.update_major),
-               static_cast<int>(g.conv), g.decay_lower_bound, g.norm_epsilon);
+        const int heads = static_cast<int>(d.heads), key_dim = static_cast<int>(d.key_dim);
+        const int value_dim = static_cast<int>(d.value_dim), updates = static_cast<int>(d.updates);
+        const int stride = block.mixer_in.outputs;
+        if (wy_ && rows >= wy_min_rows_) {
+            const int steps = rows * updates;
+            const std::uint64_t factors = wy_constants_, zeros = wy_constants_ + d.heads * sizeof(float);
+            launch("mistral5_delta_expand", steps, heads, 128, 0, raw_, convolved_, block.rates, wy_rows_,
+                   wy_beta_logits_, wy_decay_logits_, stride, heads, key_dim, value_dim, updates,
+                   static_cast<int>(d.update_major), g.decay_lower_bound);
+            launch("mistral5_delta_state_copy", heads * key_dim, 1, 128, 0, cache.delta, wy_state_,
+                   key_dim, value_dim, 1);
+            const int chunks = static_cast<int>(tiles(steps, 64));
+            launch("qwen_delta_wy_scores", chunks, heads, 256, 0, wy_rows_, wy_beta_logits_,
+                   wy_decay_logits_, factors, zeros, wy_attn_, wy_pmat_, wy_gcum_, wy_beta_, wy_qinv_,
+                   wy_kinv_, steps, heads, heads);
+            launch("qwen_delta_wy_solve", chunks, heads, 256, 0, wy_rows_, wy_attn_, wy_gcum_, wy_beta_,
+                   wy_kinv_, wy_w_, wy_u_, steps, heads, heads);
+            // Value tiles of 32 past value_dim would only carry the padding.
+            launch("qwen_delta_state_pass", heads, tiles(value_dim, 32), 256, 0, wy_rows_, wy_pmat_, wy_gcum_,
+                   wy_qinv_, wy_kinv_, wy_w_, wy_u_, wy_state_, wy_core_, steps, heads, heads);
+            launch("mistral5_delta_state_copy", heads * key_dim, 1, 128, 0, cache.delta, wy_state_,
+                   key_dim, value_dim, 0);
+            launch("mistral5_delta_finish", rows, heads, 128, 0, wy_core_, raw_, block.gain, mixed_,
+                   stride, heads, key_dim, value_dim, updates, g.norm_epsilon);
+            launch("mistral5_delta_history", tiles(channels, 256), 1, 256, 0, raw_, cache.history, rows,
+                   stride, channels, static_cast<int>(g.conv));
+        } else {
+            launch("mistral5_delta_chunk", d.heads, 1, 256, 0, raw_, convolved_, cache.history, cache.delta,
+                   block.rates, block.gain, mixed_, rows, stride, heads, key_dim, value_dim, updates,
+                   static_cast<int>(d.update_major), static_cast<int>(g.conv), g.decay_lower_bound,
+                   g.norm_epsilon);
+        }
         project(block.mixer_out, mixed_, update_, rows);
+    }
+
+    // Whether a batch of `queries` rows takes mistral5_attention_mma: f16 or
+    // bf16 keys and values of one type, up to 16 heads to a key head, and
+    // enough rows to fill the device (decoding keeps the split SIMT kernels).
+    // FLYWEIGHT_MISTRAL5_ATTENTION_MMA=0 turns it off.
+    bool attention_mma(int queries) const {
+        const auto& g = w_.geometry;
+        const int head_dim = static_cast<int>(g.head_dim);
+        return attention_mma_ && queries >= 16 && key_type_ == value_type_ &&
+               (key_type_ == 1 || key_type_ == 2) && g.heads / g.kv_heads <= 16 &&
+               (head_dim == 64 || head_dim == 128 || head_dim == 256);
     }
 
     void attention(const DeviceBlock& block, const BlockCache& cache, int position, int rows) const {
@@ -1018,12 +1364,15 @@ private:
         const int score_stride = static_cast<int>(capacity_);
         const int key_stride = static_cast<int>(key_row()), value_stride = static_cast<int>(value_row());
         const int index_stride = static_cast<int>(index_row());
-        const int key_q8 = key_q8_, value_q8 = value_q8_;
+        const int key_type = key_type_, value_type = value_type_, index_type = index_type_;
         project(block.mixer_in, input_, raw_, rows);
         launch("mistral5_attention_append", rows, 1, 128, 0, raw_, block.index_k_norm,
                block.index_k_bias, cache.keys, cache.values, cache.index_keys, key_stride,
-               value_stride, index_stride, key_q8, value_q8, stride, query_size, kv_size, index_dim,
-               position, g.index_epsilon);
+               value_stride, index_stride, key_type, value_type, index_type, stride, query_size,
+               kv_size, head_dim, index_dim, position, g.index_epsilon);
+        // Turbo keys are stored rotated: rotate the queries to match.
+        if (turbo(key_type_))
+            launch("mistral5_rotate_heads", heads, rows, 128, 0, raw_, stride, head_dim, 0u, 0);
         const int per_kv = heads / kv_heads;
         for (int at = 0; at < rows; at += query_rows_) {
             const int queries = std::min(query_rows_, rows - at);
@@ -1040,15 +1389,31 @@ private:
                 const std::uint64_t mixes =
                     raw + static_cast<std::uint64_t>(query_size + 2 * kv_size + index_dim) * sizeof(float);
                 launch("mistral5_index_scores", tiles(first + queries - 1, 64), tiles(queries, 16), 256,
-                       0, index_queries_, mixes, cache.index_keys, scores_, index_stride, key_q8,
+                       0, index_queries_, mixes, cache.index_keys, scores_, index_stride, index_type,
                        queries, stride, index_heads, index_dim, first, score_stride);
                 launch("mistral5_index_select", queries, 1, 256, 0, scores_, selected_, first,
                        score_stride, top_k);
                 selected = selected_;
             }
+            const std::uint64_t mixed = mixed_ + static_cast<std::uint64_t>(at) * query_size * sizeof(float);
+            if (attention_mma(queries)) {
+                // Enough blocks for about three a multiprocessor, as far as
+                // the parts fit where the SIMT path keeps its scores.
+                const int visible = std::min(first + queries - 1, top_k);
+                const int splits = std::clamp(
+                    static_cast<int>(tiles(3 * multiprocessors_, queries * kv_heads)), 1,
+                    std::max(1, std::min(top_k / (head_dim + 2), static_cast<int>(tiles(visible, 32)))));
+                launch("mistral5_attention_mma", queries, splits * kv_heads, 128, 0, raw, cache.keys,
+                       cache.values, selected, mixed, attention_logits_, key_stride, value_stride, key_type,
+                       stride, heads, kv_heads, head_dim, first, top_k, splits);
+                if (splits > 1)
+                    launch("mistral5_attention_merge", queries, heads, head_dim, 0, attention_logits_, mixed,
+                           splits, heads, head_dim);
+                continue;
+            }
             const int position_tiles = static_cast<int>(tiles(std::min(first + queries - 1, top_k), 64));
             launch("mistral5_attention_scores", position_tiles * kv_heads * tiles(per_kv, 16), queries,
-                   256, 0, raw, cache.keys, selected, attention_logits_, key_stride, key_q8, stride,
+                   256, 0, raw, cache.keys, selected, attention_logits_, key_stride, key_type, stride,
                    heads, kv_heads, head_dim, first, top_k, position_tiles);
             // A few rows leave most of the device idle: split their positions
             // until there are about two blocks per multiprocessor.
@@ -1056,14 +1421,17 @@ private:
             const int visible = std::min(first + queries - 1, top_k);
             const int splits = std::max(1, std::min({kValueSplits / queries,
                 2 * multiprocessors_ / (groups * queries), static_cast<int>(tiles(visible, 64))}));
-            const std::uint64_t mixed = mixed_ + static_cast<std::uint64_t>(at) * query_size * sizeof(float);
             launch("mistral5_attention_values", groups * splits, queries, 256,
                    static_cast<std::uint32_t>(4 * tiles(top_k, splits) * sizeof(float)), attention_logits_,
-                   cache.values, selected, mixed, value_stride, value_q8, heads, kv_heads, head_dim, first,
+                   cache.values, selected, mixed, value_stride, value_type, heads, kv_heads, head_dim, first,
                    top_k, splits, attention_parts_);
             if (splits > 1)
                 launch("mistral5_attention_reduce", tiles(query_size, 256), queries, 256, 0,
                        attention_parts_, mixed, splits, query_size);
+            // Turbo values were summed rotated: rotate the heads' outputs back.
+            if (turbo(value_type_))
+                launch("mistral5_rotate_heads", heads, queries, 128, 0, mixed, query_size, head_dim,
+                       1u, 1);
         }
         project(block.mixer_out, mixed_, update_, rows);
     }
@@ -1099,6 +1467,14 @@ private:
         check(flyweight_gpu_download(stage_latents_, latents_, count * latent * sizeof(float), stream_),
               "download routes");
         check(flyweight_gpu_event_record(routed_event_, stream_), "record event");
+        // The routed experts read nothing the mixer writes, so they may start
+        // as soon as their inputs are here, and their uploads with them.
+        if (device_experts_) {
+            if (expert_mmq_ && count > 1)
+                launch("quantize_q8_blocks_rows", tiles(latent, 256), count, 256, 0, latents_, latent_q8_,
+                       latent_q8_scales_, static_cast<int>(latent), static_cast<int>(latent / 32));
+            check(flyweight_gpu_event_record(experts_ready_, stream_), "record event");
+        }
     }
 
     void combine(std::size_t b, int at, int rows, std::uint64_t host) const {
@@ -1189,9 +1565,18 @@ private:
     // activation quantized to hidden_q8_, down into partial_ by route.
     void launch_experts_mmq(const ExpertLayer& layer, const Work* work, const int* slots, int experts) {
         const int L = static_cast<int>(layer.latent), F = static_cast<int>(layer.hidden);
+        int routes_total = 0;
+        for (int i = 0; i < experts; ++i) routes_total += work[i].count;
+        // The batch was packed in tiles of kMmqSlots; a wider one has to fit too.
+        int width = mmq_width_ ? mmq_width_
+                  : routes_total >= 64 * experts ? 128 : routes_total >= 32 * experts ? 64 : 32;
         int tile_count = 0;
-        for (int i = 0; i < experts; ++i) tile_count += (work[i].count + kMmqSlots - 1) / kMmqSlots;
-        const int slot_count = tile_count * kMmqSlots;
+        for (;; width /= 2) {
+            tile_count = 0;
+            for (int i = 0; i < experts; ++i) tile_count += (work[i].count + width - 1) / width;
+            if (width == kMmqSlots || tile_count * width <= batch_routes_) break;
+        }
+        const int slot_count = tile_count * width;
         std::uint64_t base = 0;
         const std::uint64_t bytes = static_cast<std::uint64_t>(tile_count) * 16 + slot_count * 4ull;
         auto* host = table(bytes, base);
@@ -1201,11 +1586,11 @@ private:
         int unit = 0;
         for (int i = 0; i < experts; ++i) {
             const std::uint64_t address = arena_ + static_cast<std::uint64_t>(slots[i]) * slot_bytes_;
-            for (int at = 0; at < work[i].count; at += kMmqSlots, ++unit) {
+            for (int at = 0; at < work[i].count; at += width, ++unit) {
                 ups[unit] = address;
                 downs[unit] = address + down_offset_;
-                for (int s = 0; s < kMmqSlots; ++s)
-                    routes[unit * kMmqSlots + s] =
+                for (int s = 0; s < width; ++s)
+                    routes[unit * width + s] =
                         at + s < work[i].count ? route_order_[work[i].begin + at + s] : -1;
             }
         }
@@ -1213,12 +1598,16 @@ private:
         const OnExpertStream on_experts(*this);
         const std::uint64_t d_downs = base + tile_count * 8ull, d_routes = d_downs + tile_count * 8ull;
         const int used = static_cast<int>(layer.used), none = 0, scatter = 1;
-        launch("mistral5_expert_mmq", tiles(F, 128), tile_count, 256, 0, base, d_routes, latent_q8_,
-               latent_q8_scales_, expert_hidden_, L, F, used, none);
-        launch("mistral5_activate_q8", tiles(F, 256), slot_count, 256, 0, expert_hidden_, hidden_q8_,
-               hidden_q8_scales_, F, layer.clamp);
-        launch("mistral5_expert_mmq", tiles(L, 128), tile_count, 256, 0, d_downs, d_routes, hidden_q8_,
-               hidden_q8_scales_, partial_, F, L, none, scatter);
+        const char* kernel = width == 128 ? "mistral5_expert_mmq128"
+                           : width == 64 ? "mistral5_expert_mmq64" : "mistral5_expert_mmq";
+        // The up projection activates and quantizes its own output (an MX
+        // matrix's height is a multiple of 32, a Q8 block).
+        const std::uint64_t no_q8 = 0;
+        launch(kernel, tiles(F, 128), tile_count, 256, 0, base, d_routes, latent_q8_,
+               latent_q8_scales_, expert_hidden_, L, F, used, none, hidden_q8_, hidden_q8_scales_,
+               layer.clamp);
+        launch(kernel, tiles(L, 128), tile_count, 256, 0, d_downs, d_routes, hidden_q8_,
+               hidden_q8_scales_, partial_, F, L, none, scatter, no_q8, no_q8, 0.0f);
     }
 
     // What a batch of experts occupies of batch_routes_: whole tiles when the
@@ -1250,11 +1639,17 @@ private:
 
     // Copy `count` experts into the ring's next entries and start the uploads.
     void upload_experts(const ExpertLayer& layer, const int* experts, int count, RingEntry** entries) {
+        double mark = timing_.on ? now() : 0.0;
         for (int i = 0; i < count; ++i) {
             entries[i] = &ring_[ring_next_];
             ring_next_ = (ring_next_ + 1) % ring_.size();
             if (entries[i]->upload_recorded)
                 check(flyweight_gpu_event_sync(entries[i]->uploaded), "wait for staging");
+        }
+        if (timing_.on) {
+            const double t = now();
+            timing_.ring += t - mark;
+            mark = t;
         }
         constexpr int kParts = 8;
 #ifdef _OPENMP
@@ -1262,6 +1657,10 @@ private:
 #endif
         for (int task = 0; task < count * kParts; ++task)
             stage_expert(layer, experts[task / kParts], entries[task / kParts]->stage, task % kParts, kParts);
+        if (timing_.on) {
+            timing_.stage += now() - mark;
+            timing_.uploads += count;
+        }
         for (int i = 0; i < count; ++i) {
             auto& entry = *entries[i];
             // The slot may have been a resident one that queued work still reads.
@@ -1322,7 +1721,9 @@ private:
         const int used = static_cast<int>(layer.used), experts = static_cast<int>(layer.count);
         const int routes = count * used;
         const int base = blocks_[b].expert_layer * experts;
+        double mark = timing_.on ? now() : 0.0;
         check(flyweight_gpu_event_sync(routed_event_), "wait for routes");
+        if (timing_.on) timing_.routes += now() - mark;
         // Whatever the last layer uploaded from here went out before the event.
         table_used_ = 0;
 
@@ -1357,15 +1758,9 @@ private:
             for (int i = 0; i < work.count; ++i) stage_mask_[route_order_[work.begin + i]] = 0;
         check(flyweight_gpu_upload(mask_, stage_mask_, routes, stream_), "upload routes");
         const bool device_work = !resident_work_.empty() || !stream_work_.empty();
-        if (expert_mmq_ && count > 1 && device_work) {
-            const int L = static_cast<int>(layer.latent);
-            launch("quantize_q8_blocks_rows", tiles(L, 256), count, 256, 0, latents_, latent_q8_,
-                   latent_q8_scales_, L, L / 32);
-        }
-        if (device_work) {
-            check(flyweight_gpu_event_record(experts_ready_, stream_), "record event");
+        // Recorded by start_routing, ahead of the mixer: the experts run beside it.
+        if (device_work)
             check(flyweight_gpu_stream_wait_event(expert_stream_, experts_ready_), "wait for routes");
-        }
 
         int slots[1024];
         for (std::size_t at = 0; at < resident_work_.size();) {
@@ -1403,8 +1798,10 @@ private:
         }
 
         if (host_work_.empty()) return 0;
+        mark = timing_.on ? now() : 0.0;
         host_experts_.run(layer, count, stage_ids_, stage_weights_, stage_mask_, stage_latents_,
                           stage_sums_);
+        if (timing_.on) timing_.host += now() - mark;
         check(flyweight_gpu_upload(host_sums_, stage_sums_,
                                    static_cast<std::uint64_t>(count) * layer.latent * sizeof(float),
                                    stream_), "upload expert sums");

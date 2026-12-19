@@ -143,7 +143,8 @@ void mistral5_delta_convolve(
 // unrolled loops), and a sum over the keys is two shuffles. Tokens are
 // sequential by nature, so what counts is how long one takes: the passes over
 // the state are fused, each update writing the cells while the next prediction
-// is being summed from them.
+// is being summed from them, and a token's inputs are read into registers while
+// the token before it is still updating the state.
 //
 // `raw` rows hold q | k | v | gate | beta | decay, `mixed` rows the convolved
 // q | k | v. `history` carries the last conv-1 raw q | k | v rows between
@@ -194,32 +195,61 @@ void mistral5_delta_chunk(
         value += __shfl_xor_sync(0xffffffff, value, 1);         \
         value += __shfl_xor_sync(0xffffffff, value, 2);
 
+    // A token's inputs, read ahead: this thread's share of the keys and the
+    // query (at most 5 x 128 values over 256 threads), its column's targets,
+    // the gate, the betas and the decay's argument.
+    float ahead_vectors[3], ahead_targets[4], ahead_betas[4], ahead_gate = 0.0f, ahead_z = 0.0f;
+    #define MISTRAL5_READ_AHEAD(t)                                                          \
+        {                                                                                   \
+            const float* ahead_row = raw + (long long)(t) * stride;                         \
+            const float* ahead_now = mixed + (long long)(t) * history_stride;               \
+            _Pragma("unroll")                                                               \
+            for (int j = 0; j < 3; ++j) {                                                   \
+                const int at = thread + j * (int)blockDim.x;                                \
+                const int vector = at / key_dim, i = at - vector * key_dim;                 \
+                ahead_vectors[j] = at < vector_count                                        \
+                    ? ahead_now[vector < updates ? key_at + vector * key_step + i           \
+                                                 : query_at + i] : 0.0f;                    \
+            }                                                                               \
+            _Pragma("unroll")                                                               \
+            for (int u = 0; u < 4; ++u) {                                                   \
+                ahead_targets[u] = active && u < updates                                    \
+                    ? ahead_now[value_at + u * value_step + column] : 0.0f;                 \
+                ahead_betas[u] = u < updates ? ahead_row[beta_at + u * entry_step] : 0.0f;  \
+            }                                                                               \
+            ahead_gate = active ? ahead_row[gate_at + column] : 0.0f;                       \
+            ahead_z = ahead_row[decay_at];                                                  \
+        }
+    if (rows > 0) MISTRAL5_READ_AHEAD(0)
+
     for (int t = 0; t < rows; ++t) {
-        const float* row = raw + (long long)t * stride;
-        const float* now = mixed + (long long)t * history_stride;
         float square[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (int at = thread; at < vector_count; at += blockDim.x) {
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int at = thread + j * (int)blockDim.x;
+            if (at >= vector_count) break;
             const int vector = at / key_dim, i = at - vector * key_dim;
-            const float value =
-                now[vector < updates ? key_at + vector * key_step + i : query_at + i];
-            vectors[vector * 128 + i] = value;
-            square[vector] += value * value;
+            vectors[vector * 128 + i] = ahead_vectors[j];
+            square[vector] += ahead_vectors[j] * ahead_vectors[j];
         }
         for (int v = 0; v <= updates; ++v) {
             for (int offset = 16; offset > 0; offset >>= 1)
                 square[v] += __shfl_down_sync(0xffffffff, square[v], offset);
             if (lane == 0) squares[warp][v] = square[v];
         }
-        float targets[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (active)
-            for (int u = 0; u < updates; ++u)
-                targets[u] = now[value_at + u * value_step + column];
-        const float z = row[decay_at] + rates[head * 2 + 1];
+        float targets[4], betas[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            targets[u] = ahead_targets[u];
+            betas[u] = ahead_betas[u];
+        }
+        const float gate = ahead_gate;
+        const float z = ahead_z + rates[head * 2 + 1];
+        if (t + 1 < rows) MISTRAL5_READ_AHEAD(t + 1)
         const float softplus = z > 20.0f ? z : log1pf(expf(z));
         float exponent = -rates[head * 2] * softplus;
         if (lower_bound < 0.0f) exponent = fmaxf(exponent, lower_bound);
         const float decay = expf(exponent);
-        const float gate = active ? row[gate_at + column] : 0.0f;
         __syncthreads();
 
         for (int v = 0; v <= updates; ++v) {
@@ -237,7 +267,7 @@ void mistral5_delta_chunk(
         MISTRAL5_COLUMN_SUM(sum)
         for (int u = 0; u < updates; ++u) {
             const float inverse = rsqrtf(square[u]);
-            const float gap = mistral5_sigmoid(row[beta_at + u * entry_step]) *
+            const float gap = mistral5_sigmoid(betas[u]) *
                               (targets[u] - sum * inverse) * inverse;
             const float* next = vectors + (u + 1) * 128 + part;
             sum = 0.0f;
@@ -268,6 +298,7 @@ void mistral5_delta_chunk(
         __syncthreads();
     }
     #undef MISTRAL5_COLUMN_SUM
+    #undef MISTRAL5_READ_AHEAD
 
     #pragma unroll
     for (int k = 0; k < 32; ++k)
@@ -290,27 +321,380 @@ void mistral5_delta_chunk(
 }
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
+// --- Attention of many queries on the tensor cores --------------------------
+//
+// One query row's heads that share a key head (at most 16, the MMA's rows)
+// against its selected positions, 32 at a time: the scores Q K^T and the sum
+// P V as f16 or bf16 MMAs with f32 sums, the softmax online between them, the
+// way flash attention does it. The positions differ from row to row, so a
+// block takes one row and gathers its keys and values into shared memory;
+// grid.y splits a row's positions so that a batch of rows fills the device.
+// With one split the block writes the row's output; with more it writes its
+// unnormalized sum, maximum and total to `parts` [row][split][head] for
+// mistral5_attention_merge. Grid (rows, splits x key heads), block 128.
+#define MISTRAL5_MMA_KEYS 32
+#define MISTRAL5_MMA_PITCH (256 + 8)                // halves per staged row
+#define MISTRAL5_MMA_P_PITCH (MISTRAL5_MMA_KEYS + 8)
+template <typename T, int HD>
+__device__ __forceinline__ void mistral5_attention_mma_t(
+    const float* raw, const unsigned char* keys, const unsigned char* values, const int* selected,
+    float* output, float* parts, int key_stride, int value_stride, int stride, int heads,
+    int kv_heads, int first, int top_k, int splits,
+    T* q_s, T* k_s, T* v_s, T* p_s, float (*reduce_s)[16]
+) {
+    constexpr int TILES = HD / 32;                  // a warp's 8-wide output tiles
+    const int row = blockIdx.x, split = blockIdx.y % splits, kv = blockIdx.y / splits;
+    const int thread = threadIdx.x, lane = thread & 31, warp = thread >> 5;
+    const int quad = lane >> 2, slot = lane & 3;
+    const int per_kv = heads / kv_heads, head_base = kv * per_kv;
+    const int count = min(first + row, top_k);
+    const int tiles = (count + MISTRAL5_MMA_KEYS - 1) / MISTRAL5_MMA_KEYS;
+    const int tile_begin = split * tiles / splits, tile_end = (split + 1) * tiles / splits;
+    const float* query = raw + (long long)row * stride;
+    for (int i = thread; i < 16 * HD / 2; i += blockDim.x) {
+        const int h = (2 * i) / HD, d = (2 * i) % HD;
+        const bool live = h < per_kv;
+        const float a = live ? query[(head_base + h) * HD + d] : 0.0f;
+        const float b = live ? query[(head_base + h) * HD + d + 1] : 0.0f;
+        *(unsigned int*)(q_s + h * MISTRAL5_MMA_PITCH + d) = kv_mma_pack<T>(a, b);
+    }
+    const float scale = rsqrtf((float)HD);
+    float best[2] = {-1.0e30f, -1.0e30f}, total[2] = {0.0f, 0.0f};
+    float o[TILES][4];
+    #pragma unroll
+    for (int j = 0; j < TILES; ++j)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) o[j][i] = 0.0f;
+    for (int tile = tile_begin; tile < tile_end; ++tile) {
+        const int base = tile * MISTRAL5_MMA_KEYS;
+        __syncthreads();   // the last tile's keys, values and P are read
+        for (int c = thread; c < MISTRAL5_MMA_KEYS * (HD / 8); c += blockDim.x) {
+            const int key = c / (HD / 8), chunk = (c % (HD / 8)) * 8;
+            const int place = base + key;
+            uint4 k8 = make_uint4(0, 0, 0, 0), v8 = make_uint4(0, 0, 0, 0);
+            if (place < count) {
+                const long long at = selected ? selected[(long long)row * top_k + place] : place;
+                const long long element = ((long long)kv * HD + chunk) * 2;
+                k8 = *(const uint4*)(keys + at * key_stride + element);
+                v8 = *(const uint4*)(values + at * value_stride + element);
+            }
+            *(uint4*)(k_s + key * MISTRAL5_MMA_PITCH + chunk) = k8;
+            *(uint4*)(v_s + key * MISTRAL5_MMA_PITCH + chunk) = v8;
+        }
+        __syncthreads();
+        // Scores: warp w takes positions 8w .. 8w + 7.
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int kk = 0; kk < HD / 32; ++kk) {
+            unsigned int b[4], a0[4], a1[4];
+            kv_mma_ldmatrix(b, k_s + (warp * 8 + (lane & 7)) * MISTRAL5_MMA_PITCH + kk * 32 + (lane >> 3) * 8);
+            kv_mma_ldmatrix(a0, q_s + (lane & 15) * MISTRAL5_MMA_PITCH + kk * 32 + (lane >> 4) * 8);
+            kv_mma_ldmatrix(a1, q_s + (lane & 15) * MISTRAL5_MMA_PITCH + kk * 32 + 16 + (lane >> 4) * 8);
+            kv_mma_m16n8k16(s, a0, b, (const T*)0);
+            kv_mma_m16n8k16(s, a1, b + 2, (const T*)0);
+        }
+        float most[2];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int place = base + warp * 8 + slot * 2 + (i & 1);
+            s[i] = place < count ? s[i] * scale : -1.0e30f;
+        }
+        most[0] = fmaxf(s[0], s[1]);
+        most[1] = fmaxf(s[2], s[3]);
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            most[r] = fmaxf(most[r], __shfl_xor_sync(0xffffffff, most[r], 1));
+            most[r] = fmaxf(most[r], __shfl_xor_sync(0xffffffff, most[r], 2));
+        }
+        if (slot == 0) {
+            reduce_s[warp][quad] = most[0];
+            reduce_s[warp][quad + 8] = most[1];
+        }
+        __syncthreads();
+        float alpha[2], sum[2];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int h = quad + 8 * r;
+            const float tile_most = fmaxf(fmaxf(reduce_s[0][h], reduce_s[1][h]),
+                                          fmaxf(reduce_s[2][h], reduce_s[3][h]));
+            const float next = fmaxf(best[r], tile_most);
+            alpha[r] = expf(best[r] - next);
+            best[r] = next;
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) s[i] = expf(s[i] - best[i >> 1]);
+        sum[0] = s[0] + s[1];
+        sum[1] = s[2] + s[3];
+        *(unsigned int*)(p_s + quad * MISTRAL5_MMA_P_PITCH + warp * 8 + slot * 2) = kv_mma_pack<T>(s[0], s[1]);
+        *(unsigned int*)(p_s + (quad + 8) * MISTRAL5_MMA_P_PITCH + warp * 8 + slot * 2) = kv_mma_pack<T>(s[2], s[3]);
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            sum[r] += __shfl_xor_sync(0xffffffff, sum[r], 1);
+            sum[r] += __shfl_xor_sync(0xffffffff, sum[r], 2);
+        }
+        __syncthreads();   // the maxima are read and P is written
+        if (slot == 0) {
+            reduce_s[warp][quad] = sum[0];
+            reduce_s[warp][quad + 8] = sum[1];
+        }
+        #pragma unroll
+        for (int j = 0; j < TILES; ++j) {
+            o[j][0] *= alpha[0]; o[j][1] *= alpha[0];
+            o[j][2] *= alpha[1]; o[j][3] *= alpha[1];
+        }
+        // P V: warp w takes dimensions w HD/4 .. (w + 1) HD/4.
+        #pragma unroll
+        for (int ks = 0; ks < MISTRAL5_MMA_KEYS / 16; ++ks) {
+            unsigned int a[4];
+            kv_mma_ldmatrix(a, p_s + (lane & 15) * MISTRAL5_MMA_P_PITCH + ks * 16 + (lane >> 4) * 8);
+            #pragma unroll
+            for (int j = 0; j < TILES; j += 2) {
+                unsigned int b[4];
+                const int d0 = warp * (HD / 4) + j * 8;
+                kv_mma_ldmatrix_trans(b, v_s + (ks * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * MISTRAL5_MMA_PITCH
+                                             + d0 + (lane >> 4) * 8);
+                kv_mma_m16n8k16(o[j], a, b, (const T*)0);
+                kv_mma_m16n8k16(o[j + 1], a, b + 2, (const T*)0);
+            }
+        }
+        __syncthreads();   // the totals are written
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int h = quad + 8 * r;
+            total[r] = total[r] * alpha[r] + reduce_s[0][h] + reduce_s[1][h] + reduce_s[2][h] + reduce_s[3][h];
+        }
+    }
+    const int query_size = heads * HD;
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int h = quad + 8 * r;
+        if (h >= per_kv) continue;
+        const long long part = ((long long)row * splits + split) * heads + head_base + h;
+        const float inverse = splits == 1 ? 1.0f / total[r] : 1.0f;
+        #pragma unroll
+        for (int j = 0; j < TILES; ++j) {
+            const int d = warp * (HD / 4) + j * 8 + slot * 2;
+            const float x = o[j][2 * r] * inverse, y = o[j][2 * r + 1] * inverse;
+            float* to = splits == 1 ? output + (long long)row * query_size + (head_base + h) * HD + d
+                                    : parts + part * (HD + 2) + d;
+            to[0] = x;
+            to[1] = y;
+        }
+        if (splits > 1 && warp == 0 && slot == 0) {
+            parts[part * (HD + 2) + HD] = best[r];
+            parts[part * (HD + 2) + HD + 1] = total[r];
+        }
+    }
+}
+extern "C" __global__ __launch_bounds__(128)
+void mistral5_attention_mma(
+    const float* raw, const unsigned char* keys, const unsigned char* values, const int* selected,
+    float* output, float* parts, int key_stride, int value_stride, int type, int stride, int heads,
+    int kv_heads, int head_dim, int first, int top_k, int splits
+) {
+    __shared__ uint4 q_store[16 * MISTRAL5_MMA_PITCH / 8];
+    __shared__ uint4 k_store[MISTRAL5_MMA_KEYS * MISTRAL5_MMA_PITCH / 8];
+    __shared__ uint4 v_store[MISTRAL5_MMA_KEYS * MISTRAL5_MMA_PITCH / 8];
+    __shared__ uint4 p_store[16 * MISTRAL5_MMA_P_PITCH / 8];
+    __shared__ float reduce_s[4][16];
+    #define MISTRAL5_MMA_CASE(T, HD)                                                           \
+        mistral5_attention_mma_t<T, HD>(raw, keys, values, selected, output, parts, key_stride,  \
+            value_stride, stride, heads, kv_heads, first, top_k, splits, (T*)q_store, (T*)k_store,       \
+            (T*)v_store, (T*)p_store, reduce_s)
+    if (type == 2) {
+        if (head_dim == 256) MISTRAL5_MMA_CASE(__nv_bfloat16, 256);
+        else if (head_dim == 128) MISTRAL5_MMA_CASE(__nv_bfloat16, 128);
+        else MISTRAL5_MMA_CASE(__nv_bfloat16, 64);
+    } else {
+        if (head_dim == 256) MISTRAL5_MMA_CASE(__half, 256);
+        else if (head_dim == 128) MISTRAL5_MMA_CASE(__half, 128);
+        else MISTRAL5_MMA_CASE(__half, 64);
+    }
+    #undef MISTRAL5_MMA_CASE
+}
+
+// The splits of mistral5_attention_mma into each head's output. Grid (rows,
+// heads), block head_dim.
+extern "C" __global__
+void mistral5_attention_merge(const float* parts, float* output, int splits, int heads, int head_dim) {
+    const int row = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const float* first = parts + ((long long)row * splits * heads + head) * (head_dim + 2);
+    const long long step = (long long)heads * (head_dim + 2);
+    float most = -1.0e30f;
+    for (int s = 0; s < splits; ++s) most = fmaxf(most, first[s * step + head_dim]);
+    float sum = 0.0f, total = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float weight = expf(first[s * step + head_dim] - most);
+        sum += first[s * step + d] * weight;
+        total += first[s * step + head_dim + 1] * weight;
+    }
+    output[(long long)row * heads * head_dim + head * head_dim + d] = sum / total;
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// --- The delta product in chunked form ---------------------------------------
+//
+// A token's `updates` corrections are the steps of a gated delta rule over a
+// sequence `updates` times as long: step u of token t is row t * updates + u,
+// with the token's decay on its first step and none on the others, and the
+// query read after the last. That is what the WY kernels shared with Qwen
+// (qwen_delta_wy_scores, _solve, qwen_delta_state_pass) compute, with a
+// chunk's steps as matrix work instead of one token after another. They want
+// 128-wide heads laid out q | k | v with Qwen's decay, so these kernels expand
+// a chunk into that form, zero-padding the values to 128, and read the result
+// back.
+
+// Grid (rows * updates, heads), block 128. `expanded` rows are
+// q | k | v at 128 per head; the betas and decay logits are [row][head].
+// Qwen's pass takes the log decay as -softplus(logit): the logit handed over
+// is the one whose softplus is this model's (clamped) exponent, negated.
+extern "C" __global__
+void mistral5_delta_expand(
+    const float* raw, const float* mixed, const float* rates, float* expanded,
+    float* beta_logits, float* decay_logits,
+    int stride, int heads, int key_dim, int value_dim, int updates, int update_major,
+    float lower_bound
+) {
+    const int step = blockIdx.x, head = blockIdx.y, i = threadIdx.x;
+    const int t = step / updates, u = step - t * updates;
+    const int query_size = heads * key_dim, key_size = query_size * updates;
+    const int channels = query_size + key_size + heads * value_dim * updates;
+    const int entry = (update_major ? head : head * updates) + u * (update_major ? heads : 1);
+    const float* now = mixed + (long long)t * channels;
+    const int width = heads * 128;
+    float* out = expanded + (long long)step * 3 * width + head * 128;
+    out[i] = u == updates - 1 ? now[head * key_dim + i] : 0.0f;
+    out[width + i] = now[query_size + entry * key_dim + i];
+    out[2 * width + i] = i < value_dim ? now[query_size + key_size + entry * value_dim + i] : 0.0f;
+    if (i != 0) return;
+    const float* row = raw + (long long)t * stride + channels + heads * value_dim;
+    beta_logits[(long long)step * heads + head] = row[entry];
+    float logit = -1.0e30f;   // no decay: softplus(logit) is 0
+    if (u == 0) {
+        const float z = row[heads * updates + head] + rates[head * 2 + 1];
+        const float softplus = z > 20.0f ? z : log1pf(expf(z));
+        float exponent = -rates[head * 2] * softplus;
+        if (lower_bound < 0.0f) exponent = fmaxf(exponent, lower_bound);
+        const float y = -exponent;
+        logit = y > 20.0f ? y : logf(expm1f(y));
+    }
+    decay_logits[(long long)step * heads + head] = logit;
+}
+
+// A head's [key_dim][value_dim] state to or from the WY kernels'
+// [128][128]. Grid (heads * key_dim), block 128.
+extern "C" __global__
+void mistral5_delta_state_copy(float* state, float* padded, int key_dim, int value_dim, int to_padded) {
+    const int at = blockIdx.x, c = threadIdx.x;   // at = head * key_dim + key
+    const int head = at / key_dim, key = at - head * key_dim;
+    float* wide = padded + ((long long)head * 128 + key) * 128 + c;
+    if (to_padded) *wide = c < value_dim ? state[(long long)at * value_dim + c] : 0.0f;
+    else if (c < value_dim) state[(long long)at * value_dim + c] = *wide;
+}
+
+// The read after each token's last step, gated and normalized as
+// mistral5_delta_chunk ends a token. Grid (rows, heads), block 128.
+extern "C" __global__
+void mistral5_delta_finish(
+    const float* core, const float* raw, const float* gain, float* output,
+    int stride, int heads, int key_dim, int value_dim, int updates, float epsilon
+) {
+    __shared__ float powers[4];
+    const int t = blockIdx.x, head = blockIdx.y, c = threadIdx.x;
+    const int channels = heads * key_dim * (1 + updates) + heads * value_dim * updates;
+    float result = 0.0f;
+    if (c < value_dim) {
+        const float sum = core[((long long)(t * updates + updates - 1) * heads + head) * 128 + c];
+        const float gate = raw[(long long)t * stride + channels + head * value_dim + c];
+        result = sum * gate * mistral5_sigmoid(gate);
+    }
+    float power = result * result;
+    for (int offset = 16; offset > 0; offset >>= 1)
+        power += __shfl_down_sync(0xffffffff, power, offset);
+    if ((c & 31) == 0) powers[c >> 5] = power;
+    __syncthreads();
+    if (c >= value_dim) return;
+    const float total = powers[0] + powers[1] + powers[2] + powers[3];
+    const int at = head * value_dim + c;
+    output[(long long)t * heads * value_dim + at] =
+        result * rsqrtf(total / (float)value_dim + epsilon) * gain[at];
+}
+
+// The last conv-1 raw q | k | v rows, as mistral5_delta_chunk leaves them.
+// Grid (channels / 256), block 256.
+extern "C" __global__
+void mistral5_delta_history(const float* raw, float* history, int rows, int stride, int channels, int conv) {
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= channels) return;
+    // Ascending, because a chunk shorter than the window shifts the old rows
+    // down in place.
+    for (int j = 0; j < conv - 1; ++j) {
+        const int from = rows - (conv - 1) + j;
+        history[(long long)j * channels + channel] = from >= 0
+            ? raw[(long long)from * stride + channel]
+            : history[(long long)(conv - 1 + from) * channels + channel];
+    }
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // --- Sparse attention --------------------------------------------------------
 //
 // `raw` rows hold q | k | v | index key | index mix. `first` is how many
 // positions the chunk's first row may attend to, itself included.
 //
-// A cache holds one row per position, `stride` bytes apart: half floats, or
-// with `q8` ggml's Q8_0 blocks of a half scale and 32 signed bytes, the last
-// one padded with zeros. The index keys are stored as the keys are.
+// A cache holds one row per position, `stride` bytes apart, in one of the
+// `--cache-type` codes of flyweight_v2.h: 0 f32, 1 f16, 2 bf16, 3 ggml's Q8_0
+// (blocks of a half scale and 32 signed bytes, the last one padded with zeros),
+// 4 turbo3 and 5 turbo4 (the Qwen corpus's TurboQuant blocks). A turbo row holds
+// each head rotated: keys by stream 0 and values by stream 1, so attention
+// rotates its queries by the first and its outputs back by the second, and
+// never a cache entry. The index keys are stored as the keys are, or as Q8_0
+// beside turbo keys.
 
-__device__ __forceinline__ float mistral5_cache_load(const unsigned char* row, int i, int q8) {
-    if (!q8) return __half2float(((const __half*)row)[i]);
-    const unsigned char* block = row + (i >> 5) * 34;
-    return __half2float(*(const __half*)block) * (float)((const signed char*)block)[2 + (i & 31)];
+// One value of a row. The attention kernels are specialized per type, so
+// their inner loops carry no switch on it.
+template <int TYPE>
+__device__ __forceinline__ float mistral5_cache_load_t(const unsigned char* row, int i) {
+    if (TYPE == 0) return ((const float*)row)[i];
+    if (TYPE == 2) return __bfloat162float(((const __nv_bfloat16*)row)[i]);
+    if (TYPE == 3) {
+        const unsigned char* block = row + (i >> 5) * 34;
+        return __half2float(*(const __half*)block) * (float)((const signed char*)block)[2 + (i & 31)];
+    }
+    if (TYPE == 4) return kv_ld_turbo<3>(row, i);
+    if (TYPE == 5) return kv_ld_turbo<4>(row, i);
+    return __half2float(((const __half*)row)[i]);
 }
 
-// By all threads of a block, a multiple of 32.
+// By all threads of a block, a multiple of 32. A turbo `type` takes `size` as
+// whole heads of `head_dim`, a power of two of at most TURBO_MAX_DIM, rotated
+// under `stream`.
 __device__ __forceinline__ void mistral5_cache_store(
-    const float* in, unsigned char* row, int size, int q8
+    const float* in, unsigned char* row, int size, int type, int head_dim, unsigned stream
 ) {
-    if (!q8) {
-        for (int i = threadIdx.x; i < size; i += blockDim.x) ((__half*)row)[i] = __float2half(in[i]);
+    if (type == 4 || type == 5) {
+        __shared__ float rotated[TURBO_MAX_DIM];
+        const int blocks = head_dim >> 5, bytes = type == 4 ? 14 : 18;
+        for (int head = 0; head * head_dim < size; ++head) {
+            for (int d = threadIdx.x; d < head_dim; d += blockDim.x)
+                rotated[d] = in[head * head_dim + d] * turbo_sign_d(d, stream);
+            __syncthreads();
+            turbo_fwht_shared(rotated, head_dim);
+            unsigned char* out = row + head * blocks * bytes;
+            for (int b = threadIdx.x; b < blocks; b += blockDim.x) {
+                if (type == 4) turbo_encode_block_d<3>(rotated + b * 32, out + b * bytes);
+                else turbo_encode_block_d<4>(rotated + b * 32, out + b * bytes);
+            }
+            __syncthreads();
+        }
+        return;
+    }
+    if (type != 3) {
+        for (int i = threadIdx.x; i < size; i += blockDim.x) {
+            if (type == 0) ((float*)row)[i] = in[i];
+            else if (type == 2) ((__nv_bfloat16*)row)[i] = __float2bfloat16(in[i]);
+            else ((__half*)row)[i] = __float2half(in[i]);
+        }
         return;
     }
     const int lane = threadIdx.x & 31;
@@ -337,14 +721,16 @@ extern "C" __global__
 void mistral5_attention_append(
     float* raw, const float* weight, const float* bias, unsigned char* keys,
     unsigned char* values, unsigned char* index_keys, int key_stride,
-    int value_stride, int index_stride, int key_q8, int value_q8, int stride,
-    int query_size, int kv_size, int index_dim, int position, float epsilon
+    int value_stride, int index_stride, int key_type, int value_type, int index_type,
+    int stride, int query_size, int kv_size, int head_dim, int index_dim, int position,
+    float epsilon
 ) {
     const long long row = blockIdx.x;
     const long long slot = position + row;
     float* in = raw + row * stride + query_size;
-    mistral5_cache_store(in, keys + slot * key_stride, kv_size, key_q8);
-    mistral5_cache_store(in + kv_size, values + slot * value_stride, kv_size, value_q8);
+    mistral5_cache_store(in, keys + slot * key_stride, kv_size, key_type, head_dim, 0u);
+    mistral5_cache_store(in + kv_size, values + slot * value_stride, kv_size, value_type,
+                         head_dim, 1u);
     in += 2 * kv_size;
     float sum = 0.0f;
     for (int i = threadIdx.x; i < index_dim; i += blockDim.x) sum += in[i];
@@ -356,20 +742,36 @@ void mistral5_attention_append(
     for (int i = threadIdx.x; i < index_dim; i += blockDim.x)
         in[i] = (in[i] - mean) * scale * weight[i] + bias[i];
     __syncthreads();
-    mistral5_cache_store(in, index_keys + slot * index_stride, index_dim, key_q8);
+    mistral5_cache_store(in, index_keys + slot * index_stride, index_dim, index_type, index_dim, 0u);
+}
+
+// Each head of `rows` rows of `heads` x `head_dim` floats, `stride` floats
+// apart, rotated in place as a turbo cache rotates under `stream`, or back.
+// Grid (heads, rows).
+extern "C" __global__
+void mistral5_rotate_heads(
+    float* data, int stride, int head_dim, unsigned stream, int inverse
+) {
+    __shared__ float rotated[TURBO_MAX_DIM];
+    float* head = data + (long long)blockIdx.y * stride + (long long)blockIdx.x * head_dim;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x)
+        rotated[d] = inverse ? head[d] : head[d] * turbo_sign_d(d, stream);
+    __syncthreads();
+    turbo_fwht_shared(rotated, head_dim);
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x)
+        head[d] = inverse ? rotated[d] * turbo_sign_d(d, stream) : rotated[d];
 }
 
 // How much each query wants each past position: the index heads' rectified
 // dot products, mixed by the query's own weights. A GEMM of 64 positions by 16
 // queries x 4 heads to a block of 256 threads, 16 dimensions at a time.
-extern "C" __global__
-void mistral5_index_scores(
+template <int TYPE>
+__device__ __forceinline__ void mistral5_index_scores_t(
     const float* queries, const float* mixes, const unsigned char* index_keys,
-    float* scores, int index_stride, int q8, int rows, int mix_stride, int heads,
-    int index_dim, int first, int score_stride
+    float* scores, int index_stride, int type, int rows, int mix_stride, int heads,
+    int index_dim, int first, int score_stride,
+    float (*key_tile)[64 + 4], float (*query_tile)[64 + 4]
 ) {
-    __shared__ float key_tile[16][64 + 4];
-    __shared__ float query_tile[16][64 + 4];
     const int thread = threadIdx.x;
     const int position_base = blockIdx.x * 64;
     const int row_base = blockIdx.y * 16;
@@ -384,7 +786,7 @@ void mistral5_index_scores(
         for (int step = 0; step < 4; ++step) {
             const int k = base + load_k + step;
             key_tile[load_k + step][load] = position < visible && k < index_dim
-                ? mistral5_cache_load(index_keys + (long long)position * index_stride, k, q8) : 0.0f;
+                ? mistral5_cache_load_t<TYPE>(index_keys + (long long)position * index_stride, k) : 0.0f;
             query_tile[load_k + step][load] = query < rows && head < heads && k < index_dim
                 ? queries[((long long)query * heads + head) * index_dim + k] : 0.0f;
         }
@@ -409,6 +811,21 @@ void mistral5_index_scores(
         float score = 0.0f;
         for (int h = 0; h < heads; ++h) score += mix[h] * scale * fmaxf(sums[h][j], 0.0f);
         scores[(long long)query * score_stride + position] = score;
+    }
+}
+extern "C" __global__
+void mistral5_index_scores(
+    const float* queries, const float* mixes, const unsigned char* index_keys,
+    float* scores, int index_stride, int type, int rows, int mix_stride, int heads,
+    int index_dim, int first, int score_stride
+) {
+    __shared__ float key_tile[16][64 + 4];
+    __shared__ float query_tile[16][64 + 4];
+    switch (type) {
+    case 0: mistral5_index_scores_t<0>(queries, mixes, index_keys, scores, index_stride, type, rows, mix_stride, heads, index_dim, first, score_stride, key_tile, query_tile); return;
+    case 2: mistral5_index_scores_t<2>(queries, mixes, index_keys, scores, index_stride, type, rows, mix_stride, heads, index_dim, first, score_stride, key_tile, query_tile); return;
+    case 3: mistral5_index_scores_t<3>(queries, mixes, index_keys, scores, index_stride, type, rows, mix_stride, heads, index_dim, first, score_stride, key_tile, query_tile); return;
+    default: mistral5_index_scores_t<1>(queries, mixes, index_keys, scores, index_stride, type, rows, mix_stride, heads, index_dim, first, score_stride, key_tile, query_tile); return;
     }
 }
 
@@ -519,14 +936,13 @@ void mistral5_index_select(
 // by up to 16 heads sharing one key head, to a block of 256 threads. Grid
 // (position tiles x head tiles, rows). A null `selected` means the positions
 // are 0, 1, 2, ...
-extern "C" __global__
-void mistral5_attention_scores(
+template <int TYPE>
+__device__ __forceinline__ void mistral5_attention_scores_t(
     const float* raw, const unsigned char* keys, const int* selected, float* logits,
-    int key_stride, int q8, int stride, int heads, int kv_heads, int head_dim,
-    int first, int top_k, int position_tiles
+    int key_stride, int type, int stride, int heads, int kv_heads, int head_dim,
+    int first, int top_k, int position_tiles,
+    float (*key_tile)[64 + 4], float (*query_tile)[16]
 ) {
-    __shared__ float key_tile[16][64 + 4];
-    __shared__ float query_tile[16][16];
     const int thread = threadIdx.x;
     const int tx = thread & 15, ty = thread >> 4;
     const int row = blockIdx.y;
@@ -551,7 +967,7 @@ void mistral5_attention_scores(
         for (int step = 0; step < 4; ++step) {
             const int k = base + load_k + step;
             key_tile[load_k + step][load] =
-                key_row && k < head_dim ? mistral5_cache_load(key_row, key_base + k, q8) : 0.0f;
+                key_row && k < head_dim ? mistral5_cache_load_t<TYPE>(key_row, key_base + k) : 0.0f;
         }
         query_tile[tx][ty] = head_base + ty < head_end && base + tx < head_dim
             ? query[(head_base + ty) * head_dim + base + tx] : 0.0f;
@@ -570,6 +986,23 @@ void mistral5_attention_scores(
     for (int j = 0; j < 4; ++j)
         if (place_base + tx * 4 + j < count) out[j] = sums[j] * scale;
 }
+extern "C" __global__
+void mistral5_attention_scores(
+    const float* raw, const unsigned char* keys, const int* selected, float* logits,
+    int key_stride, int type, int stride, int heads, int kv_heads, int head_dim,
+    int first, int top_k, int position_tiles
+) {
+    __shared__ float key_tile[16][64 + 4];
+    __shared__ float query_tile[16][16];
+    switch (type) {
+    case 0: mistral5_attention_scores_t<0>(raw, keys, selected, logits, key_stride, type, stride, heads, kv_heads, head_dim, first, top_k, position_tiles, key_tile, query_tile); return;
+    case 2: mistral5_attention_scores_t<2>(raw, keys, selected, logits, key_stride, type, stride, heads, kv_heads, head_dim, first, top_k, position_tiles, key_tile, query_tile); return;
+    case 3: mistral5_attention_scores_t<3>(raw, keys, selected, logits, key_stride, type, stride, heads, kv_heads, head_dim, first, top_k, position_tiles, key_tile, query_tile); return;
+    case 4: mistral5_attention_scores_t<4>(raw, keys, selected, logits, key_stride, type, stride, heads, kv_heads, head_dim, first, top_k, position_tiles, key_tile, query_tile); return;
+    case 5: mistral5_attention_scores_t<5>(raw, keys, selected, logits, key_stride, type, stride, heads, kv_heads, head_dim, first, top_k, position_tiles, key_tile, query_tile); return;
+    default: mistral5_attention_scores_t<1>(raw, keys, selected, logits, key_stride, type, stride, heads, kv_heads, head_dim, first, top_k, position_tiles, key_tile, query_tile); return;
+    }
+}
 
 // Softmax and the weighted sum of values, for up to four heads sharing one
 // value head: a thread per output dimension. Grid (heads in fours x splits,
@@ -579,14 +1012,14 @@ void mistral5_attention_scores(
 // mistral5_attention_reduce to add up. Every split still normalizes over all
 // positions, so the parts only need adding. The shares of a block's positions
 // sit in shared memory, 4 x ceil(top_k / splits) floats, sized by the launch.
-extern "C" __global__
-void mistral5_attention_values(
+template <int TYPE>
+__device__ __forceinline__ void mistral5_attention_values_t(
     const float* logits, const unsigned char* values, const int* selected, float* output,
-    int value_stride, int q8, int heads, int kv_heads, int head_dim, int first, int top_k,
-    int splits, float* partial
+    int value_stride, int type, int heads, int kv_heads, int head_dim, int first, int top_k,
+    int splits, float* partial,
+    float* largest
 ) {
     extern __shared__ float mistral5_shares[];
-    __shared__ float largest[256];
     const int thread = threadIdx.x, threads = blockDim.x;
     const int row = blockIdx.y;
     const int split = blockIdx.x % splits, group = blockIdx.x / splits;
@@ -625,13 +1058,29 @@ void mistral5_attention_values(
         for (int s = begin; s < end; ++s) {
             const long long position = selected ? selected[(long long)row * top_k + s] : s;
             const float value =
-                mistral5_cache_load(values + position * value_stride, kv_head * head_dim + d, q8);
+                mistral5_cache_load_t<TYPE>(values + position * value_stride, kv_head * head_dim + d);
             #pragma unroll
             for (int h = 0; h < 4; ++h)
                 if (h < own) sums[h] = fmaf(mistral5_shares[h * span + s - begin], value, sums[h]);
         }
         for (int h = 0; h < own; ++h)
             out[((long long)row * heads + head_base + h) * head_dim + d] = sums[h] * inverse[h];
+    }
+}
+extern "C" __global__
+void mistral5_attention_values(
+    const float* logits, const unsigned char* values, const int* selected, float* output,
+    int value_stride, int type, int heads, int kv_heads, int head_dim, int first, int top_k,
+    int splits, float* partial
+) {
+    __shared__ float largest[256];
+    switch (type) {
+    case 0: mistral5_attention_values_t<0>(logits, values, selected, output, value_stride, type, heads, kv_heads, head_dim, first, top_k, splits, partial, largest); return;
+    case 2: mistral5_attention_values_t<2>(logits, values, selected, output, value_stride, type, heads, kv_heads, head_dim, first, top_k, splits, partial, largest); return;
+    case 3: mistral5_attention_values_t<3>(logits, values, selected, output, value_stride, type, heads, kv_heads, head_dim, first, top_k, splits, partial, largest); return;
+    case 4: mistral5_attention_values_t<4>(logits, values, selected, output, value_stride, type, heads, kv_heads, head_dim, first, top_k, splits, partial, largest); return;
+    case 5: mistral5_attention_values_t<5>(logits, values, selected, output, value_stride, type, heads, kv_heads, head_dim, first, top_k, splits, partial, largest); return;
+    default: mistral5_attention_values_t<1>(logits, values, selected, output, value_stride, type, heads, kv_heads, head_dim, first, top_k, splits, partial, largest); return;
     }
 }
 
@@ -826,47 +1275,51 @@ __device__ __forceinline__ int mistral5_e2m1_x4(unsigned int codes) {
 }
 
 #define MISTRAL5_MMQ_ROWS 128
-#define MISTRAL5_MMQ_SLOTS 32
 // The int8 product of expert matrices with Q8 activation rows: 128 weight
-// rows by 32 route slots to a block of 256 threads, one m16n8k32 MMA per MX
+// rows by SLOTS route slots to a block of 256 threads, one m16n8k32 MMA per MX
 // block, in the layout and fragments of the corpus's routed MMQ.
 //
-// Tile m is slots [32m, 32m + 32), all of the expert at `matrices[m]` in the
-// device's planar layout (codes, then a scale per 32). `slot_routes` holds a
-// slot's route, or -1 for the padding that ends an expert's last tile. A slot
-// reads activation row route / `used` when `used` > 0 (the chunk's tokens),
-// its own number otherwise; it writes output row route when `scatter` is set,
-// its own number otherwise, and padding writes nothing. Grid (height / 128,
-// tiles).
-extern "C" __global__ __launch_bounds__(256, 1)
-void mistral5_expert_mmq(
+// Tile m is slots [SLOTS m, SLOTS m + SLOTS), all of the expert at
+// `matrices[m]` in the device's planar layout (codes, then a scale per 32).
+// `slot_routes` holds a slot's route, or -1 for the padding that ends an
+// expert's last tile. A slot reads activation row route / `used` when `used`
+// > 0 (the chunk's tokens), its own number otherwise; it writes output row
+// route when `scatter` is set, its own number otherwise, and padding writes
+// nothing. Grid (height / 128, tiles). A wider tile reads each weight tile
+// for more routes; every output sums in the same order at any width.
+//
+// With `q8` set the outputs go on as the down projection's input instead:
+// clamped squared ReLU and Q8 blocks of 32 (int8 values, a half scale), as
+// mistral5_activate_q8 makes them. A warp's 32 rows are one block of every
+// slot it holds, spread over the eight lanes that share `slot`.
+template <int SLOTS>
+__device__ __forceinline__ void mistral5_expert_mmq_t(
     const unsigned long long* matrices, const int* slot_routes, const signed char* vectors,
-    const __half* vector_scales, float* outputs, int width, int height, int used, int scatter
+    const __half* vector_scales, float* outputs, int width, int height, int used, int scatter,
+    signed char* q8, __half* q8_scales, float clamp,
+    int4 (*w_units)[FLYWEIGHT_MMQ_ROW_UNITS], float (*w_scale)[FLYWEIGHT_MMQ_GROUPS],
+    int4 (*a_units)[FLYWEIGHT_MMQ_ROW_UNITS], float (*a_scale)[FLYWEIGHT_MMQ_GROUPS], int* slot_row
 ) {
+    constexpr int FRAGS = SLOTS / 16;   // 8-slot MMA columns per warp
     const int row_base = blockIdx.x * MISTRAL5_MMQ_ROWS;
     const int tile = blockIdx.y;
     if (row_base >= height) return;
-    const int slot_base = tile * MISTRAL5_MMQ_SLOTS;
+    const int slot_base = tile * SLOTS;
     const unsigned char* codes = (const unsigned char*)matrices[tile];
     const unsigned char* scales = codes + (long long)height * (width / 2);
     const int groups = width / 32;
-    __shared__ int4 w_units[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_ROW_UNITS];
-    __shared__ float w_scale[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];
-    __shared__ int4 a_units[MISTRAL5_MMQ_SLOTS][FLYWEIGHT_MMQ_ROW_UNITS];
-    __shared__ float a_scale[MISTRAL5_MMQ_SLOTS][FLYWEIGHT_MMQ_GROUPS];
-    __shared__ int slot_row[MISTRAL5_MMQ_SLOTS];
-    for (int t = threadIdx.x; t < MISTRAL5_MMQ_SLOTS; t += blockDim.x) {
+    for (int t = threadIdx.x; t < SLOTS; t += blockDim.x) {
         const int route = slot_routes[slot_base + t];
         slot_row[t] = route < 0 ? -1 : (used > 0 ? route / used : slot_base + t);
     }
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int warp_row = (warp >> 1) * 32, warp_slot = (warp & 1) * 16;
+    const int warp_row = (warp >> 1) * 32, warp_slot = (warp & 1) * (SLOTS / 2);
     const int quad = lane >> 2, slot = lane & 3;
-    float acc[2][2][4];
+    float acc[2][FRAGS][4];
     #pragma unroll
     for (int rf = 0; rf < 2; ++rf)
         #pragma unroll
-        for (int tf = 0; tf < 2; ++tf)
+        for (int tf = 0; tf < FRAGS; ++tf)
             #pragma unroll
             for (int i = 0; i < 4; ++i) acc[rf][tf][i] = 0.0f;
     for (int base = 0; base < groups; base += FLYWEIGHT_MMQ_GROUPS) {
@@ -893,7 +1346,7 @@ void mistral5_expert_mmq(
             }
             w_scale[r][g] = d;
         }
-        for (int i = threadIdx.x; i < MISTRAL5_MMQ_SLOTS * FLYWEIGHT_MMQ_GROUPS; i += blockDim.x) {
+        for (int i = threadIdx.x; i < SLOTS * FLYWEIGHT_MMQ_GROUPS; i += blockDim.x) {
             const int t = i / FLYWEIGHT_MMQ_GROUPS, g = i % FLYWEIGHT_MMQ_GROUPS;
             const int row = slot_row[t];
             if (row >= 0 && base + g < groups) {
@@ -910,10 +1363,10 @@ void mistral5_expert_mmq(
         __syncthreads();
         #pragma unroll
         for (int g = 0; g < FLYWEIGHT_MMQ_GROUPS; ++g) {
-            int a_low[2], a_high[2];
-            float a_s0[2], a_s1[2];
+            int a_low[FRAGS], a_high[FRAGS];
+            float a_s0[FRAGS], a_s1[FRAGS];
             #pragma unroll
-            for (int tf = 0; tf < 2; ++tf) {
+            for (int tf = 0; tf < FRAGS; ++tf) {
                 const int tb = warp_slot + tf * 8;
                 a_low[tf] = ((const int*)&a_units[tb + quad][g * 2])[slot];
                 a_high[tf] = ((const int*)&a_units[tb + quad][g * 2 + 1])[slot];
@@ -928,7 +1381,7 @@ void mistral5_expert_mmq(
                 ldmatrix_x2_b16(frag_high, &w_units[rb + (lane & 15)][g * 2 + 1]);
                 const float w0 = w_scale[rb + quad][g], w1 = w_scale[rb + quad + 8][g];
                 #pragma unroll
-                for (int tf = 0; tf < 2; ++tf) {
+                for (int tf = 0; tf < FRAGS; ++tf) {
                     int dot[4] = {0, 0, 0, 0};
                     mma_m16n8k32_s8(dot, frag_low, frag_high, a_low[tf], a_high[tf]);
                     #pragma unroll
@@ -939,10 +1392,41 @@ void mistral5_expert_mmq(
             }
         }
     }
+    if (q8) {
+        // Rows past `height` would join a block: the host only asks for this
+        // when height is a multiple of 32.
+        const int group = (row_base + warp_row) >> 5;
+        if (row_base + warp_row >= height) return;
+        #pragma unroll
+        for (int tf = 0; tf < FRAGS; ++tf)
+            #pragma unroll
+            for (int column = 0; column < 2; ++column) {
+                float value[4];
+                float maximum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    value[k] = mistral5_relu2(acc[k >> 1][tf][(k & 1) * 2 + column], clamp);
+                    maximum = fmaxf(maximum, value[k]);
+                }
+                #pragma unroll
+                for (int offset = 4; offset < 32; offset <<= 1)
+                    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
+                const int t = slot_base + warp_slot + tf * 8 + slot * 2 + column;
+                if (slot_routes[t] < 0) continue;
+                const float scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+                signed char* out = q8 + (long long)t * height + row_base + warp_row + quad;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    out[(k >> 1) * 16 + (k & 1) * 8] =
+                        (signed char)max(-127, min(127, __float2int_rn(value[k] / scale)));
+                if (quad == 0) q8_scales[(long long)t * (height / 32) + group] = __float2half(scale);
+            }
+        return;
+    }
     #pragma unroll
     for (int rf = 0; rf < 2; ++rf)
         #pragma unroll
-        for (int tf = 0; tf < 2; ++tf)
+        for (int tf = 0; tf < FRAGS; ++tf)
             #pragma unroll
             for (int item = 0; item < 4; ++item) {
                 const int r = row_base + warp_row + rf * 16 + (item < 2 ? quad : quad + 8);
@@ -952,6 +1436,27 @@ void mistral5_expert_mmq(
                     outputs[(long long)(scatter ? route : slot_base + t) * height + r] = acc[rf][tf][item];
             }
 }
+
+#define MISTRAL5_EXPERT_MMQ(NAME, SLOTS)                                                        \
+extern "C" __global__ __launch_bounds__(256, 1)                                                 \
+void NAME(                                                                                      \
+    const unsigned long long* matrices, const int* slot_routes, const signed char* vectors,    \
+    const __half* vector_scales, float* outputs, int width, int height, int used, int scatter,  \
+    signed char* q8, __half* q8_scales, float clamp                                            \
+) {                                                                                             \
+    __shared__ int4 w_units[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_ROW_UNITS];                        \
+    __shared__ float w_scale[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];                          \
+    __shared__ int4 a_units[SLOTS][FLYWEIGHT_MMQ_ROW_UNITS];                                    \
+    __shared__ float a_scale[SLOTS][FLYWEIGHT_MMQ_GROUPS];                                      \
+    __shared__ int slot_row[SLOTS];                                                             \
+    mistral5_expert_mmq_t<SLOTS>(matrices, slot_routes, vectors, vector_scales, outputs, width, \
+                                 height, used, scatter, q8, q8_scales, clamp, w_units, w_scale, \
+                                 a_units, a_scale,                                              \
+                                 slot_row);                                                     \
+}
+MISTRAL5_EXPERT_MMQ(mistral5_expert_mmq, 32)
+MISTRAL5_EXPERT_MMQ(mistral5_expert_mmq64, 64)
+MISTRAL5_EXPERT_MMQ(mistral5_expert_mmq128, 128)
 
 // The clamped squared ReLU of each row, quantized to Q8 blocks for the down
 // projection: int8 values and a half scale per 32. Grid (width / 256, rows).

@@ -725,12 +725,57 @@ def _layer_norm(x, gain, bias):
     return centered / np.sqrt(np.mean(centered ** 2, -1, keepdims=True) + 1e-6) * gain + bias
 
 
-def cached(rows: np.ndarray, cache_type: str) -> np.ndarray:
-    """What an attention cache of this type gives back for `rows`."""
+_TURBO_CODEBOOKS = {
+    "turbo3": np.array([-2.15194570, -1.34390928, -0.75600528, -0.24509418,
+                        0.24509418, 0.75600528, 1.34390928, 2.15194570]),
+    "turbo4": np.array([-2.73258956, -2.06901721, -1.61804637, -1.25623118,
+                        -0.94234045, -0.65675911, -0.38804829, -0.12839503,
+                        0.12839503, 0.38804829, 0.65675911, 0.94234045,
+                        1.25623118, 1.61804637, 2.06901721, 2.73258956]),
+}
+
+
+def _turbo_rotation(dim: int, stream: int) -> np.ndarray:
+    """native/src/turboquant.h's R = H S, as a matrix."""
+    index = np.arange(dim, dtype=np.uint64)
+    h = (index * 0x9E3779B9 + stream * 0x85EBCA6B + 0x165667B1) & 0xFFFFFFFF
+    h ^= h >> 15
+    h = (h * 0x2545F491) & 0xFFFFFFFF
+    h ^= h >> 13
+    signs = np.where(h & 1, -1.0, 1.0)
+    hadamard = np.ones((1, 1))
+    while len(hadamard) < dim:
+        hadamard = np.block([[hadamard, hadamard], [hadamard, -hadamard]])
+    return hadamard / np.sqrt(dim) * signs
+
+
+def _turbo_cached(rows: np.ndarray, cache_type: str, head_dim: int, stream: int) -> np.ndarray:
+    codebook = _TURBO_CODEBOOKS[cache_type]
+    rotation = _turbo_rotation(head_dim, stream)
+    heads = rows.reshape(len(rows), -1, head_dim)
+    blocks = (heads @ rotation.T).reshape(len(rows), -1, 32)
+    rms = np.sqrt((blocks * blocks).mean(-1, keepdims=True))
+    chosen = codebook[np.abs(blocks / np.where(rms, rms, 1.0) - codebook[:, None, None, None]
+                             ).argmin(0)]
+    fit = (blocks * chosen).sum(-1, keepdims=True) / (chosen * chosen).sum(-1, keepdims=True)
+    scale = np.where(rms, fit, 0.0).astype(np.float16).astype(np.float64)
+    decoded = (scale * chosen).reshape(heads.shape)
+    return (decoded @ rotation).reshape(rows.shape)
+
+
+def cached(rows: np.ndarray, cache_type: str, head_dim: int = 0, stream: int = 0) -> np.ndarray:
+    """What an attention cache of this type gives back for `rows`. A turbo cache
+    rotates heads of `head_dim` under `stream`."""
     if cache_type == "f32":
         return rows
     if cache_type == "f16":
         return rows.astype(np.float16).astype(np.float64)
+    if cache_type == "bf16":
+        bits = rows.astype(np.float32).view(np.uint32).astype(np.uint64)
+        bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+        return bits.astype(np.uint32).view(np.float32).astype(np.float64)
+    if cache_type in _TURBO_CODEBOOKS:
+        return _turbo_cached(rows, cache_type, head_dim, stream)
     assert cache_type == "q8_0"
     padded = np.pad(rows, ((0, 0), (0, -rows.shape[1] % 32))).reshape(len(rows), -1, 32)
     scale = (np.abs(padded).max(-1, keepdims=True) / 127).astype(np.float16).astype(np.float64)
@@ -794,14 +839,14 @@ def reference_logits(
     def attend(stem, x):
         H, D, G = spec.heads, spec.head_dim, spec.kv_heads
         q = (x @ w[stem + "attn_q.weight"].T).reshape(count, H, D)
-        k = cached(x @ w[stem + "attn_k.weight"].T, cache_types[0])
-        v = cached(x @ w[stem + "attn_v.weight"].T, cache_types[1])
+        k = cached(x @ w[stem + "attn_k.weight"].T, cache_types[0], D, 0)
+        v = cached(x @ w[stem + "attn_v.weight"].T, cache_types[1], D, 1)
         k, v = (np.repeat(rows.reshape(count, G, D), H // G, axis=1) for rows in (k, v))
         iq = _layer_norm(x, w[stem + "idx_q_norm.weight"], w[stem + "idx_q_norm.bias"])
         iq = (iq @ w[stem + "idx_wq_b.weight"].T).reshape(count, spec.index_heads, spec.index_dim)
         ik = _layer_norm(x @ w[stem + "idx_wk.weight"].T,
                          w[stem + "idx_k_norm.weight"], w[stem + "idx_k_norm.bias"])
-        ik = cached(ik, cache_types[0])
+        ik = cached(ik, "q8_0" if cache_types[0].startswith("turbo") else cache_types[0])
         mix = x @ w[stem + "idx_weights.weight"].T / np.sqrt(spec.index_heads * spec.index_dim)
         out = np.zeros((count, H, D))
         for t in range(count):
