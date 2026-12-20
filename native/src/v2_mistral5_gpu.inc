@@ -164,6 +164,8 @@ private:
         std::uint32_t type = 0;
         std::uint64_t data = 0;
         int inputs = 0, outputs = 0;
+        // Q8_0 rows stored split (see q8_split_).
+        bool split = false;
     };
     struct Piece { Matrix matrix; std::size_t rows; };
     struct Lanes { std::uint64_t read = 0, keep = 0, add = 0; };
@@ -266,11 +268,21 @@ private:
 
     // Routed experts.
     bool device_experts_ = false, expert_mmq_ = false;
+    // The batched experts on the block-scaled tensor cores (MXFP8 activations;
+    // sm_120a): FLYWEIGHT_MISTRAL5_EXPERT_MX=0 keeps the int8 MMQ.
+    bool expert_mx_ = false;
     // q80_q8_gemm for the Q8_0 products of chunks; FLYWEIGHT_MISTRAL5_Q80_GEMM=0
     // keeps q80_q8_mmq. Its dynamic shared memory: two stages of a 128-row
     // weight window, 128 activation rows and their scales.
     bool q80_gemm_ = false;
     static constexpr std::uint32_t kQ80GemmShared = 2u * (128u * 144u + 128u * 144u + 128u * 8u);
+    // Q8_0 stacks stored split -- each row's quants, then its scales, at the
+    // same stride -- for q80_q8_gemm_split, which loads a weight fragment with
+    // one ldmatrix (about 12% less GEMM time, bit-identical). Only where that
+    // GEMM runs; the decode matvecs have split forms. Its stages also carry
+    // the weight scales. FLYWEIGHT_MISTRAL5_Q8_SPLIT=0 keeps Q8_0 blocks.
+    bool q8_split_ = false;
+    static constexpr std::uint32_t kQ80GemmSplitShared = kQ80GemmShared + 2u * 128u * 8u;
     int batch_routes_ = 0, host_routes_ = 16;
     std::uint64_t arena_ = 0, slot_bytes_ = 0, down_offset_ = 0;
     std::uint32_t cache_slots_ = 0;
@@ -310,10 +322,18 @@ private:
     static constexpr int kRing = 32, kRingBatch = 8;
     // Route slots per tile of the tensor-core expert kernel (MISTRAL5_MMQ_SLOTS).
     static constexpr int kMmqSlots = 32;
+    // MUST match MISTRAL5_MX_STAGES, _A_PITCH and _B_PITCH in the kernels.
+    static constexpr std::uint32_t kMxStages = 3, kMxAPitch = 144, kMxBPitch = 80;
     // A launch's tiles may be wider (mistral5_expert_mmq64, _mmq128): more
     // routes per read of an expert's weights. 0 picks by the routes per
     // expert; FLYWEIGHT_MISTRAL5_MMQ_SLOTS=32, 64 or 128 fixes it.
     int mmq_width_ = 0;
+    // Up to this many rows, dense products read their weights once through
+    // the one-row kernels' arithmetic (FLYWEIGHT_MISTRAL5_FEW_ROWS).
+    int few_rows_ = 8;
+    // fp32 products (the router) of chunks take mistral5_f32_gemm
+    // (FLYWEIGHT_MISTRAL5_F32_GEMM=0 keeps f32_matmul_tiled64).
+    bool f32_gemm_ = true;
     // Tokens after which an expert's past use counts half.
     static constexpr double kHalfLife = 1024.0;
     // Copying an expert over costs about as much host memory traffic as
@@ -441,6 +461,7 @@ private:
                       std::uint8_t* stage, std::uint64_t stage_bytes) {
         stack.type = stored_type(pieces, inputs, exact);
         stack.inputs = inputs;
+        stack.split = stack.type == 8 && q8_split_ && inputs % 256 == 0;
         const auto bytes = stack_bytes(pieces, inputs, exact);
         stack.data = alloc(bytes);
         dense_bytes_ += bytes;
@@ -460,6 +481,7 @@ private:
 #endif
                 {
                     std::vector<float> values(inputs);
+                    std::vector<std::uint8_t> blocks(stack.split ? stride : 0);
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
@@ -468,11 +490,18 @@ private:
                         auto* out = stage + r * stride;
                         if (piece.matrix.type == stack.type) {
                             std::memcpy(out, row, stride);
-                            continue;
+                        } else {
+                            row_decode(row, piece.matrix.type, inputs, values.data());
+                            hf::pack_to(stack.type == 8 ? hf::Target::Q8_0 : hf::Target::F32,
+                                        values.data(), inputs, out);
                         }
-                        row_decode(row, piece.matrix.type, inputs, values.data());
-                        hf::pack_to(stack.type == 8 ? hf::Target::Q8_0 : hf::Target::F32,
-                                    values.data(), inputs, out);
+                        if (stack.split) {
+                            std::memcpy(blocks.data(), out, stride);
+                            for (int b = 0; b < inputs / 32; ++b) {
+                                std::memcpy(out + b * 32, blocks.data() + b * 34 + 2, 32);
+                                std::memcpy(out + inputs + b * 2, blocks.data() + b * 34, 2);
+                            }
+                        }
                     }
                 }
                 check(flyweight_gpu_upload_sync(at, stage, rows * stride), "upload weights");
@@ -512,7 +541,8 @@ private:
                  "mistral5_attention_append", "mistral5_rotate_heads", "mistral5_index_scores", "mistral5_index_select",
                  "mistral5_attention_scores", "mistral5_attention_values", "mistral5_route",
                  "mistral5_expert_rows", "mistral5_expert_tile", "mistral5_expert_combine",
-                 "mistral5_q8_matvec", "mistral5_attention_reduce", "mistral5_expert_mmq",
+                 "mistral5_q8_matvec", "mistral5_q8_matvec_rows", "mistral5_q8_matvec_split",
+                 "mistral5_q8_matvec_rows_split", "mistral5_f32_gemm", "mistral5_attention_reduce", "mistral5_expert_mmq",
                  "mistral5_expert_mmq64", "mistral5_expert_mmq128", "mistral5_attention_mma",
                  "mistral5_attention_merge",
                  "mistral5_activate_q8",
@@ -852,6 +882,10 @@ private:
         expert_mmq_ = tensor_cores_ && !(mmq_setting && mmq_setting[0] == '0');
         const char* attention_setting = std::getenv("FLYWEIGHT_MISTRAL5_ATTENTION_MMA");
         attention_mma_ = tensor_cores_ && !(attention_setting && attention_setting[0] == '0');
+        if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_FEW_ROWS"))
+            few_rows_ = std::max(1, std::atoi(setting));
+        if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_F32_GEMM"))
+            f32_gemm_ = setting[0] != '0';
         if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_MMQ_SLOTS")) {
             const int slots = std::atoi(setting);
             if (slots == 32 || slots == 64 || slots == 128) mmq_width_ = slots;
@@ -859,6 +893,9 @@ private:
         const char* gemm_setting = std::getenv("FLYWEIGHT_MISTRAL5_Q80_GEMM");
         q80_gemm_ = tensor_cores_ && !(gemm_setting && gemm_setting[0] == '0') &&
             flyweight_gpu_kernel_available("q80_q8_gemm");
+        const char* split_setting = std::getenv("FLYWEIGHT_MISTRAL5_Q8_SPLIT");
+        q8_split_ = q80_gemm_ && !(split_setting && split_setting[0] == '0') &&
+            flyweight_gpu_kernel_available("q80_q8_gemm_split");
 
         blocks_.resize(w_.blocks.size());
         for (const auto& block : w_.blocks)
@@ -873,6 +910,12 @@ private:
                 layer->latent == expert_layers_[0]->latent && layer->hidden == expert_layers_[0]->hidden &&
                 layer->count == expert_layers_[0]->count;
         expert_mmq_ = expert_mmq_ && device_experts_;
+        {
+            const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_EXPERT_MX");
+            expert_mx_ = expert_mmq_ && !(setting && setting[0] == '0') &&
+                flyweight_gpu_kernel_available("mistral5_expert_mx128") &&
+                expert_layers_[0]->latent % 128 == 0 && expert_layers_[0]->hidden % 128 == 0;
+        }
         if (device_experts_) {
             const std::uint64_t weights =
                 static_cast<std::uint64_t>(expert_layers_[0]->latent) * expert_layers_[0]->hidden;
@@ -1135,18 +1178,54 @@ private:
         const std::uint64_t matrix = stack.data;
         if (rows == 1) {
             if (stack.type == 8) {
-                launch("mistral5_q8_matvec", tiles(outputs, 8), 1, 256, 0, matrix, input, output,
-                       inputs, outputs);
+                launch(stack.split ? "mistral5_q8_matvec_split" : "mistral5_q8_matvec",
+                       tiles(outputs, 8), 1, 256, 0, matrix, input, output, inputs, outputs);
                 return;
             }
             check(qwen_gpu_matvec_by_type(stack.type, matrix, input, output, inputs, outputs, stream_),
                   "matrix-vector product");
             return;
         }
+        // A few rows (a draft's verification) read the weights once, through
+        // the one-row kernels' arithmetic: the tiled products took 70 ms for
+        // two rows where one row takes 9.
+        if (rows <= few_rows_) {
+            if (stack.type == 8) {
+                for (int r = 0; r < rows; r += 8)
+                    launch(stack.split ? "mistral5_q8_matvec_rows_split" : "mistral5_q8_matvec_rows",
+                           tiles(outputs, 8), 1, 256, 0, matrix,
+                           input + static_cast<std::uint64_t>(r) * inputs * sizeof(float),
+                           output + static_cast<std::uint64_t>(r) * outputs * sizeof(float),
+                           inputs, outputs, std::min(8, rows - r));
+                return;
+            }
+            if (stack.type == 0 || stack.type == 30) {
+                for (int r = 0; r < rows; ++r)
+                    check(qwen_gpu_matvec_by_type(
+                              stack.type, matrix,
+                              input + static_cast<std::uint64_t>(r) * inputs * sizeof(float),
+                              output + static_cast<std::uint64_t>(r) * outputs * sizeof(float),
+                              inputs, outputs, stream_), "matrix-vector product");
+                return;
+            }
+        }
+        if (stack.type == 0 && f32_gemm_ && inputs % 32 == 0 && matrix % 16 == 0 && input % 16 == 0) {
+            launch("mistral5_f32_gemm", tiles(outputs, 64), tiles(rows, 64), 256, 0, matrix, input,
+                   output, inputs, outputs, rows);
+            return;
+        }
         if (stack.type == 0 || stack.type == 30) {
             launch(stack.type == 0 ? "f32_matmul_tiled64" : "bf16_matmul_tiled64",
                    tiles(outputs, 64), tiles(rows, 64), 256, 0, matrix, input, output, inputs,
                    outputs, rows);
+            return;
+        }
+        if (stack.split) {
+            const int scale_stride = inputs / 32 * 2;
+            launch("quantize_q8_blocks_rows", tiles(inputs, 256), rows, 256, 0, input, q8_,
+                   q8_scales_, inputs, scale_stride);
+            launch("q80_q8_gemm_split", tiles(outputs, 128), tiles(rows, 128), 256, kQ80GemmSplitShared,
+                   matrix, q8_, q8_scales_, output, inputs, outputs, rows, scale_stride);
             return;
         }
         const auto* format = flyweight::v2::qwen_format(stack.type);
@@ -1305,17 +1384,18 @@ private:
         const auto& d = g.delta;
         project(block.mixer_in, input_, raw_, rows);
         const int channels = static_cast<int>(d.query_size() + d.key_size() + d.value_size());
-        launch("mistral5_delta_convolve", tiles(channels, 256), rows, 256, 0, raw_, cache.history,
-               block.taps, convolved_, block.mixer_in.outputs, channels, static_cast<int>(g.conv));
         const int heads = static_cast<int>(d.heads), key_dim = static_cast<int>(d.key_dim);
         const int value_dim = static_cast<int>(d.value_dim), updates = static_cast<int>(d.updates);
         const int stride = block.mixer_in.outputs;
         if (wy_ && rows >= wy_min_rows_) {
             const int steps = rows * updates;
             const std::uint64_t factors = wy_constants_, zeros = wy_constants_ + d.heads * sizeof(float);
-            launch("mistral5_delta_expand", steps, heads, 128, 0, raw_, convolved_, block.rates, wy_rows_,
-                   wy_beta_logits_, wy_decay_logits_, stride, heads, key_dim, value_dim, updates,
-                   static_cast<int>(d.update_major), g.decay_lower_bound);
+            // The expansion convolves as it reads (convolved_ is the
+            // sequential kernel's alone).
+            launch("mistral5_delta_expand", steps, heads, 128, 0, raw_, cache.history, block.taps,
+                   block.rates, wy_rows_, wy_beta_logits_, wy_decay_logits_, stride, heads, key_dim,
+                   value_dim, updates, static_cast<int>(d.update_major), static_cast<int>(g.conv),
+                   g.decay_lower_bound);
             launch("mistral5_delta_state_copy", heads * key_dim, 1, 128, 0, cache.delta, wy_state_,
                    key_dim, value_dim, 1);
             const int chunks = static_cast<int>(tiles(steps, 64));
@@ -1334,6 +1414,8 @@ private:
             launch("mistral5_delta_history", tiles(channels, 256), 1, 256, 0, raw_, cache.history, rows,
                    stride, channels, static_cast<int>(g.conv));
         } else {
+            launch("mistral5_delta_convolve", tiles(channels, 256), rows, 256, 0, raw_, cache.history,
+                   block.taps, convolved_, block.mixer_in.outputs, channels, static_cast<int>(g.conv));
             launch("mistral5_delta_chunk", d.heads, 1, 256, 0, raw_, convolved_, cache.history, cache.delta,
                    block.rates, block.gain, mixed_, rows, stride, heads, key_dim, value_dim, updates,
                    static_cast<int>(d.update_major), static_cast<int>(g.conv), g.decay_lower_bound,
@@ -1470,7 +1552,10 @@ private:
         // The routed experts read nothing the mixer writes, so they may start
         // as soon as their inputs are here, and their uploads with them.
         if (device_experts_) {
-            if (expert_mmq_ && count > 1)
+            if (expert_mx_ && count > 1)
+                launch("mistral5_quantize_mx8_rows", tiles(latent, 256), count, 256, 0, latents_, latent_q8_,
+                       latent_q8_scales_, static_cast<int>(latent));
+            else if (expert_mmq_ && count > 1)
                 launch("quantize_q8_blocks_rows", tiles(latent, 256), count, 256, 0, latents_, latent_q8_,
                        latent_q8_scales_, static_cast<int>(latent), static_cast<int>(latent / 32));
             check(flyweight_gpu_event_record(experts_ready_, stream_), "record event");
@@ -1598,6 +1683,20 @@ private:
         const OnExpertStream on_experts(*this);
         const std::uint64_t d_downs = base + tile_count * 8ull, d_routes = d_downs + tile_count * 8ull;
         const int used = static_cast<int>(layer.used), none = 0, scatter = 1;
+        if (expert_mx_) {
+            // MXFP8 activations: latent_q8_ and hidden_q8_ hold E4M3 bytes and
+            // a UE8M0 byte a block.
+            const char* kernel = width == 128 ? "mistral5_expert_mx128"
+                               : width == 64 ? "mistral5_expert_mx64" : "mistral5_expert_mx";
+            const std::uint32_t shared = kMxStages * (width * (kMxAPitch + 4) + 128 * (kMxBPitch + 4));
+            launch(kernel, tiles(F, 128), tile_count, 256, shared, base, d_routes, latent_q8_,
+                   latent_q8_scales_, expert_hidden_, L, F, used, none, hidden_q8_, hidden_q8_scales_,
+                   layer.clamp);
+            const std::uint64_t no_mx = 0;
+            launch(kernel, tiles(L, 128), tile_count, 256, shared, d_downs, d_routes, hidden_q8_,
+                   hidden_q8_scales_, partial_, F, L, none, scatter, no_mx, no_mx, 0.0f);
+            return;
+        }
         const char* kernel = width == 128 ? "mistral5_expert_mmq128"
                            : width == 64 ? "mistral5_expert_mmq64" : "mistral5_expert_mmq";
         // The up projection activates and quantizes its own output (an MX

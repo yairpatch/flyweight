@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 GGUF_UINT32, GGUF_FLOAT32, GGUF_BOOL, GGUF_STRING, GGUF_ARRAY = 4, 6, 7, 8, 9
-F32, MXFP4 = 0, 39
+F32, Q8_0, MXFP4 = 0, 8, 39
 ALIGNMENT = 32
 E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
 
@@ -345,8 +345,10 @@ def _converter_metadata(spec: Mistral5Spec, layout: str) -> dict[str, object]:
 
 def write_gguf(path: Path | str, spec: Mistral5Spec, *, expert_type: int = MXFP4,
                layout: str = "ds4", tensor_overrides: dict[str, np.ndarray | None] | None = None,
-               **metadata_overrides) -> Path:
-    """``layout`` is ``ds4`` (the runtime's own), ``llama`` or ``wide``."""
+               dense_q8: bool = False, **metadata_overrides) -> Path:
+    """``layout`` is ``ds4`` (the runtime's own), ``llama`` or ``wide``.
+    ``dense_q8`` stores every dense matrix whose rows split into 32-blocks as
+    Q8_0 (the reference does not round them: compare runtimes, not answers)."""
     def u32(key, value): return _string(key) + struct.pack("<II", GGUF_UINT32, value)
     def f32(key, value): return _string(key) + struct.pack("<If", GGUF_FLOAT32, value)
     def text(key, value): return _string(key) + struct.pack("<I", GGUF_STRING) + _string(value)
@@ -432,7 +434,11 @@ def write_gguf(path: Path | str, spec: Mistral5Spec, *, expert_type: int = MXFP4
     directory, data = b"", b""
     for name, values in tensors.items():
         kind = expert_type if name in stacks else F32
+        if (kind == F32 and dense_q8 and values.ndim == 2 and values.shape[1] % 32 == 0
+                and name != "token_embd.weight"):
+            kind = Q8_0
         payload = (_mxfp4_blocks(*spec.codes[stacks[name]]) if kind == MXFP4
+                   else _q8_0_blocks(values) if kind == Q8_0
                    else values.astype(np.float32).tobytes())
         shape = values.shape[::-1]
         if layout == "wide":   # as published: every shape padded to four dimensions
@@ -446,6 +452,16 @@ def write_gguf(path: Path | str, spec: Mistral5Spec, *, expert_type: int = MXFP4
     header += b"\0" * (-len(header) % ALIGNMENT)
     Path(path).write_bytes(header + data)
     return Path(path)
+
+
+def _q8_0_blocks(values: np.ndarray) -> bytes:
+    """ggml's Q8_0: per 32 values an fp16 scale max|x| / 127, then 32 int8 codes."""
+    blocks = values.astype(np.float32).reshape(-1, 32)
+    scale = (np.abs(blocks).max(-1, keepdims=True) / 127).astype(np.float16)
+    wide = scale.astype(np.float32)
+    codes = np.clip(np.round(np.divide(blocks, wide, out=np.zeros_like(blocks), where=wide > 0)),
+                    -127, 127).astype(np.int8)
+    return np.concatenate([scale.view(np.uint8), codes.view(np.uint8)], axis=1).tobytes()
 
 
 # --- The published safetensors directory --------------------------------------
@@ -783,12 +799,29 @@ def cached(rows: np.ndarray, cache_type: str, head_dim: int = 0, stream: int = 0
     return (levels * scale).reshape(len(rows), -1)[:, : rows.shape[1]]
 
 
+def mx8_round(x: np.ndarray) -> np.ndarray:
+    """MXFP8 as the device's MX expert kernel rounds activations: blocks of 32
+    along the last axis, scaled by the smallest power of two that keeps them
+    within E4M3's 448, each value rounded to E4M3 (nearest, ties to even)."""
+    blocks = x.reshape(*x.shape[:-1], -1, 32)
+    largest = np.abs(blocks).max(-1, keepdims=True)
+    exponent = np.where(largest > 0, np.ceil(np.log2(np.maximum(largest, 1e-300) / 448.0)), 0.0)
+    scale = np.exp2(np.clip(exponent, -127, 127))
+    v = blocks / scale
+    magnitude = np.abs(v)
+    step = np.exp2(np.maximum(np.floor(np.log2(np.maximum(magnitude, 2.0**-6))), -6.0) - 3.0)
+    rounded = np.minimum(np.round(magnitude / step) * step, 448.0) * np.sign(v)
+    return (rounded * scale).reshape(x.shape)
+
+
 def reference_logits(
     spec: Mistral5Spec, tokens: list[int], cache_types: tuple[str, str] = ("f32", "f32"),
-    embedded: tuple[list[int], np.ndarray] | None = None,
+    embedded: tuple[list[int], np.ndarray] | None = None, mx_experts: bool = False,
 ) -> np.ndarray:
     """float64 logits for every position: [tokens, vocabulary]. `embedded`,
-    (positions, rows), replaces those tokens' embeddings."""
+    (positions, rows), replaces those tokens' embeddings. `mx_experts` rounds
+    the routed experts' inputs to MXFP8 (mx8_round), as the MX kernel does."""
+    quantize = mx8_round if mx_experts else (lambda x: x)
     w = {name: values.astype(np.float64) for name, values in spec.tensors.items()}
     count = len(tokens)
     inputs = w["token_embd.weight"][tokens]
@@ -869,8 +902,8 @@ def reference_logits(
             chosen = np.argsort(-rank, kind="stable")[: spec.used]
             share = _sigmoid(logits[t, chosen])
             for expert, weight in zip(chosen, share / share.sum() * spec.expert_scale):
-                hidden = activate(w[stem + "ffn_up_exps.weight"][expert] @ latent[t])
-                total[t] += weight * (w[stem + "ffn_down_exps.weight"][expert] @ hidden)
+                hidden = activate(w[stem + "ffn_up_exps.weight"][expert] @ quantize(latent[t]))
+                total[t] += weight * (w[stem + "ffn_down_exps.weight"][expert] @ quantize(hidden))
         return _rms(total, w[stem + "moe_up_norm.weight"], spec.epsilon) @ w[stem + "moe_up_proj.weight"].T
 
     for index, (mixer, feed_kind, _, _) in enumerate(spec.blocks()):

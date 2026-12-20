@@ -243,6 +243,25 @@ def test_a_restored_sequence_continues_identically(tmp_path, cache):
             runtime.load_state(snapshot[:-2], slot=1)
 
 
+def test_a_few_rows_read_as_one_token_steps_do(tmp_path):
+    # Mistral's folder holds BF16 dense weights, which the device keeps as
+    # Q8_0: up to 8 rows go through mistral5_q8_matvec_rows, 9 and more through
+    # the tiled products. A few rows (a draft's verification) must give the
+    # logits the same tokens one at a time do.
+    spec = truncate_to_bf16(make_spec(pattern="M*EME"))
+    tokens = _tokens(spec, 60)
+    with Mistral5Runtime(V2Model(write_checkpoint(tmp_path / "nemo", spec)), capacity=64,
+                         mode="gpu", cache_type_k="f32", cache_type_v="f32") as runtime:
+        runtime.eval(tokens[:20])
+        start = runtime.save_state()
+        steps = [runtime.eval([token]) for token in tokens[20:]]
+        runtime.load_state(start)
+        for size in (2, 3, 8, 1, 5, 9):
+            at = runtime.position()
+            logits = runtime.eval(tokens[at : at + size])
+            assert _error(logits, steps[at + size - 1 - 20]) < 1e-5, (at, size)
+
+
 def test_long_reads_borrow_their_chunk_from_the_expert_cache(tmp_path, monkeypatch):
     # Experts big enough for a chunk's buffers to fit in the cache, which holds
     # 120 of the 192. The first read (under the 512 rows of a micro-batch, so

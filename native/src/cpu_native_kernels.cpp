@@ -1479,6 +1479,11 @@ FLYWEIGHT_CPU_NATIVE_KERNEL("k2_half_split_rope", k2_half_split_rope);
 FLYWEIGHT_CPU_NATIVE_KERNEL("qwen_f32_matvec_warp", qwen_f32_matvec_warp);
 FLYWEIGHT_CPU_NATIVE_KERNEL("qwen_f32_matmul_rows", qwen_f32_matmul_rows);
 FLYWEIGHT_CPU_NATIVE_KERNEL("f32_matmul_tiled64", f32_matmul_tiled64);
+// Mistral 5's tiled64 with float4 loads: same arguments, grid and outputs.
+void mistral5_f32_gemm(const Launch& launch, void** arguments) {
+    f32_matmul_tiled64(launch, arguments);
+}
+FLYWEIGHT_CPU_NATIVE_KERNEL("mistral5_f32_gemm", mistral5_f32_gemm);
 FLYWEIGHT_CPU_NATIVE_KERNEL("qwen_f32_matvec", qwen_f32_matvec);
 
 // --- qwen_attention_gate --------------------------------------------------
