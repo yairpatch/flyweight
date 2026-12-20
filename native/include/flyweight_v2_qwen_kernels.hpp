@@ -10783,8 +10783,8 @@ __device__ __forceinline__ void q80_gemm_ldmatrix_x4(int* d, const void* source)
         : "r"((unsigned int)__cvta_generic_to_shared(source)));
 }
 
-extern "C" __global__ __launch_bounds__(256, 1)
-void q80_q8_gemm(
+template <bool kSplit>
+__device__ __forceinline__ void q80_q8_gemm_body(
     const unsigned char* packed, const signed char* vectors,
     const __half* vector_scales, float* outputs,
     const int input_size, const int output_size,
@@ -10809,20 +10809,36 @@ void q80_q8_gemm(
     const int tig = lane & 3;
     // Stage b: weight windows, activation rows, then 8 bytes of activation
     // scales (this step's four halves) per token.
-    #define Q80_GEMM_W(b) (q80_gemm_shared + (b) * Q80_GEMM_STAGE_BYTES)
+    #define Q80_GEMM_W(b) (q80_gemm_shared + (b) * (Q80_GEMM_STAGE_BYTES + (kSplit ? Q80_GEMM_ROWS * 8 : 0)))
     #define Q80_GEMM_A(b) (Q80_GEMM_W(b) + Q80_GEMM_ROWS * Q80_GEMM_RS)
     #define Q80_GEMM_S(b) (Q80_GEMM_A(b) + Q80_GEMM_TOKENS * Q80_GEMM_RS)
+    // Split rows only: 8 bytes of weight scales per row.
+    #define Q80_GEMM_D(b) (Q80_GEMM_S(b) + Q80_GEMM_TOKENS * 8)
     // One quarter of a step's copies. Rows past the matrix and tokens past
     // the batch copy the last real one: their outputs are never stored.
     auto issue = [&](const int step, const int b, const int part) {
         unsigned char* w = Q80_GEMM_W(b);
-        const long long window = (long long)step * 136 - (step & 1) * 8;
-        for (int i = tid + part * 256; i < Q80_GEMM_ROWS * 9; i += 1024) {
-            const int r = i / 9;
-            const int piece = i - r * 9;
-            const int row = min(row_base + r, output_size - 1);
-            q80_gemm_cp16(w + r * Q80_GEMM_RS + piece * 16,
-                          packed + row * row_bytes + window + piece * 16);
+        if (kSplit) {
+            for (int i = tid + part * 256; i < Q80_GEMM_ROWS * 8; i += 1024) {
+                const int r = i >> 3;
+                const int row = min(row_base + r, output_size - 1);
+                q80_gemm_cp16(w + r * Q80_GEMM_RS + (i & 7) * 16,
+                              packed + row * row_bytes + step * 128 + (i & 7) * 16);
+            }
+            if (part == 1 && tid < Q80_GEMM_ROWS) {
+                const int row = min(row_base + tid, output_size - 1);
+                q80_gemm_cp8(Q80_GEMM_D(b) + tid * 8,
+                             packed + row * row_bytes + input_size + step * 8);
+            }
+        } else {
+            const long long window = (long long)step * 136 - (step & 1) * 8;
+            for (int i = tid + part * 256; i < Q80_GEMM_ROWS * 9; i += 1024) {
+                const int r = i / 9;
+                const int piece = i - r * 9;
+                const int row = min(row_base + r, output_size - 1);
+                q80_gemm_cp16(w + r * Q80_GEMM_RS + piece * 16,
+                              packed + row * row_bytes + window + piece * 16);
+            }
         }
         unsigned char* a = Q80_GEMM_A(b);
         for (int i = tid + part * 256; i < Q80_GEMM_TOKENS * 8; i += 1024) {
@@ -10853,7 +10869,16 @@ void q80_q8_gemm(
         asm volatile("cp.async.wait_group 0;");
         __syncthreads();
         const int b = step & 1;
-        const unsigned char* w = Q80_GEMM_W(b) + (step & 1) * 8;
+        const unsigned char* w = Q80_GEMM_W(b) + (kSplit ? 0 : (step & 1) * 8);
+        // Split rows: this thread's weight scales, all four groups of the step.
+        uint2 w_raw[4][2];
+        if (kSplit) {
+            #pragma unroll
+            for (int rf = 0; rf < 4; ++rf)
+                #pragma unroll
+                for (int k = 0; k < 2; ++k)
+                    w_raw[rf][k] = *(const uint2*)(Q80_GEMM_D(b) + (warp_row + rf * 16 + quad + k * 8) * 8);
+        }
         const unsigned char* a = Q80_GEMM_A(b);
         // This thread's eight tokens' scales, all four groups of the step.
         uint2 a_raw[4][2];
@@ -10880,24 +10905,34 @@ void q80_q8_gemm(
             }
             #pragma unroll
             for (int rf = 0; rf < 4; ++rf) {
-                const unsigned char* r0 = w + (warp_row + rf * 16 + quad) * Q80_GEMM_RS + g * 34;
-                const unsigned char* r1 = r0 + 8 * Q80_GEMM_RS;
                 int af[4];
-                if (g & 1) {
-                    af[0] = *(const int*)(r0 + 2 + 4 * tig);
-                    af[1] = *(const int*)(r1 + 2 + 4 * tig);
-                    af[2] = *(const int*)(r0 + 18 + 4 * tig);
-                    af[3] = *(const int*)(r1 + 18 + 4 * tig);
+                float d0, d1;
+                if (kSplit) {
+                    q80_gemm_ldmatrix_x4(af, w + (warp_row + rf * 16 + (lane & 15)) * Q80_GEMM_RS
+                                             + g * 32 + (lane >> 4) * 16);
+                    const unsigned int e0 = (g < 2) ? w_raw[rf][0].x : w_raw[rf][0].y;
+                    const unsigned int e1 = (g < 2) ? w_raw[rf][1].x : w_raw[rf][1].y;
+                    d0 = __half2float(__ushort_as_half((unsigned short)((g & 1) ? (e0 >> 16) : (e0 & 0xffffu))));
+                    d1 = __half2float(__ushort_as_half((unsigned short)((g & 1) ? (e1 >> 16) : (e1 & 0xffffu))));
                 } else {
-                    const int* p0 = (const int*)(r0 + 4 * tig);
-                    const int* p1 = (const int*)(r1 + 4 * tig);
-                    af[0] = (int)__byte_perm(p0[0], p0[1], 0x5432);
-                    af[1] = (int)__byte_perm(p1[0], p1[1], 0x5432);
-                    af[2] = (int)__byte_perm(p0[4], p0[5], 0x5432);
-                    af[3] = (int)__byte_perm(p1[4], p1[5], 0x5432);
+                    const unsigned char* r0 = w + (warp_row + rf * 16 + quad) * Q80_GEMM_RS + g * 34;
+                    const unsigned char* r1 = r0 + 8 * Q80_GEMM_RS;
+                    if (g & 1) {
+                        af[0] = *(const int*)(r0 + 2 + 4 * tig);
+                        af[1] = *(const int*)(r1 + 2 + 4 * tig);
+                        af[2] = *(const int*)(r0 + 18 + 4 * tig);
+                        af[3] = *(const int*)(r1 + 18 + 4 * tig);
+                    } else {
+                        const int* p0 = (const int*)(r0 + 4 * tig);
+                        const int* p1 = (const int*)(r1 + 4 * tig);
+                        af[0] = (int)__byte_perm(p0[0], p0[1], 0x5432);
+                        af[1] = (int)__byte_perm(p1[0], p1[1], 0x5432);
+                        af[2] = (int)__byte_perm(p0[4], p0[5], 0x5432);
+                        af[3] = (int)__byte_perm(p1[4], p1[5], 0x5432);
+                    }
+                    d0 = __half2float(*(const __half*)r0);
+                    d1 = __half2float(*(const __half*)r1);
                 }
-                const float d0 = __half2float(*(const __half*)r0);
-                const float d1 = __half2float(*(const __half*)r1);
                 const float m0 = -12582912.0f * d0;
                 const float m1 = -12582912.0f * d1;
                 #pragma unroll
@@ -10918,6 +10953,7 @@ void q80_q8_gemm(
     #undef Q80_GEMM_W
     #undef Q80_GEMM_A
     #undef Q80_GEMM_S
+    #undef Q80_GEMM_D
     #pragma unroll
     for (int rf = 0; rf < 4; ++rf) {
         const int r0 = row_base + warp_row + rf * 16 + quad;
@@ -10933,6 +10969,29 @@ void q80_q8_gemm(
             }
         }
     }
+}
+
+extern "C" __global__ __launch_bounds__(256, 1)
+void q80_q8_gemm(
+    const unsigned char* packed, const signed char* vectors,
+    const __half* vector_scales, float* outputs,
+    const int input_size, const int output_size,
+    const int rows_total, const int scale_stride) {
+    q80_q8_gemm_body<false>(packed, vectors, vector_scales, outputs, input_size, output_size, rows_total, scale_stride);
+}
+
+// The same product over split rows: a row's quants first, 16-byte aligned,
+// then its fp16 scales (the row stride is unchanged), which Mistral 5 uploads
+// its dense weights as. Every weight fragment is one ldmatrix instead of
+// shared loads and byte permutes: about 12% less time, bit-identical.
+// 2 * (Q80_GEMM_STAGE_BYTES + 1024) (77824) bytes of dynamic shared memory.
+extern "C" __global__ __launch_bounds__(256, 1)
+void q80_q8_gemm_split(
+    const unsigned char* packed, const signed char* vectors,
+    const __half* vector_scales, float* outputs,
+    const int input_size, const int output_size,
+    const int rows_total, const int scale_stride) {
+    q80_q8_gemm_body<true>(packed, vectors, vector_scales, outputs, input_size, output_size, rows_total, scale_stride);
 }
 #endif
 )FLYWEIGHT_CUDA"

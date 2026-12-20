@@ -164,6 +164,8 @@ private:
         std::uint32_t type = 0;
         std::uint64_t data = 0;
         int inputs = 0, outputs = 0;
+        // Q8_0 rows stored split (see q8_split_).
+        bool split = false;
     };
     struct Piece { Matrix matrix; std::size_t rows; };
     struct Lanes { std::uint64_t read = 0, keep = 0, add = 0; };
@@ -274,6 +276,13 @@ private:
     // weight window, 128 activation rows and their scales.
     bool q80_gemm_ = false;
     static constexpr std::uint32_t kQ80GemmShared = 2u * (128u * 144u + 128u * 144u + 128u * 8u);
+    // Q8_0 stacks stored split -- each row's quants, then its scales, at the
+    // same stride -- for q80_q8_gemm_split, which loads a weight fragment with
+    // one ldmatrix (about 12% less GEMM time, bit-identical). Only where that
+    // GEMM runs; the decode matvecs have split forms. Its stages also carry
+    // the weight scales. FLYWEIGHT_MISTRAL5_Q8_SPLIT=0 keeps Q8_0 blocks.
+    bool q8_split_ = false;
+    static constexpr std::uint32_t kQ80GemmSplitShared = kQ80GemmShared + 2u * 128u * 8u;
     int batch_routes_ = 0, host_routes_ = 16;
     std::uint64_t arena_ = 0, slot_bytes_ = 0, down_offset_ = 0;
     std::uint32_t cache_slots_ = 0;
@@ -452,6 +461,7 @@ private:
                       std::uint8_t* stage, std::uint64_t stage_bytes) {
         stack.type = stored_type(pieces, inputs, exact);
         stack.inputs = inputs;
+        stack.split = stack.type == 8 && q8_split_ && inputs % 256 == 0;
         const auto bytes = stack_bytes(pieces, inputs, exact);
         stack.data = alloc(bytes);
         dense_bytes_ += bytes;
@@ -471,6 +481,7 @@ private:
 #endif
                 {
                     std::vector<float> values(inputs);
+                    std::vector<std::uint8_t> blocks(stack.split ? stride : 0);
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
@@ -479,11 +490,18 @@ private:
                         auto* out = stage + r * stride;
                         if (piece.matrix.type == stack.type) {
                             std::memcpy(out, row, stride);
-                            continue;
+                        } else {
+                            row_decode(row, piece.matrix.type, inputs, values.data());
+                            hf::pack_to(stack.type == 8 ? hf::Target::Q8_0 : hf::Target::F32,
+                                        values.data(), inputs, out);
                         }
-                        row_decode(row, piece.matrix.type, inputs, values.data());
-                        hf::pack_to(stack.type == 8 ? hf::Target::Q8_0 : hf::Target::F32,
-                                    values.data(), inputs, out);
+                        if (stack.split) {
+                            std::memcpy(blocks.data(), out, stride);
+                            for (int b = 0; b < inputs / 32; ++b) {
+                                std::memcpy(out + b * 32, blocks.data() + b * 34 + 2, 32);
+                                std::memcpy(out + inputs + b * 2, blocks.data() + b * 34, 2);
+                            }
+                        }
                     }
                 }
                 check(flyweight_gpu_upload_sync(at, stage, rows * stride), "upload weights");
@@ -523,7 +541,8 @@ private:
                  "mistral5_attention_append", "mistral5_rotate_heads", "mistral5_index_scores", "mistral5_index_select",
                  "mistral5_attention_scores", "mistral5_attention_values", "mistral5_route",
                  "mistral5_expert_rows", "mistral5_expert_tile", "mistral5_expert_combine",
-                 "mistral5_q8_matvec", "mistral5_q8_matvec_rows", "mistral5_f32_gemm", "mistral5_attention_reduce", "mistral5_expert_mmq",
+                 "mistral5_q8_matvec", "mistral5_q8_matvec_rows", "mistral5_q8_matvec_split",
+                 "mistral5_q8_matvec_rows_split", "mistral5_f32_gemm", "mistral5_attention_reduce", "mistral5_expert_mmq",
                  "mistral5_expert_mmq64", "mistral5_expert_mmq128", "mistral5_attention_mma",
                  "mistral5_attention_merge",
                  "mistral5_activate_q8",
@@ -874,6 +893,9 @@ private:
         const char* gemm_setting = std::getenv("FLYWEIGHT_MISTRAL5_Q80_GEMM");
         q80_gemm_ = tensor_cores_ && !(gemm_setting && gemm_setting[0] == '0') &&
             flyweight_gpu_kernel_available("q80_q8_gemm");
+        const char* split_setting = std::getenv("FLYWEIGHT_MISTRAL5_Q8_SPLIT");
+        q8_split_ = q80_gemm_ && !(split_setting && split_setting[0] == '0') &&
+            flyweight_gpu_kernel_available("q80_q8_gemm_split");
 
         blocks_.resize(w_.blocks.size());
         for (const auto& block : w_.blocks)
@@ -1156,8 +1178,8 @@ private:
         const std::uint64_t matrix = stack.data;
         if (rows == 1) {
             if (stack.type == 8) {
-                launch("mistral5_q8_matvec", tiles(outputs, 8), 1, 256, 0, matrix, input, output,
-                       inputs, outputs);
+                launch(stack.split ? "mistral5_q8_matvec_split" : "mistral5_q8_matvec",
+                       tiles(outputs, 8), 1, 256, 0, matrix, input, output, inputs, outputs);
                 return;
             }
             check(qwen_gpu_matvec_by_type(stack.type, matrix, input, output, inputs, outputs, stream_),
@@ -1170,7 +1192,8 @@ private:
         if (rows <= few_rows_) {
             if (stack.type == 8) {
                 for (int r = 0; r < rows; r += 8)
-                    launch("mistral5_q8_matvec_rows", tiles(outputs, 8), 1, 256, 0, matrix,
+                    launch(stack.split ? "mistral5_q8_matvec_rows_split" : "mistral5_q8_matvec_rows",
+                           tiles(outputs, 8), 1, 256, 0, matrix,
                            input + static_cast<std::uint64_t>(r) * inputs * sizeof(float),
                            output + static_cast<std::uint64_t>(r) * outputs * sizeof(float),
                            inputs, outputs, std::min(8, rows - r));
@@ -1195,6 +1218,14 @@ private:
             launch(stack.type == 0 ? "f32_matmul_tiled64" : "bf16_matmul_tiled64",
                    tiles(outputs, 64), tiles(rows, 64), 256, 0, matrix, input, output, inputs,
                    outputs, rows);
+            return;
+        }
+        if (stack.split) {
+            const int scale_stride = inputs / 32 * 2;
+            launch("quantize_q8_blocks_rows", tiles(inputs, 256), rows, 256, 0, input, q8_,
+                   q8_scales_, inputs, scale_stride);
+            launch("q80_q8_gemm_split", tiles(outputs, 128), tiles(rows, 128), 256, kQ80GemmSplitShared,
+                   matrix, q8_, q8_scales_, output, inputs, outputs, rows, scale_stride);
             return;
         }
         const auto* format = flyweight::v2::qwen_format(stack.type);

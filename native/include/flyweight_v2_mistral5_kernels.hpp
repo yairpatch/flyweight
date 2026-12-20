@@ -49,6 +49,11 @@ void mistral5_lane_init(const float* embedding, float* lanes, int hidden, int la
 }
 
 // A connection's read and the RMS norm behind it. One block per row.
+// Every load is issued before the first store (the compiler cannot tell the
+// output from the lanes, so a store between them would order every later
+// load behind it), and up to MISTRAL5_LANE_CACHE values per thread stay in
+// registers for the scaling pass. The sum runs in the same order either way.
+#define MISTRAL5_LANE_CACHE 16
 extern "C" __global__
 void mistral5_lane_read(
     const float* lanes, const float* gains, const float* weight, float* output,
@@ -57,18 +62,47 @@ void mistral5_lane_read(
     const long long row = blockIdx.x;
     const float* in = lanes + row * hidden * lane_count;
     float* out = output + row * hidden;
+    float gain[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) gain[k] = k < lane_count ? gains[k] : 0.0f;
+    float value[MISTRAL5_LANE_CACHE];
     float square = 0.0f;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        float value = gains[0] * in[i];
-        for (int k = 1; k < lane_count; ++k) value += gains[k] * in[(long long)k * hidden + i];
-        out[i] = value;
-        square += value * value;
+    #pragma unroll
+    for (int c = 0; c < MISTRAL5_LANE_CACHE; ++c) {
+        const int i = threadIdx.x + c * blockDim.x;
+        value[c] = 0.0f;
+        if (i < hidden) {
+            float v = gain[0] * in[i];
+            if (lane_count <= 4) {
+                #pragma unroll
+                for (int k = 1; k < 4; ++k)
+                    if (k < lane_count) v += gain[k] * in[(long long)k * hidden + i];
+            } else {
+                for (int k = 1; k < lane_count; ++k) v += gains[k] * in[(long long)k * hidden + i];
+            }
+            value[c] = v;
+            square += v * v;
+        }
+    }
+    // Past the cache: the old two-pass form.
+    for (int i = threadIdx.x + MISTRAL5_LANE_CACHE * blockDim.x; i < hidden; i += blockDim.x) {
+        float v = gains[0] * in[i];
+        for (int k = 1; k < lane_count; ++k) v += gains[k] * in[(long long)k * hidden + i];
+        out[i] = v;
+        square += v * v;
     }
     const float scale = rsqrtf(mistral5_block_sum(square) / (float)hidden + epsilon);
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) out[i] *= scale * weight[i];
+    #pragma unroll
+    for (int c = 0; c < MISTRAL5_LANE_CACHE; ++c) {
+        const int i = threadIdx.x + c * blockDim.x;
+        if (i < hidden) out[i] = value[c] * (scale * weight[i]);
+    }
+    for (int i = threadIdx.x + MISTRAL5_LANE_CACHE * blockDim.x; i < hidden; i += blockDim.x)
+        out[i] *= scale * weight[i];
 }
 
 // lane_k = keep[k] * lane_k + add[k] * (update + second). Grid (hidden, rows).
+// All loads go before the first store (see mistral5_lane_read).
 extern "C" __global__
 void mistral5_lane_write(
     float* lanes, const float* keep, const float* add, const float* update,
@@ -80,12 +114,28 @@ void mistral5_lane_write(
     float value = update[row * hidden + i];
     if (second) value += second[row * hidden + i];
     float* lane = lanes + row * hidden * lane_count + i;
+    if (lane_count <= 4) {
+        float old[4], k_keep[4], k_add[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k)
+            if (k < lane_count) {
+                old[k] = lane[(long long)k * hidden];
+                k_keep[k] = keep[k];
+                k_add[k] = add[k];
+            }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k)
+            if (k < lane_count) lane[(long long)k * hidden] = k_keep[k] * old[k] + k_add[k] * value;
+        return;
+    }
     for (int k = 0; k < lane_count; ++k) {
         float* at = lane + (long long)k * hidden;
         *at = keep[k] * *at + add[k] * value;
     }
 }
 
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 extern "C" __global__
 void mistral5_activate(float* values, int count, float clamp) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1752,8 +1802,25 @@ R"FLYWEIGHT_CUDA(
 // once rather than once per code, and the warp's loads cover 272 bytes of the
 // row in a single sweep. Codes come in 16-bit words because a block leaves
 // them only 2-byte aligned. Grid rows / 8, 256 threads.
-extern "C" __global__
-void mistral5_q8_matvec(
+// Block b of a Q8_0 row: its scale and this lane's eight codes (part 0-3) as
+// four 16-bit words. Split rows (Mistral 5's dense weights where q80_q8_gemm_split
+// runs) hold the row's quants first, then its scales.
+template <bool kSplit>
+__device__ __forceinline__ float mistral5_q8_block(const unsigned char* data, int inputs, int b,
+                                                   int part, unsigned int* c) {
+    if (kSplit) {
+        const uint2 codes = *(const uint2*)(data + b * 32 + part * 8);
+        c[0] = codes.x & 0xffffu; c[1] = codes.x >> 16; c[2] = codes.y & 0xffffu; c[3] = codes.y >> 16;
+        return __half2float(__ushort_as_half(*(const unsigned short*)(data + inputs + b * 2)));
+    }
+    const unsigned char* block = data + b * 34;
+    const unsigned short* codes = (const unsigned short*)(block + 2 + part * 8);
+    c[0] = codes[0]; c[1] = codes[1]; c[2] = codes[2]; c[3] = codes[3];
+    return __half2float(__ushort_as_half(*(const unsigned short*)block));
+}
+
+template <bool kSplit>
+__device__ __forceinline__ void mistral5_q8_matvec_body(
     const unsigned char* packed, const float* vector, float* output, int inputs, int outputs
 ) {
     const int lane = threadIdx.x & 31;
@@ -1763,12 +1830,11 @@ void mistral5_q8_matvec(
     const unsigned char* data = packed + (long long)row * blocks * 34;
     float sum = 0.0f;
     for (int b = lane >> 2; b < blocks; b += 8) {
-        const unsigned char* block = data + b * 34;
-        const float scale = __half2float(__ushort_as_half(*(const unsigned short*)block));
-        const unsigned short* codes = (const unsigned short*)(block + 2 + part * 8);
+        unsigned int c[4];
+        const float scale = mistral5_q8_block<kSplit>(data, inputs, b, part, c);
         const float4* x = (const float4*)(vector + b * 32 + part * 8);
         const float4 low = __ldg(x), high = __ldg(x + 1);
-        const unsigned int c0 = codes[0], c1 = codes[1], c2 = codes[2], c3 = codes[3];
+        const unsigned int c0 = c[0], c1 = c[1], c2 = c[2], c3 = c[3];
         float part_sum = (float)(signed char)(c0 & 255u) * low.x;
         part_sum = fmaf((float)(signed char)(c0 >> 8), low.y, part_sum);
         part_sum = fmaf((float)(signed char)(c1 & 255u), low.z, part_sum);
@@ -1783,12 +1849,24 @@ void mistral5_q8_matvec(
         sum += __shfl_down_sync(0xffffffffu, sum, offset);
     if (lane == 0) output[row] = sum;
 }
+extern "C" __global__
+void mistral5_q8_matvec(
+    const unsigned char* packed, const float* vector, float* output, int inputs, int outputs
+) {
+    mistral5_q8_matvec_body<false>(packed, vector, output, inputs, outputs);
+}
+extern "C" __global__
+void mistral5_q8_matvec_split(
+    const unsigned char* packed, const float* vector, float* output, int inputs, int outputs
+) {
+    mistral5_q8_matvec_body<true>(packed, vector, output, inputs, outputs);
+}
 
 // mistral5_q8_matvec over up to 8 rows: each weight block is read once for
 // all of them. A row's sum takes exactly the one-row kernel's steps, so a
 // few rows (a draft's verification) give the logits one-token decode does.
-extern "C" __global__ __launch_bounds__(256)
-void mistral5_q8_matvec_rows(
+template <bool kSplit>
+__device__ __forceinline__ void mistral5_q8_matvec_rows_body(
     const unsigned char* packed, const float* vectors, float* output, int inputs, int outputs,
     int rows
 ) {
@@ -1801,10 +1879,9 @@ void mistral5_q8_matvec_rows(
 #pragma unroll
     for (int r = 0; r < 8; ++r) sum[r] = 0.0f;
     for (int b = lane >> 2; b < blocks; b += 8) {
-        const unsigned char* block = data + b * 34;
-        const float scale = __half2float(__ushort_as_half(*(const unsigned short*)block));
-        const unsigned short* codes = (const unsigned short*)(block + 2 + part * 8);
-        const unsigned int c0 = codes[0], c1 = codes[1], c2 = codes[2], c3 = codes[3];
+        unsigned int c[4];
+        const float scale = mistral5_q8_block<kSplit>(data, inputs, b, part, c);
+        const unsigned int c0 = c[0], c1 = c[1], c2 = c[2], c3 = c[3];
         const float w0 = (float)(signed char)(c0 & 255u), w1 = (float)(signed char)(c0 >> 8);
         const float w2 = (float)(signed char)(c1 & 255u), w3 = (float)(signed char)(c1 >> 8);
         const float w4 = (float)(signed char)(c2 & 255u), w5 = (float)(signed char)(c2 >> 8);
@@ -1833,6 +1910,20 @@ void mistral5_q8_matvec_rows(
             s += __shfl_down_sync(0xffffffffu, s, offset);
         if (lane == 0) output[(long long)r * outputs + row] = s;
     }
+}
+extern "C" __global__ __launch_bounds__(256)
+void mistral5_q8_matvec_rows(
+    const unsigned char* packed, const float* vectors, float* output, int inputs, int outputs,
+    int rows
+) {
+    mistral5_q8_matvec_rows_body<false>(packed, vectors, output, inputs, outputs, rows);
+}
+extern "C" __global__ __launch_bounds__(256)
+void mistral5_q8_matvec_rows_split(
+    const unsigned char* packed, const float* vectors, float* output, int inputs, int outputs,
+    int rows
+) {
+    mistral5_q8_matvec_rows_body<true>(packed, vectors, output, inputs, outputs, rows);
 }
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(

@@ -87,3 +87,21 @@ def test_the_f32_gemm_is_bit_identical_to_tiled64(tmp_path, monkeypatch):
             answers.append([runtime.eval(tokens[:70]), runtime.eval(tokens[70:])])
     for ours, theirs in zip(*answers):
         assert (ours == theirs).all()
+
+
+def test_split_q8_rows_are_bit_identical(tmp_path, monkeypatch):
+    """Q8_0 stacks whose inputs are a multiple of 256 are stored split (quants,
+    then scales) for q80_q8_gemm_split and the split decode matvecs. A chunk,
+    one decoded row and a few rows must give exactly the logits the Q8_0 blocks
+    give. (The CPU backend has no tensor cores, so it never splits.)"""
+    spec = make_spec(pattern="M*EME", hidden=256, heads=8, kv_heads=2, head_dim=32)
+    tokens = _tokens(spec, 120)
+    answers = []
+    for setting in ("0", "1"):
+        monkeypatch.setenv("FLYWEIGHT_MISTRAL5_Q8_SPLIT", setting)
+        with Mistral5Runtime(V2Model(write_gguf(tmp_path / f"m{setting}.gguf", spec, dense_q8=True)),
+                             capacity=256, mode="gpu") as runtime:
+            answers.append([runtime.eval(tokens[:100]), runtime.eval(tokens[100:101]),
+                            runtime.eval(tokens[101:106]), runtime.eval(tokens[106:])])
+    for step, (ours, theirs) in enumerate(zip(*answers)):
+        assert (ours == theirs).all(), step
