@@ -269,7 +269,8 @@ private:
     // Routed experts.
     bool device_experts_ = false, expert_mmq_ = false;
     // The batched experts on the block-scaled tensor cores (MXFP8 activations;
-    // sm_120a): FLYWEIGHT_MISTRAL5_EXPERT_MX=0 keeps the int8 MMQ.
+    // sm_120a): FLYWEIGHT_MISTRAL5_EXPERT_MX=0 keeps the int8 MMQ. Only a
+    // layer whose two matrices are both MXFP4 takes it (mx_layer).
     bool expert_mx_ = false;
     // q80_q8_gemm for the Q8_0 products of chunks; FLYWEIGHT_MISTRAL5_Q80_GEMM=0
     // keeps q80_q8_mmq. Its dynamic shared memory: two stages of a 128-row
@@ -855,6 +856,23 @@ private:
                          keys.size(), now() - mark);
     }
 
+    // Whether the device kernels read an expert matrix of `type` whose rows are
+    // `width` long (mistral5_expert_group): MXFP4 in 32-blocks, the IQ3 types
+    // in super-blocks of 256.
+    static bool device_plane(std::uint32_t type, std::uint32_t width) {
+        if (type == kMxfp4Type) return width % 32 == 0;
+        return (type == kIq3sType || type == kIq3xxsType) && width % 256 == 0;
+    }
+    // Its size on the device: MXFP4 as two planes, the others as stored.
+    static std::uint64_t plane_bytes(std::uint32_t type, std::uint64_t width, std::uint64_t height) {
+        if (type == kMxfp4Type) return height * width / 2 + height * width / 32;
+        return height * row_bytes(type, width);
+    }
+    // Whether a layer's batched experts take the block-scaled kernel.
+    bool mx_layer(const ExpertLayer& layer) const {
+        return expert_mx_ && layer.up_type == kMxfp4Type && layer.down_type == kMxfp4Type;
+    }
+
     void prepare(const FlyweightV2Mistral5Options& options, std::uint32_t slots) {
         const auto& g = w_.geometry;
         compile(options.device);
@@ -903,10 +921,13 @@ private:
                 blocks_[&block - w_.blocks.data()].expert_layer = static_cast<int>(expert_layers_.size());
                 expert_layers_.push_back(&block.experts);
             }
-        // One slot size serves them all, so every expert layer has to agree.
+        // One slot size serves them all, so every expert layer has to agree on
+        // its shape; the slot holds the largest up and down matrix of any.
         device_experts_ = !expert_layers_.empty();
         for (const auto* layer : expert_layers_)
-            device_experts_ &= layer->up_type == kMxfp4Type && layer->down_type == kMxfp4Type &&
+            device_experts_ &= device_plane(layer->up_type, layer->latent) &&
+                device_plane(layer->down_type, layer->hidden) && !(layer->planar &&
+                (layer->up_type != kMxfp4Type || layer->down_type != kMxfp4Type)) &&
                 layer->latent == expert_layers_[0]->latent && layer->hidden == expert_layers_[0]->hidden &&
                 layer->count == expert_layers_[0]->count;
         expert_mmq_ = expert_mmq_ && device_experts_;
@@ -917,10 +938,13 @@ private:
                 expert_layers_[0]->latent % 128 == 0 && expert_layers_[0]->hidden % 128 == 0;
         }
         if (device_experts_) {
-            const std::uint64_t weights =
-                static_cast<std::uint64_t>(expert_layers_[0]->latent) * expert_layers_[0]->hidden;
-            down_offset_ = align(weights / 2 + weights / 32);
-            slot_bytes_ = 2 * down_offset_;
+            std::uint64_t up = 0, down = 0;
+            for (const auto* layer : expert_layers_) {
+                up = std::max(up, plane_bytes(layer->up_type, layer->latent, layer->hidden));
+                down = std::max(down, plane_bytes(layer->down_type, layer->hidden, layer->latent));
+            }
+            down_offset_ = align(up);
+            slot_bytes_ = down_offset_ + align(down);
         }
 
         // Fit: weights, sequences and a minimal expert ring are fixed; the
@@ -1028,8 +1052,8 @@ private:
                      slot_of_.size(), static_cast<double>(cache_slots_ * slot_bytes_) / (1ull << 30),
                      chunk_, static_cast<double>(scratch) / (1ull << 30), lend_max_);
         if (!device_experts_ && !expert_layers_.empty())
-            std::fprintf(stderr, "[flyweight] mistral5: the GPU caches MXFP4 experts only; this "
-                                 "checkpoint's all run on the CPU\n");
+            std::fprintf(stderr, "[flyweight] mistral5: the GPU caches MXFP4, IQ3_S and IQ3_XXS "
+                                 "experts only; this checkpoint's all run on the CPU\n");
     }
 
     void load_weights() {
@@ -1552,7 +1576,7 @@ private:
         // The routed experts read nothing the mixer writes, so they may start
         // as soon as their inputs are here, and their uploads with them.
         if (device_experts_) {
-            if (expert_mx_ && count > 1)
+            if (mx_layer(layer) && count > 1)
                 launch("mistral5_quantize_mx8_rows", tiles(latent, 256), count, 256, 0, latents_, latent_q8_,
                        latent_q8_scales_, static_cast<int>(latent));
             else if (expert_mmq_ && count > 1)
@@ -1633,16 +1657,17 @@ private:
         const std::uint64_t d_downs = base + units * 8, d_begins = d_downs + units * 8;
         const std::uint64_t d_counts = d_begins + units * 4, d_tokens = d_counts + units * 4;
         const std::uint64_t d_places = d_tokens + static_cast<std::uint64_t>(routes) * 4, none = 0;
+        const int up_type = static_cast<int>(layer.up_type), down_type = static_cast<int>(layer.down_type);
         if (tiled) {
             launch("mistral5_expert_tile", tiles(F, 64), tile_count, 256, 0, base, d_begins, d_counts,
-                   d_tokens, none, latents_, expert_hidden_, L, F, 1, layer.clamp);
+                   d_tokens, none, latents_, expert_hidden_, L, F, 1, layer.clamp, up_type);
             launch("mistral5_expert_tile", tiles(L, 64), tile_count, 256, 0, d_downs, d_begins, d_counts,
-                   none, d_places, expert_hidden_, partial_, F, L, 0, 0.0f);
+                   none, d_places, expert_hidden_, partial_, F, L, 0, 0.0f, down_type);
         } else {
             launch("mistral5_expert_rows", tiles(F, 8), routes, 256, 0, base, d_tokens, none, latents_,
-                   expert_hidden_, L, F, 1, layer.clamp);
+                   expert_hidden_, L, F, 1, layer.clamp, up_type);
             launch("mistral5_expert_rows", tiles(L, 8), routes, 256, 0, d_downs, none, d_places,
-                   expert_hidden_, partial_, F, L, 0, 0.0f);
+                   expert_hidden_, partial_, F, L, 0, 0.0f, down_type);
         }
     }
 
@@ -1683,7 +1708,7 @@ private:
         const OnExpertStream on_experts(*this);
         const std::uint64_t d_downs = base + tile_count * 8ull, d_routes = d_downs + tile_count * 8ull;
         const int used = static_cast<int>(layer.used), none = 0, scatter = 1;
-        if (expert_mx_) {
+        if (mx_layer(layer)) {
             // MXFP8 activations: latent_q8_ and hidden_q8_ hold E4M3 bytes and
             // a UE8M0 byte a block.
             const char* kernel = width == 128 ? "mistral5_expert_mx128"
@@ -1704,9 +1729,10 @@ private:
         const std::uint64_t no_q8 = 0;
         launch(kernel, tiles(F, 128), tile_count, 256, 0, base, d_routes, latent_q8_,
                latent_q8_scales_, expert_hidden_, L, F, used, none, hidden_q8_, hidden_q8_scales_,
-               layer.clamp);
+               layer.clamp, static_cast<int>(layer.up_type));
         launch(kernel, tiles(L, 128), tile_count, 256, 0, d_downs, d_routes, hidden_q8_,
-               hidden_q8_scales_, partial_, F, L, none, scatter, no_q8, no_q8, 0.0f);
+               hidden_q8_scales_, partial_, F, L, none, scatter, no_q8, no_q8, 0.0f,
+               static_cast<int>(layer.down_type));
     }
 
     // What a batch of experts occupies of batch_routes_: whole tiles when the
@@ -1715,13 +1741,21 @@ private:
         return expert_mmq_ ? (routes + kMmqSlots - 1) / kMmqSlots * kMmqSlots : routes;
     }
 
-    // One part in `parts` of an expert, in the device's layout: both planes,
-    // neighbouring lanes sharing a byte.
+    // One part in `parts` of an expert, in the device's layout: an MXFP4
+    // matrix as two planes, neighbouring lanes sharing a byte; any other as
+    // the GGUF stores it.
     void stage_expert(const ExpertLayer& layer, int expert, std::uint8_t* out, int part, int parts) const {
         const std::size_t blocks = static_cast<std::size_t>(layer.latent) * layer.hidden / 32;
         const std::size_t begin = blocks * part / parts, end = blocks * (part + 1) / parts;
         const auto& weights = layer.experts[expert];
-        const auto plane = [&](const std::uint8_t* codes, const std::uint8_t* scales, std::uint8_t* to) {
+        const auto plane = [&](std::uint32_t type, std::uint32_t width, std::uint32_t height,
+                               const std::uint8_t* codes, const std::uint8_t* scales, std::uint8_t* to) {
+            if (type != kMxfp4Type) {
+                const std::uint64_t bytes = plane_bytes(type, width, height);
+                const std::uint64_t from = bytes * part / parts, until = bytes * (part + 1) / parts;
+                std::memcpy(to + from, codes + from, until - from);
+                return;
+            }
             auto* to_scales = to + blocks * 16;
             if (layer.planar) {
                 std::memcpy(to + begin * 16, codes + begin * 16, (end - begin) * 16);
@@ -1732,8 +1766,9 @@ private:
             mxfp4_pair_blocks(codes + begin * 17, scales + begin * 17, 17, end - begin,
                               to + begin * 16, to_scales + begin);
         };
-        plane(weights.up, weights.up_scales, out);
-        plane(weights.down, weights.down_scales, out + down_offset_);
+        plane(layer.up_type, layer.latent, layer.hidden, weights.up, weights.up_scales, out);
+        plane(layer.down_type, layer.hidden, layer.latent, weights.down, weights.down_scales,
+              out + down_offset_);
     }
 
     // Copy `count` experts into the ring's next entries and start the uploads.

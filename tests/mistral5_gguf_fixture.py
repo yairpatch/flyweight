@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 GGUF_UINT32, GGUF_FLOAT32, GGUF_BOOL, GGUF_STRING, GGUF_ARRAY = 4, 6, 7, 8, 9
-F32, Q8_0, MXFP4 = 0, 8, 39
+F32, Q8_0, IQ3_XXS, IQ3_S, MXFP4 = 0, 8, 18, 21, 39
 ALIGNMENT = 32
 E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
 
@@ -58,6 +58,8 @@ class Mistral5Spec:
     )
     tensors: dict[str, np.ndarray] = field(default_factory=dict)
     codes: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    # Expert stacks stored in another GGUF type (with_iq_experts): stack -> (type, bytes).
+    packed: dict[str, tuple[int, bytes]] = field(default_factory=dict)
 
     @property
     def vocabulary(self) -> int:
@@ -206,6 +208,105 @@ def _mxfp4_blocks(code: np.ndarray, exponent: np.ndarray) -> bytes:
 
 def _sigmoid(values: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-values.astype(np.float64)))
+
+
+_IQ3_TABLES: dict[str, np.ndarray] = {}
+
+
+def _iq3_tables() -> dict[str, np.ndarray]:
+    """iq3s_grid (512 x 4), iq3xxs_grid (256 x 4) and ksigns_iq2xs (128 sign
+    bytes), parsed from the runtime's header as the Nemotron fixture does;
+    those tables are llama.cpp's, checked entry for entry."""
+    if not _IQ3_TABLES:
+        import re
+        header = (Path(__file__).resolve().parents[1] / "native" / "src"
+                  / "qwen_iq_tables.h").read_text()
+
+        def table(name: str, size: int) -> np.ndarray:
+            body = header.split(f"{name}[{size}] = {{", 1)[1].split("};", 1)[0]
+            values = np.array([int(v) for v in re.findall(r"\d+", body)], np.uint64)
+            assert values.size == size, name
+            return values
+
+        for key, name, size in (("iq3s", "kIq3sGrid", 512), ("iq3xxs", "kIq3xxsGrid", 256)):
+            words = table(name, size)
+            _IQ3_TABLES[key] = ((words[:, None] >> (8 * np.arange(4, dtype=np.uint64)))
+                                & 0xFF).astype(np.float64)
+        _IQ3_TABLES["signs"] = table("kIq2xxsSigns", 128).astype(np.uint8)
+    return _IQ3_TABLES
+
+
+def _iq3_d(blocks: np.ndarray, unit: np.ndarray) -> np.ndarray:
+    """The f16 super-block scale keeping each block at the rms of the values
+    it stands for."""
+    target = np.sqrt(np.mean(blocks * blocks, axis=1))
+    return (target / np.maximum(np.sqrt(np.mean(unit * unit, axis=1)), 1e-30)).astype(np.float16)
+
+
+def pack_iq3_s(values: np.ndarray, rng) -> tuple[bytes, np.ndarray]:
+    """ggml IQ3_S, 110 bytes per 256 values: f16 d, qs[64], qh[8], signs[32],
+    scales[4]. Group g (32 values) is the grid entries qs[8g + k] | bit k of
+    qh[g] << 8, under d * (1 + 2 * nibble g), each byte of signs[4g + k / 2]
+    negating its entry's four values. Random codes -- any well-formed block
+    serves -- and the values they decode to."""
+    grid = _iq3_tables()["iq3s"]
+    blocks = values.reshape(-1, 256).astype(np.float64)
+    count = len(blocks)
+    qs = rng.integers(0, 256, (count, 8, 8))
+    qh = rng.integers(0, 256, (count, 8))
+    signs = rng.integers(0, 256, (count, 8, 4))
+    scales = rng.integers(0, 16, (count, 8))
+    entries = qs | (((qh[:, :, None] >> np.arange(8)) & 1) << 8)
+    negate = (signs[:, :, :, None] >> np.arange(8)) & 1          # [count, 8, 4, 8]
+    magnitudes = grid[entries].reshape(count, 8, 4, 8)            # entries 2k, 2k + 1 by byte k
+    unit = ((1 + 2 * scales)[:, :, None, None] * magnitudes
+            * np.where(negate == 1, -1.0, 1.0)).reshape(count, 256)
+    d = _iq3_d(blocks, unit)
+    raw = np.concatenate([
+        d.view(np.uint8).reshape(count, 2), qs.reshape(count, 64).astype(np.uint8),
+        qh.astype(np.uint8), signs.reshape(count, 32).astype(np.uint8),
+        (scales[:, 0::2] | (scales[:, 1::2] << 4)).astype(np.uint8)], axis=1)
+    decoded = d.astype(np.float64)[:, None] * unit
+    return raw.tobytes(), decoded.astype(np.float32).reshape(values.shape)
+
+
+def pack_iq3_xxs(values: np.ndarray, rng) -> tuple[bytes, np.ndarray]:
+    """ggml IQ3_XXS, 98 bytes per 256 values: f16 d, qs[64], then a word per
+    group of 32: four 7-bit sign selectors (ksigns_iq2xs, one per eight values)
+    under a 4-bit scale, d * (0.5 + scale) / 2."""
+    tables = _iq3_tables()
+    blocks = values.reshape(-1, 256).astype(np.float64)
+    count = len(blocks)
+    qs = rng.integers(0, 256, (count, 8, 8))
+    selectors = rng.integers(0, 128, (count, 8, 4))
+    scales = rng.integers(0, 16, (count, 8))
+    negate = (tables["signs"][selectors][..., None] >> np.arange(8)) & 1   # [count, 8, 4, 8]
+    magnitudes = tables["iq3xxs"][qs].reshape(count, 8, 4, 8)
+    unit = ((0.5 + scales)[:, :, None, None] * 0.5 * magnitudes
+            * np.where(negate == 1, -1.0, 1.0)).reshape(count, 256)
+    d = _iq3_d(blocks, unit)
+    words = (scales.astype(np.uint32) << 28) | sum(
+        selectors[:, :, k].astype(np.uint32) << (7 * k) for k in range(4))
+    raw = np.concatenate([d.view(np.uint8).reshape(count, 2), qs.reshape(count, 64).astype(np.uint8),
+                          words.astype("<u4").view(np.uint8).reshape(count, 32)], axis=1)
+    decoded = d.astype(np.float64)[:, None] * unit
+    return raw.tobytes(), decoded.astype(np.float32).reshape(values.shape)
+
+
+def with_iq_experts(spec: Mistral5Spec, types: dict[str, int], seed: int = 5) -> Mistral5Spec:
+    """The spec with the expert stacks named in `types` (``blk.N.ffn_up_exps``
+    or ``blk.N.ffn_down_exps``) stored as IQ3_S or IQ3_XXS instead of MXFP4,
+    as Unsloth's mixes store some of the published model's down projections:
+    random codes at each stack's scale, and the reference made of what they
+    decode to. Rows must be a multiple of 256 long."""
+    rng = np.random.default_rng(seed)
+    packers = {IQ3_S: pack_iq3_s, IQ3_XXS: pack_iq3_xxs}
+    tensors, packed = dict(spec.tensors), dict(spec.packed)
+    for stack, kind in types.items():
+        raw, decoded = packers[kind](spec.tensors[stack + ".weight"], rng)
+        tensors[stack + ".weight"] = decoded
+        packed[stack] = (kind, raw)
+    return Mistral5Spec(**{**spec.__dict__, "tensors": tensors, "packed": packed})
 
 
 # runtime name -> (llama.cpp's, the wide_res conversions'), per kind of block.
@@ -437,9 +538,12 @@ def write_gguf(path: Path | str, spec: Mistral5Spec, *, expert_type: int = MXFP4
         if (kind == F32 and dense_q8 and values.ndim == 2 and values.shape[1] % 32 == 0
                 and name != "token_embd.weight"):
             kind = Q8_0
-        payload = (_mxfp4_blocks(*spec.codes[stacks[name]]) if kind == MXFP4
-                   else _q8_0_blocks(values) if kind == Q8_0
-                   else values.astype(np.float32).tobytes())
+        if name in stacks and stacks[name] in spec.packed:
+            kind, payload = spec.packed[stacks[name]]
+        else:
+            payload = (_mxfp4_blocks(*spec.codes[stacks[name]]) if kind == MXFP4
+                       else _q8_0_blocks(values) if kind == Q8_0
+                       else values.astype(np.float32).tobytes())
         shape = values.shape[::-1]
         if layout == "wide":   # as published: every shape padded to four dimensions
             shape += (1,) * (4 - len(shape))
