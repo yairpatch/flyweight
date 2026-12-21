@@ -11,7 +11,7 @@ import pytest
 
 from flyweight.v2 import Mistral5Runtime, V2Model, _library
 from tests.mistral5_gguf_fixture import make_spec, reference_logits, write_gguf
-from tests.test_v2_mistral5_device import EXACT, _error, _tokens
+from tests.test_v2_mistral5_device import EXACT, IQ_SLOT_BYTES, _error, _iq_spec, _tokens
 
 
 def _gpu_available() -> bool:
@@ -39,6 +39,38 @@ def test_batched_experts_match_the_reference(tmp_path, monkeypatch, mmq, toleran
             assert _error(runtime.eval(tokens[:150]), expected[149]) < tolerance
             for at in range(150, 160):
                 assert _error(runtime.eval([tokens[at]]), expected[at]) < tolerance, at
+
+
+@pytest.mark.parametrize("mmq, mx, tolerance", [
+    ("0", "0", EXACT), ("1", "0", 2e-2), ("1", "1", 5e-2),
+], ids=["float", "q8", "mx"])
+def test_batched_iq3_experts_match_the_reference(tmp_path, monkeypatch, mmq, mx, tolerance):
+    """IQ3_S and IQ3_XXS matrices beside MXFP4 ones (Unsloth's mixes), in
+    chunks of 50 so that every expert takes the batched kernel. Those decode
+    the IQ3 groups exactly: the int8 kernel stays within what its 8-bit
+    activations cost. With the block-scaled kernel on (sm_120a), only the
+    all-MXFP4 layer takes it, its inputs rounded to MXFP8; an IQ3 matrix read
+    as MXFP4 would be garbage. (Decoded steps after a rounded chunk are left
+    out: on this random fixture a near tie in the routing flips now and then.)"""
+    monkeypatch.setenv("FLYWEIGHT_MISTRAL5_HOST_ROUTES", "0")
+    monkeypatch.setenv("FLYWEIGHT_MISTRAL5_EXPERT_MMQ", mmq)
+    monkeypatch.setenv("FLYWEIGHT_MISTRAL5_EXPERT_MX", mx)
+    if mx == "1" and not _mx_kernels():
+        pytest.skip("the block-scaled kernels need sm_120a")
+    spec = _iq_spec()
+    tokens = _tokens(spec, 210)
+    expected = reference_logits(spec, tokens)
+    for cache_slots in (5, 1000):
+        with Mistral5Runtime(
+            V2Model(write_gguf(tmp_path / "m.gguf", spec)), capacity=256, mode="gpu",
+            chunk_tokens=64, expert_cache_bytes=cache_slots * IQ_SLOT_BYTES,
+        ) as runtime:
+            for at in range(0, 200, 50):
+                logits = runtime.eval(tokens[at : at + 50])
+                assert _error(logits, expected[at + 49]) < tolerance, (cache_slots, at)
+            if mmq == "0":
+                for at in range(200, 210):
+                    assert _error(runtime.eval([tokens[at]]), expected[at]) < tolerance, at
 
 
 def test_mx_experts_round_as_mxfp8(tmp_path, monkeypatch):

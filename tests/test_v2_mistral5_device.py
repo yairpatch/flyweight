@@ -15,8 +15,8 @@ import pytest
 from flyweight.v2 import Mistral5Runtime, V2Error, V2Model
 from flyweight.vision import ImageInput
 from tests.mistral5_gguf_fixture import (
-    make_spec, make_vision, reference_logits, reference_vision_rows, truncate_to_bf16,
-    write_checkpoint, write_gguf,
+    IQ3_S, IQ3_XXS, make_spec, make_vision, reference_logits, reference_vision_rows,
+    truncate_to_bf16, with_iq_experts, write_checkpoint, write_gguf,
 )
 
 EXACT = 3e-5      # float32 arithmetic against float64
@@ -121,6 +121,53 @@ def test_host_experts_of_another_type_still_run(tmp_path):
     with Mistral5Runtime(model, capacity=32, mode="gpu") as runtime:
         assert runtime.stats["expert_slots"] == 0
         assert _error(runtime.eval(tokens), expected[-1]) < EXACT
+
+
+def _iq_spec():
+    """Unsloth's NemoChonk mixes keep every up projection MXFP4 and store some
+    layers' down projections as IQ3_S or IQ3_XXS. Here one layer of each kind,
+    and a third with an IQ3_S up projection besides."""
+    spec = make_spec(pattern="MEMEME", experts=24, used=4, latent=256, expert_hidden=256)
+    return with_iq_experts(spec, {"blk.1.ffn_down_exps": IQ3_S, "blk.2.ffn_down_exps": IQ3_XXS,
+                                  "blk.2.ffn_up_exps": IQ3_S})
+
+
+# The largest up and down matrices of any layer: MXFP4's 256 x 256, codes and scales.
+IQ_SLOT_BYTES = 2 * (256 * 256 // 2 + 256 * 256 // 32)
+
+
+@pytest.mark.parametrize("cache_slots", [1, 5, 1000])
+@pytest.mark.parametrize("host_routes", ["0", "4", "1000"], ids=["stream", "mixed", "host"])
+def test_iq3_experts_run_beside_mxfp4_ones(tmp_path, monkeypatch, host_routes, cache_slots):
+    """The device caches IQ3 matrices as the GGUF stores them, in the slots the
+    MXFP4 layers use; wherever an expert runs the answer is the reference's."""
+    monkeypatch.setenv("FLYWEIGHT_MISTRAL5_HOST_ROUTES", host_routes)
+    spec = _iq_spec()
+    tokens = _tokens(spec, 200)
+    expected = reference_logits(spec, tokens)
+    with Mistral5Runtime(
+        _open(tmp_path, spec), capacity=256, mode="gpu", chunk_tokens=64,
+        expert_cache_bytes=cache_slots * IQ_SLOT_BYTES,
+    ) as runtime:
+        assert runtime.stats["expert_slots"] == min(cache_slots, 3 * 24)
+        assert _error(runtime.eval(tokens[:150]), expected[149]) < EXACT
+        for at in range(150, 170):
+            assert _error(runtime.eval([tokens[at]]), expected[at]) < EXACT, at
+        assert runtime.stats["expert_uploads"] > 0
+
+
+def test_iq3_experts_in_llamas_layout(tmp_path):
+    """The layout of the published IQ3 mixes: llama.cpp's `nemochonk`."""
+    spec = _iq_spec()
+    tokens = _tokens(spec, 60)
+    expected = reference_logits(spec, tokens)
+    model = V2Model(write_gguf(tmp_path / "m.gguf", spec, layout="llama"))
+    with Mistral5Runtime(model, capacity=64, mode="gpu") as runtime:
+        assert runtime.stats["expert_slots"] > 0
+        for size in (40, 1, 1, 2, 16):
+            at = runtime.position()
+            logits = runtime.eval(tokens[at : at + size])
+            assert _error(logits, expected[at + size - 1]) < EXACT, at
 
 
 def test_the_published_layout_streams_the_same_experts(tmp_path, monkeypatch):

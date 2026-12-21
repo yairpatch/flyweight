@@ -19,6 +19,7 @@ using flyweight::v2::bailing::row_kernel;
 using flyweight::v2::bailing::short_conv_step;
 
 constexpr std::uint32_t kMxfp4Type = 39;
+constexpr std::uint32_t kIq3xxsType = 18, kIq3sType = 21;
 
 // One routed expert's two projections. For MXFP4 the scales have their own
 // pointers (see Mxfp4View); every other storage only uses the codes.

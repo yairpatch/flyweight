@@ -428,7 +428,7 @@ inline bool simd_dot_avx512_type(std::uint32_t type) {
 inline bool simd_dot_avx2_type(std::uint32_t type) {
     return type == 1 || type == 8 || type == 10 || type == 11 || type == 12 ||
            type == 13 || type == 14 || type == 16 || type == 17 || type == 18 ||
-           type == 22 || type == 23 || type == 30 || type == 40;
+           type == 21 || type == 22 || type == 23 || type == 30 || type == 40;
 }
 // The row-length granule each SIMD kernel assumes. f16/bf16 kernels carry
 // their own scalar tails, so any length is admissible.
