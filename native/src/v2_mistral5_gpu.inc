@@ -61,6 +61,8 @@ public:
         if (stream_) flyweight_gpu_stream_sync(stream_);
         if (copy_stream_) flyweight_gpu_stream_sync(copy_stream_);
         if (expert_stream_) flyweight_gpu_stream_sync(expert_stream_);
+        for (const auto graph : graphs_)
+            if (graph && graph != kNoGraph) flyweight_gpu_graph_destroy(graph);
         for (const auto event : events_) flyweight_gpu_event_destroy(event);
         for (const auto pointer : device_memory_) flyweight_gpu_free(pointer);
         for (const auto pointer : segments_) flyweight_gpu_free(pointer);
@@ -325,10 +327,31 @@ private:
         double routes = 0, stage = 0, ring = 0, host = 0;
         std::uint64_t uploads = 0;
     } timing_;
+    // The same for one-row forwards, summed over 128 of them: the whole
+    // token, waiting for routes, computing experts, and waiting for the
+    // logits; the rest is the host queueing kernels.
+    struct StepTiming {
+        int tokens = 0;
+        double total = 0, routes = 0, host = 0, tail = 0, stage = 0;
+        std::uint64_t hits = 0, misses = 0, uploads = 0;
+    } steps_;
     static double now() {
         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
     std::unique_ptr<VisionTower> vision_;
+
+    // A one-row forward queues the same kernels with the same arguments
+    // every token, but for attention, which depends on the position, and the
+    // routed experts, which depend on the routes. Each block's runs of them
+    // are captured as CUDA graphs on first use and replayed: one call to the
+    // driver in place of four to eleven, which is where a token's host time
+    // goes on Windows (WDDM), at 8-12 us a launch. Per sequence, as a graph
+    // holds the addresses of its state. FLYWEIGHT_MISTRAL5_GRAPHS=0 queues
+    // every kernel itself.
+    enum Segment { kRouting, kMixerFeed, kCombine, kCombineHost, kSegments };
+    static constexpr std::uint64_t kNoGraph = ~0ull;
+    bool graphs_on_ = true;
+    std::vector<std::uint64_t> graphs_;   // 0 not captured yet, kNoGraph cannot be
 
     // As in flyweight_v2.h.
     static constexpr std::int32_t kCacheF32 = 0, kCacheF16 = 1, kCacheBF16 = 2, kCacheQ8 = 3,
@@ -1116,6 +1139,8 @@ private:
                           [](const auto& block) { return block.layout.mixer == Mixer::delta; }) &&
               !(wy_setting && wy_setting[0] == '0');
         if (wy_setting && std::atoi(wy_setting) > 0) wy_min_rows_ = std::atoi(wy_setting);
+        if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_GRAPHS"))
+            graphs_on_ = setting[0] != '0';
         const char* lend_setting = std::getenv("FLYWEIGHT_MISTRAL5_LEND");
         const bool lending = device_experts_ && !options.chunk_tokens &&
             !(lend_setting && lend_setting[0] == '0');
@@ -1476,6 +1501,37 @@ private:
         for (int at = 0; at < count; at += micro_) body(at, std::min(micro_, count - at));
     }
 
+    // Queue `body` on stream_: through its graph, captured here the first
+    // time, or directly when there is none to use (`graph` null).
+    template <typename Body> void replay(std::uint64_t* graph, Body&& body) {
+        if (!graph || *graph == kNoGraph) {
+            body();
+            return;
+        }
+        if (!*graph) {
+            if (flyweight_gpu_graph_begin(stream_) != 0) {
+                *graph = kNoGraph;
+                body();
+                return;
+            }
+            try {
+                body();
+            } catch (...) {
+                std::uint64_t dropped = 0;
+                if (flyweight_gpu_graph_end(stream_, &dropped) == 0) flyweight_gpu_graph_destroy(dropped);
+                *graph = kNoGraph;
+                throw;
+            }
+            // A capture queues nothing: without a graph the body runs again.
+            if (flyweight_gpu_graph_end(stream_, graph) != 0 || !*graph) {
+                *graph = kNoGraph;
+                body();
+                return;
+            }
+        }
+        check(flyweight_gpu_graph_launch(*graph, stream_), "replay a block's kernels");
+    }
+
     // --- The forward ---------------------------------------------------------------
 
     void forward(Sequence& sequence, const std::uint32_t* tokens, int count, float* logits,
@@ -1485,8 +1541,9 @@ private:
         // The staging buffers below may still be feeding the previous chunk.
         check(flyweight_gpu_stream_sync(stream_), "finish the previous chunk");
         const bool timed = timing_.on && count >= 32;
-        const double started = timed ? now() : 0.0;
-        if (timed) timing_ = Timing{true};
+        const bool step = timing_.on && count == 1;
+        const double started = timing_.on ? now() : 0.0;
+        if (timed || step) timing_ = Timing{true};
         const auto stride = row_bytes(w_.embedding.type, n);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(matvec_threads()) if (count >= 32)
@@ -1512,38 +1569,58 @@ private:
         }
         int admissions = kAdmitPerChunk;
 
+        // The chunk buffers a graph names are the base ones: not while lent.
+        std::uint64_t* graphs = nullptr;
+        if (graphs_on_ && count == 1 && !lent_slots_) {
+            if (graphs_.empty()) graphs_.assign(sequences_.size() * blocks_.size() * kSegments, 0);
+            graphs = graphs_.data() + (&sequence - sequences_.data()) * blocks_.size() * kSegments;
+        }
         for (std::size_t b = 0; b < blocks_.size(); ++b) {
             const auto& layout = w_.blocks[b].layout;
             const auto& block = blocks_[b];
-            if (layout.feed == Feed::experts) start_routing(b, count);
-            if (layout.mixer == Mixer::delta) {
-                each_micro(count, [&](int at, int rows) {
-                    read(at, rows, block.mixer_lanes.read, block.mixer_norm, input_);
-                    delta(block, sequence.blocks[b], rows);
-                    write(at, rows, block.mixer_lanes, 0);
-                });
-            } else if (layout.mixer == Mixer::attention) {
+            const auto graph = [&](Segment segment) { return graphs ? graphs + b * kSegments + segment : nullptr; };
+            const bool experts = layout.feed == Feed::experts;
+            // With a single micro-batch the shared expert can run while the
+            // host is still looking at the routes.
+            const bool early = experts && count <= micro_;
+            if (experts) {
+                replay(graph(kRouting), [&] { queue_routing(b, count); });
+                routed(b, count);
+            }
+            if (layout.mixer == Mixer::attention) {
                 each_micro(count, [&](int at, int rows) {
                     read(at, rows, block.mixer_lanes.read, block.mixer_norm, input_);
                     attention(block, sequence.blocks[b], static_cast<int>(sequence.position) + at, rows);
                     write(at, rows, block.mixer_lanes, 0);
                 });
             }
-            if (layout.feed == Feed::dense) {
-                each_micro(count, [&](int at, int rows) {
-                    feed_forward(b, at, rows);
-                    write(at, rows, block.feed_lanes, 0);
+            if (layout.mixer == Mixer::delta || layout.feed == Feed::dense || early) {
+                replay(graph(kMixerFeed), [&] {
+                    if (layout.mixer == Mixer::delta) {
+                        each_micro(count, [&](int at, int rows) {
+                            read(at, rows, block.mixer_lanes.read, block.mixer_norm, input_);
+                            delta(block, sequence.blocks[b], rows);
+                            write(at, rows, block.mixer_lanes, 0);
+                        });
+                    }
+                    if (layout.feed == Feed::dense) {
+                        each_micro(count, [&](int at, int rows) {
+                            feed_forward(b, at, rows);
+                            write(at, rows, block.feed_lanes, 0);
+                        });
+                    } else if (early) {
+                        feed_forward(b, 0, count);
+                    }
                 });
-            } else if (layout.feed == Feed::experts) {
-                // With a single micro-batch the shared expert can run while the
-                // host is still looking at the routes.
-                const bool early = count <= micro_;
-                if (early) feed_forward(b, 0, count);
+            }
+            if (experts) {
                 const std::uint64_t host = run_experts(b, count, admissions);
-                each_micro(count, [&](int at, int rows) {
-                    if (!early) feed_forward(b, at, rows);
-                    combine(b, at, rows, host);
-                    write(at, rows, block.feed_lanes, second_);
+                replay(graph(host ? kCombineHost : kCombine), [&] {
+                    each_micro(count, [&](int at, int rows) {
+                        if (!early) feed_forward(b, at, rows);
+                        combine(b, at, rows, host);
+                        write(at, rows, block.feed_lanes, second_);
+                    });
                 });
             }
         }
@@ -1564,8 +1641,32 @@ private:
         project(output_, input_, logits_, 1);
         const std::uint64_t bytes = static_cast<std::uint64_t>(g.vocab) * sizeof(float);
         check(flyweight_gpu_download(stage_logits_, logits_, bytes, stream_), "download logits");
+        const double queued = step ? now() : 0.0;
         check(flyweight_gpu_stream_sync(stream_), "finish the forward");
         std::memcpy(logits, stage_logits_, bytes);
+        if (step) {
+            const double done = now();
+            steps_.total += done - started;
+            steps_.tail += done - queued;
+            steps_.routes += timing_.routes;
+            steps_.host += timing_.host;
+            steps_.stage += timing_.stage + timing_.ring;
+            steps_.uploads += timing_.uploads;
+            if (++steps_.tokens == 128) {
+                const double ms = 1000.0 / steps_.tokens;
+                const auto hits = hits_ - steps_.hits, misses = misses_ - steps_.misses;
+                std::fprintf(stderr, "[flyweight] mistral5 timing: 128 steps of %.2f ms; waits for routes "
+                             "%.2f, computes experts %.2f, waits for the logits %.2f, stages %.1f experts %.2f, "
+                             "queues %.2f; %.1f%% of the experts cached\n",
+                             steps_.total * ms, steps_.routes * ms, steps_.host * ms, steps_.tail * ms,
+                             steps_.uploads * ms / 1000.0, steps_.stage * ms,
+                             (steps_.total - steps_.routes - steps_.host - steps_.tail - steps_.stage) * ms,
+                             hits + misses ? 100.0 * hits / (hits + misses) : 0.0);
+                steps_ = StepTiming{};
+                steps_.hits = hits_;
+                steps_.misses = misses_;
+            }
+        }
     }
 
     void delta(const DeviceBlock& block, const BlockCache& cache, int rows) const {
@@ -1719,7 +1820,8 @@ private:
 
     // --- Routed experts --------------------------------------------------------------
 
-    void start_routing(std::size_t b, int count) const {
+    // The router and the latents of a chunk, and their way to the host.
+    void queue_routing(std::size_t b, int count) const {
         const auto& block = blocks_[b];
         const auto& layer = w_.blocks[b].experts;
         const std::uint64_t used = layer.used, latent = layer.latent;
@@ -1737,6 +1839,10 @@ private:
               "download routes");
         check(flyweight_gpu_download(stage_latents_, latents_, count * latent * sizeof(float), stream_),
               "download routes");
+    }
+    void routed(std::size_t b, int count) const {
+        const auto& layer = w_.blocks[b].experts;
+        const std::uint64_t latent = layer.latent;
         check(flyweight_gpu_event_record(routed_event_, stream_), "record event");
         // The routed experts read nothing the mixer writes, so they may start
         // as soon as their inputs are here, and their uploads with them.
@@ -2057,7 +2163,7 @@ private:
             for (int i = 0; i < work.count; ++i) stage_mask_[route_order_[work.begin + i]] = 0;
         check(flyweight_gpu_upload(mask_, stage_mask_, routes, stream_), "upload routes");
         const bool device_work = !resident_work_.empty() || !stream_work_.empty();
-        // Recorded by start_routing, ahead of the mixer: the experts run beside it.
+        // Recorded by routed(), ahead of the mixer: the experts run beside it.
         if (device_work)
             check(flyweight_gpu_stream_wait_event(expert_stream_, experts_ready_), "wait for routes");
 

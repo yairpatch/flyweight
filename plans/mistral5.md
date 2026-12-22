@@ -227,6 +227,54 @@ other process at 1176, and it took 640 MiB back after that one exited. Which
 experts are cached then depends on what else the machine does, so a run on
 Windows no longer repeats to the last bit when the budget moves.
 
+### Windows: a decoded token's kernels as graphs, 2026-12-22
+
+`FLYWEIGHT_MISTRAL5_TIMING=1` now also reports one-row forwards, 128 at a
+time. On Windows a token took 20-22 ms after a 2788-token prompt (ox-ox
+MXFP4 GGUF, 16K context, f16 K/V, about 1500 experts cached):
+
+| | ms per token |
+| --- | --- |
+| the host computes the experts that are not cached | 8.7-12.2 |
+| the host queues kernels, about 600 launches | 5.1-5.6 |
+| waiting for the routes, 28 times | 2.1-3.5 |
+| waiting for the logits | 2.1-2.5 |
+
+A one-row forward queues the same kernels with the same arguments every
+token, apart from attention (the position) and the routed experts (the
+routes). Each block's runs of them -- routing with its downloads; a DeltaNet
+mixer with the dense feed-forward or the shared expert; combining and writing
+the lanes -- are captured as CUDA graphs on first use, per sequence, and
+replayed: about 100 graph launches in place of 480 kernel launches. Queueing
+falls to 2.4-3.1 ms; the wait for routes grows to 3.6-5.1, as the host now
+gets there before the device does. `FLYWEIGHT_MISTRAL5_GRAPHS=0` queues every
+kernel itself; the emulated device has no graphs and always does.
+
+| decode tok/s | before | graphs |
+| --- | --- | --- |
+| `flyweight benchmark`, 512 tokens after the 2788, twice each | 48.3, 47.4 | 50.4, 51.0 |
+| the opencode-shaped replay, eight turns, twice each | 36-43 | 42-50 |
+| the same with `--gpu-cache-mib 4000` and no yielding | 38-43 | 43-48 |
+
+The benchmark's 520 greedy tokens are identical with and without graphs. The
+served replay does not repeat its replies from run to run even with graphs
+and yielding off and a fixed cache, so it could not be used for that check;
+why it does not is open.
+
+What did not help:
+
+- A different cache policy while decoding. The cache hardly changes then (0.3
+  admissions a token; none at all decodes as fast) and holds 21-54% of a
+  token's experts, whatever the prompt left. Replaying 1500 tokens' routes
+  offline: the text used 10944 different experts, the best fixed set of 1475
+  would hit 55%, the current policy hits 47%, and a 64-token half-life with a
+  margin of one use hits 56% at 6.5 admissions a token, which cost about what
+  they save (0.17 ms each to stage).
+- Flushing the routing kernels to the device before queueing the mixer.
+
+What is left of a token is mostly host memory traffic for the experts that are
+not cached, as on Linux.
+
 ## Next
 
 1. MTP: one attention + MoE block, drafting up to three tokens.
