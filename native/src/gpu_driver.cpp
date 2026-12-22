@@ -35,6 +35,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dxgi1_4.h>
 #endif
 
 namespace {
@@ -2308,6 +2309,87 @@ extern "C" int flyweight_gpu_free(std::uint64_t pointer) {
     if (pointer == 0) return 0;
     if (!driver_ready()) return -1;
     return g_api.cuMemFree(static_cast<CUdeviceptr>(pointer)) == 0 ? 0 : -2;
+}
+
+#if defined(_WIN32)
+namespace {
+// The adapter the CUDA device is, as DXGI sees it: by LUID, or the first
+// NVIDIA adapter when the driver does not tell. dxgi.dll is loaded by hand so
+// the library keeps no import the CPU-only machines would have to satisfy.
+IDXGIAdapter3* budget_adapter() {
+    static IDXGIAdapter3* adapter = nullptr;
+    static int device = -2;
+    if (device == g_device) return adapter;
+    device = g_device;
+    if (adapter != nullptr) adapter->Release();
+    adapter = nullptr;
+    HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+    if (dxgi == nullptr) return nullptr;
+    using Create = HRESULT(WINAPI*)(REFIID, void**);
+    const auto create = reinterpret_cast<Create>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    IDXGIFactory1* factory = nullptr;
+    if (create == nullptr || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+        return nullptr;
+    LUID luid{};
+    bool have_luid = false;
+    if (HMODULE cuda = GetModuleHandleW(L"nvcuda.dll")) {
+        using GetLuid = CUresult(*)(char*, unsigned int*, CUdevice);
+        const auto get = reinterpret_cast<GetLuid>(GetProcAddress(cuda, "cuDeviceGetLuid"));
+        unsigned int mask = 0;
+        have_luid = get != nullptr && get(reinterpret_cast<char*>(&luid), &mask, g_device) == 0;
+    }
+    IDXGIAdapter1* candidate = nullptr;
+    for (UINT index = 0; adapter == nullptr && factory->EnumAdapters1(index, &candidate) == S_OK; ++index) {
+        DXGI_ADAPTER_DESC1 description{};
+        if (SUCCEEDED(candidate->GetDesc1(&description)) &&
+            (have_luid ? description.AdapterLuid.LowPart == luid.LowPart &&
+                         description.AdapterLuid.HighPart == luid.HighPart
+                       : description.VendorId == 0x10DE))
+            candidate->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter));
+        candidate->Release();
+    }
+    factory->Release();
+    return adapter;
+}
+}  // namespace
+#endif
+
+// What Windows lets this process keep in dedicated video memory right now, and
+// what it holds. WDDM lowers the budget when other programs (a browser on the
+// monitor this GPU drives) ask for memory, and moves what is over it to system
+// memory, which is many times slower to compute from; a process that frees
+// down to its budget gets its speed back. Nonzero where there is no such
+// budget: Linux, ROCm, the CPU backend.
+namespace {
+std::uint64_t g_pretend_budget = 0, g_pretend_usage = 0;
+}
+extern "C" int flyweight_gpu_memory_budget(std::uint64_t* budget, std::uint64_t* usage) {
+    if (budget == nullptr || usage == nullptr) return -1;
+    if (g_pretend_budget != 0) {
+        *budget = g_pretend_budget;
+        *usage = g_pretend_usage;
+        return 0;
+    }
+#if defined(_WIN32)
+    if (flyweight_backend_is_cpu() || platform_is_hip() || !driver_ready()) return -1;
+    IDXGIAdapter3* adapter = budget_adapter();
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (adapter == nullptr ||
+        FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+        return -2;
+    *budget = info.Budget;
+    *usage = info.CurrentUsage;
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+// For tests: answer flyweight_gpu_memory_budget with these on any system and
+// backend, until `budget` is 0 again.
+extern "C" void flyweight_gpu_memory_budget_pretend(std::uint64_t budget, std::uint64_t usage) {
+    g_pretend_budget = budget;
+    g_pretend_usage = usage;
 }
 
 extern "C" int flyweight_gpu_host_alloc(std::uint64_t bytes, void** pointer) {

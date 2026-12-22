@@ -334,6 +334,52 @@ def test_long_reads_borrow_their_chunk_from_the_expert_cache(tmp_path, monkeypat
         assert runtime.stats["expert_slots"] == 120
 
 
+def test_the_expert_cache_gives_way_to_the_video_memory_budget(tmp_path, monkeypatch):
+    # Windows moves what a process holds over its video memory budget to
+    # system memory. The cache frees whole segments of slots instead -- here 8
+    # slots each, 7 of them, the half of the cache that may go -- keeping the
+    # most used experts, and takes them back once the budget has room.
+    import ctypes
+
+    from flyweight.v2 import _library
+    pretend = _library().flyweight_gpu_memory_budget_pretend
+    pretend.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+    pretend.restype = None
+    monkeypatch.setenv("FLYWEIGHT_GPU_YIELD_SEGMENT_KIB", "1088")
+    monkeypatch.setenv("FLYWEIGHT_GPU_YIELD_CHECK_SECONDS", "0")
+    monkeypatch.setenv("FLYWEIGHT_GPU_YIELD_CALM_SECONDS", "0")
+    spec = make_spec(latent=128, expert_hidden=1024, experts=64)
+    tokens = _tokens(spec, 1710)
+    expected = reference_logits(spec, tokens)
+    GiB = 1 << 30
+
+    def read(runtime, sizes):
+        for size in sizes:
+            at = runtime.position()
+            logits = runtime.eval(tokens[at : at + size])
+            assert _error(logits, expected[at + size - 1]) < EXACT, at
+
+    pretend(8 * GiB, 1 * GiB)
+    try:
+        with Mistral5Runtime(_open(tmp_path, spec), capacity=1792, mode="gpu",
+                             expert_cache_bytes=16 << 20, cache_type_k="f32",
+                             cache_type_v="f32") as runtime:
+            assert runtime.stats["expert_slots"] == 120
+            read(runtime, (500, 2))
+            assert runtime.stats["expert_slots"] == 120
+            # Over the budget: decoded, then a long read, on what is left.
+            pretend(8 * GiB, 8 * GiB + 1)
+            read(runtime, (1, 1, 600, 1))
+            assert runtime.stats["expert_slots"] == 64
+            # Room again: the first read notes it, the next takes the slots back.
+            pretend(8 * GiB, 1 * GiB)
+            read(runtime, (1, 1))
+            assert runtime.stats["expert_slots"] == 120
+            read(runtime, (500, 1, 1, 1))
+    finally:
+        pretend(0, 0)
+
+
 def test_the_host_runs_the_model_by_default_on_the_cpu_backend(tmp_path):
     with Mistral5Runtime(_open(tmp_path, make_spec()), capacity=16) as runtime:
         assert not runtime.uses_gpu

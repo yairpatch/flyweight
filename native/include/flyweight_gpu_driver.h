@@ -240,6 +240,9 @@ FLYWEIGHT_API int flyweight_gpu_q4_moe(
 FLYWEIGHT_API int flyweight_gpu_sync();
 FLYWEIGHT_API int flyweight_gpu_alloc(std::uint64_t bytes, std::uint64_t* pointer);
 FLYWEIGHT_API int flyweight_gpu_free(std::uint64_t pointer);
+// Windows (WDDM) only: this process's dedicated video memory budget and use.
+FLYWEIGHT_API int flyweight_gpu_memory_budget(std::uint64_t* budget, std::uint64_t* usage);
+FLYWEIGHT_API void flyweight_gpu_memory_budget_pretend(std::uint64_t budget, std::uint64_t usage);
 FLYWEIGHT_API int flyweight_gpu_host_alloc(std::uint64_t bytes, void** pointer);
 FLYWEIGHT_API int flyweight_gpu_host_free(void* pointer);
 FLYWEIGHT_API int flyweight_gpu_host_alloc_mapped(
