@@ -193,6 +193,40 @@ context, 128 tokens decoded, warm page cache, ~1770 experts cached.
 - The host experts during decode run at ~55 GB/s, the memory ceiling; the
   OpenMP spin-wait suspected there was measurement drift.
 
+### Windows: staying inside the video memory budget, 2026-12-22
+
+Windows (WDDM) gives each process a budget of dedicated video memory and cuts
+it when other programs ask for some: here the laptop's GPU drives an external
+4K monitor, so the browser and the desktop are its clients too. What a process
+holds over its budget is moved to system memory, and every kernel that touches
+it crawls until the process frees enough or restarts. The runtime used to fill
+the card to within 400 MiB, so a session went over within a few turns even on
+a quiet desktop.
+
+`flyweight_gpu_memory_budget` reads the budget and the use through DXGI
+(`IDXGIAdapter3::QueryVideoMemoryInfo`, the adapter matched by LUID). Up to
+half of the expert cache now lives in 128 MiB segments of their own. Every
+quarter second at most, before a read or between its chunks, the cache checks:
+over the budget it frees whole segments, moving their most used experts over
+the least used elsewhere; with 512 MiB to spare for ten seconds it takes them
+back and refills them. `FLYWEIGHT_GPU_YIELD=0` holds on to everything. On
+Linux nothing changes: there is no budget to read.
+
+The opencode-shaped replay (ox-ox MXFP4 GGUF, q8_0 K/V, 88K context, eight
+turns from 10K to 37K tokens), decode tok/s by turn:
+
+| | turn 1 | 4 | 6 | 8 | prompt suffixes |
+| --- | --- | --- | --- | --- | --- |
+| quiet desktop, before | 38 | 26 | 23 | 20 | 3.6-15 s |
+| quiet desktop, yielding | 43 | 41 | 41 | 40 | 2.7-4.6 s |
+| 700 MiB taken by another process, before | 13 | 25 | 23 | 19 | 5-16 s |
+| the same, yielding | 40 | 38 | 41 | 40 | 2.7-4.7 s |
+
+On the quiet desktop the cache settled at 1416 of 1656 experts; under the
+other process at 1176, and it took 640 MiB back after that one exited. Which
+experts are cached then depends on what else the machine does, so a run on
+Windows no longer repeats to the last bit when the budget moves.
+
 ## Next
 
 1. MTP: one attention + MoE block, drafting up to three tokens.

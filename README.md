@@ -685,7 +685,10 @@ when serving.
   relu² experts yet), so `--expert-mode auto` keeps them there and `resident`
   is refused; its `--parallel` slots decode one after another.
 - Mistral 5 ignores `--expert-mode`, `-ngl` and `--cache-dir`;
-  `--gpu-cache-mib` sizes its expert cache. Its KV cache takes every
+  `--gpu-cache-mib` sizes its expert cache. On Windows that cache gives
+  video memory back when the system cuts the process's budget (a browser on a
+  monitor the same GPU drives), and takes it again later;
+  `FLYWEIGHT_GPU_YIELD=0` keeps it all. Its KV cache takes every
   `--cache-type` on the GPU (on the CPU it stays `f32`); with `turbo3` or
   `turbo4` keys, the sparse-attention index keys are kept in `q8_0`, and
   `auto` stops at `q8_0`. Its cache is small (8 attention layers of one 256-wide

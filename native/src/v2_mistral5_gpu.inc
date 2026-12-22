@@ -63,6 +63,7 @@ public:
         if (expert_stream_) flyweight_gpu_stream_sync(expert_stream_);
         for (const auto event : events_) flyweight_gpu_event_destroy(event);
         for (const auto pointer : device_memory_) flyweight_gpu_free(pointer);
+        for (const auto pointer : segments_) flyweight_gpu_free(pointer);
         for (auto* pointer : host_memory_) flyweight_gpu_host_free(pointer);
         if (stream_) flyweight_gpu_stream_destroy(stream_);
         if (copy_stream_) flyweight_gpu_stream_destroy(copy_stream_);
@@ -82,6 +83,7 @@ public:
 
     void run(std::uint32_t slot, const std::uint32_t* tokens, int count, float* logits,
              const Embedded& embedded = {}) {
+        mind_budget(true);
         if (lend_max_ && count > base_chunk_) {
             const int rows = std::min(lend_max_, (count + kMicro - 1) / kMicro * kMicro);
             lend(rows);
@@ -92,6 +94,7 @@ public:
                 }
             } give_back_after{*this};
             for (int at = 0; at < count; at += rows) {
+                if (at) mind_budget(false);
                 const int take = std::min(rows, count - at);
                 forward(sequences_[slot], tokens + at, take, at + take == count ? logits : nullptr,
                         embedded, static_cast<std::uint32_t>(at));
@@ -99,6 +102,7 @@ public:
             return;
         }
         for (int at = 0; at < count; at += chunk_) {
+            if (at) mind_budget(false);
             const int take = std::min(chunk_, count - at);
             forward(sequences_[slot], tokens + at, take, at + take == count ? logits : nullptr,
                     embedded, static_cast<std::uint32_t>(at));
@@ -147,11 +151,11 @@ public:
             out.vision_bytes = vision_->bytes();
         }
         out.chunk_tokens = static_cast<std::uint32_t>(lend_max_ ? lend_max_ : chunk_);
-        out.expert_slots = cache_slots_;
+        out.expert_slots = live_slots();
         out.expert_total = static_cast<std::uint32_t>(slot_of_.size());
         out.dense_bytes = dense_bytes_;
         out.sequence_bytes = sequence_bytes_;
-        out.expert_cache_bytes = static_cast<std::uint64_t>(cache_slots_) * slot_bytes_;
+        out.expert_cache_bytes = static_cast<std::uint64_t>(live_slots()) * slot_bytes_;
         out.expert_hits = hits_;
         out.expert_misses = misses_;
         out.expert_uploads = uploads_;
@@ -287,6 +291,19 @@ private:
     int batch_routes_ = 0, host_routes_ = 16;
     std::uint64_t arena_ = 0, slot_bytes_ = 0, down_offset_ = 0;
     std::uint32_t cache_slots_ = 0;
+    // Yielding, where the system budgets video memory (Windows): the first
+    // yield_slots_ slots are not in the arena but in segments of
+    // segment_slots_, allocated one by one, so that some can go back when the
+    // budget falls below what this process holds. The last yielded_ segments
+    // are gone (0 in segments_) and their slots are in no list.
+    std::vector<std::uint64_t> segments_;
+    int segment_slots_ = 0, yield_slots_ = 0, yielded_ = 0;
+    double budget_checked_ = 0.0, calm_since_ = 0.0, check_seconds_ = 0.25, calm_seconds_ = 10.0;
+    bool over_budget_reported_ = false;
+    std::uint64_t segment_bytes_ = 128ull << 20;
+    // Stay this far under the budget when giving memory back, and take it
+    // again only with this much to spare: the budget wanders by ~100 MiB.
+    static constexpr std::uint64_t kYieldMargin = 64ull << 20, kGrowMargin = 512ull << 20;
     std::vector<int> slot_of_;             // expert key -> slot, or -1
     std::vector<int> resident_;            // the keys that have one
     std::vector<int> resident_at_;         // key -> its place in resident_
@@ -723,25 +740,22 @@ private:
 
     // --- Lending ------------------------------------------------------------------
 
-    // Carve a chunk of `rows` rows out of the arena's last slots. Whatever
-    // occupies them moves out first: a ring entry to another slot, a cached
-    // expert over the weakest one elsewhere when it scores higher (else it
-    // goes), so the cache loses its least used experts.
-    void lend(int rows) {
-        const std::uint64_t bytes = workspace(rows, false);
-        const int total = static_cast<int>(cache_slots_) + kRing;
-        const int count = static_cast<int>((bytes + slot_bytes_ - 1) / slot_bytes_);
-        const int first = total - count;
+    // Empty the slots `leaving` names. Whatever occupies them moves out: a
+    // ring entry to another slot, a cached expert over the weakest one
+    // elsewhere when it scores higher (else it goes), so the cache loses its
+    // least used experts. The free list keeps only slots that stay.
+    template <typename Leaving>
+    void vacate(const Leaving& leaving) {
         // Nothing queued may still read or write a slot that moves.
         for (const auto stream : {stream_, copy_stream_, expert_stream_})
-            check(flyweight_gpu_stream_sync(stream), "finish before lending");
+            check(flyweight_gpu_stream_sync(stream), "finish before moving experts");
         std::fill(pending_.begin(), pending_.end(), 0);
         std::vector<int> spare;
         for (const int slot : free_slots_)
-            if (slot < first) spare.push_back(slot);
-        std::vector<int> outside;   // residents outside, weakest last
+            if (!leaving(slot)) spare.push_back(slot);
+        std::vector<int> outside;   // residents that stay, weakest last
         for (const int key : resident_)
-            if (slot_of_[key] < first) outside.push_back(key);
+            if (!leaving(slot_of_[key])) outside.push_back(key);
         std::sort(outside.begin(), outside.end(),
                   [&](int a, int b) { return score_[a] > score_[b]; });
         const auto evict = [&](int key) {
@@ -768,13 +782,13 @@ private:
             return slot;
         };
         for (auto& entry : ring_) {
-            if (entry.slot < first) continue;
+            if (!leaving(entry.slot)) continue;
             entry.slot = room(std::numeric_limits<double>::infinity());
-            if (entry.slot < 0) throw std::runtime_error("mistral5 cannot lend the expert ring's slots");
+            if (entry.slot < 0) throw std::runtime_error("mistral5 cannot move the expert ring's slots");
         }
-        std::vector<int> inside;    // residents inside, strongest first
+        std::vector<int> inside;    // residents that leave, strongest first
         for (const int key : resident_)
-            if (slot_of_[key] >= first) inside.push_back(key);
+            if (leaving(slot_of_[key])) inside.push_back(key);
         std::sort(inside.begin(), inside.end(), [&](int a, int b) { return score_[a] > score_[b]; });
         for (const int key : inside) {
             const int slot = room(score_[key]);
@@ -782,14 +796,127 @@ private:
                 evict(key);
                 continue;
             }
-            check(flyweight_gpu_copy_device(arena_ + static_cast<std::uint64_t>(slot) * slot_bytes_,
-                                            arena_ + static_cast<std::uint64_t>(slot_of_[key]) * slot_bytes_,
+            check(flyweight_gpu_copy_device(slot_address(slot), slot_address(slot_of_[key]),
                                             slot_bytes_, stream_), "move an expert");
             slot_of_[key] = slot;
         }
         free_slots_ = std::move(spare);
+    }
+
+    // Carve a chunk of `rows` rows out of the arena's last slots.
+    void lend(int rows) {
+        const std::uint64_t bytes = workspace(rows, false);
+        const int total = static_cast<int>(cache_slots_) + kRing;
+        const int count = static_cast<int>((bytes + slot_bytes_ - 1) / slot_bytes_);
+        const int first = total - count;
+        if (first < yield_slots_) throw std::runtime_error("mistral5 cannot lend that much of the expert cache");
+        vacate([&](int slot) { return slot >= first; });
         lent_slots_ = count;
-        workspace(rows, true, arena_ + static_cast<std::uint64_t>(first) * slot_bytes_);
+        workspace(rows, true, slot_address(first));
+    }
+
+    // --- Yielding -----------------------------------------------------------------
+
+    std::uint64_t slot_address(std::uint64_t slot) const {
+        const std::uint64_t yield = static_cast<std::uint64_t>(yield_slots_);
+        if (slot >= yield) return arena_ + (slot - yield) * slot_bytes_;
+        return segments_[slot / segment_slots_] + slot % segment_slots_ * slot_bytes_;
+    }
+    std::uint32_t live_slots() const {
+        return cache_slots_ - static_cast<std::uint32_t>(yielded_ * segment_slots_);
+    }
+
+    // Keep what this process holds within the system's budget for it. Over
+    // the budget, Windows moves some of it to system memory, any of it, and
+    // every kernel that touches that crawls until the process is restarted
+    // or frees enough: so whole segments of the expert cache go back, least
+    // used experts first. They return once the budget has had room for them
+    // for calm_seconds_, between reads only (`may_grow`).
+    void mind_budget(bool may_grow) {
+        if (!yield_slots_) return;
+        const double t = now();
+        if (t - budget_checked_ < check_seconds_) return;
+        budget_checked_ = t;
+        std::uint64_t budget = 0, usage = 0;
+        if (flyweight_gpu_memory_budget(&budget, &usage) != 0) return;
+        const std::uint64_t segment = static_cast<std::uint64_t>(segment_slots_) * slot_bytes_;
+        const int live = static_cast<int>(segments_.size()) - yielded_;
+        if (usage > budget) {
+            calm_since_ = 0.0;
+            const auto want = (usage - budget + kYieldMargin + segment - 1) / segment;
+            const int give = static_cast<int>(std::min<std::uint64_t>(want, live));
+            if (give) {
+                yield(give);
+                std::fprintf(stderr,
+                             "[flyweight] mistral5: Windows cut this process's video memory budget to "
+                             "%llu MiB (it held %llu); gave back %llu MiB of the expert cache, %u "
+                             "experts stay cached\n",
+                             static_cast<unsigned long long>(budget >> 20),
+                             static_cast<unsigned long long>(usage >> 20),
+                             static_cast<unsigned long long>(give * segment >> 20), live_slots());
+            } else if (!over_budget_reported_) {
+                over_budget_reported_ = true;
+                std::fprintf(stderr,
+                             "[flyweight] mistral5: still %llu MiB over the video memory budget with "
+                             "all that can go given back; expect slow replies until other programs "
+                             "free video memory (a smaller --context or --gpu-cache-mib leaves more)\n",
+                             static_cast<unsigned long long>((usage - budget) >> 20));
+            }
+            return;
+        }
+        if (!yielded_ || budget - usage < segment + kGrowMargin) {
+            calm_since_ = 0.0;
+            return;
+        }
+        if (!may_grow) return;
+        if (calm_since_ == 0.0) {
+            calm_since_ = t;
+            return;
+        }
+        if (t - calm_since_ < calm_seconds_) return;
+        calm_since_ = 0.0;
+        over_budget_reported_ = false;
+        const int take = grow(static_cast<int>(
+            std::min<std::uint64_t>(yielded_, (budget - usage - kGrowMargin) / segment)));
+        if (take)
+            std::fprintf(stderr,
+                         "[flyweight] mistral5: the video memory budget is back at %llu MiB; took "
+                         "%llu MiB for the expert cache again, %u experts cached\n",
+                         static_cast<unsigned long long>(budget >> 20),
+                         static_cast<unsigned long long>(take * segment >> 20), live_slots());
+    }
+
+    // Free the last `count` segments still held.
+    void yield(int count) {
+        const int live = static_cast<int>(segments_.size()) - yielded_;
+        const int first = (live - count) * segment_slots_, end = live * segment_slots_;
+        vacate([&](int slot) { return slot >= first && slot < end; });
+        // The moves read the segments.
+        check(flyweight_gpu_stream_sync(stream_), "finish before freeing experts");
+        for (int segment = live - count; segment < live; ++segment) {
+            flyweight_gpu_free(segments_[segment]);
+            segments_[segment] = 0;
+        }
+        yielded_ += count;
+    }
+
+    // Allocate up to `count` of the yielded segments again and fill them.
+    // Returns how many came back.
+    int grow(int count) {
+        int taken = 0;
+        for (; taken < count; ++taken) {
+            const int segment = static_cast<int>(segments_.size()) - yielded_;
+            std::uint64_t pointer = 0;
+            if (flyweight_gpu_alloc(static_cast<std::uint64_t>(segment_slots_) * slot_bytes_, &pointer) != 0 ||
+                !pointer)
+                break;
+            segments_[segment] = pointer;
+            --yielded_;
+            for (int slot = (segment + 1) * segment_slots_ - 1; slot >= segment * segment_slots_; --slot)
+                free_slots_.push_back(slot);
+        }
+        if (taken) refill();
+        return taken;
     }
 
     // The lent slots back to the cache and the chunk buffers back to
@@ -840,7 +967,7 @@ private:
                 auto& entry = *entries[i];
                 const int key = batch[i], slot = free_slots_.back();
                 free_slots_.pop_back();
-                check(flyweight_gpu_upload(arena_ + static_cast<std::uint64_t>(slot) * slot_bytes_,
+                check(flyweight_gpu_upload(slot_address(slot),
                                            entry.stage, slot_bytes_, copy_stream_), "upload an expert");
                 check(flyweight_gpu_event_record(entry.uploaded, copy_stream_), "record event");
                 entry.upload_recorded = true;
@@ -1028,14 +1155,14 @@ private:
             vision_ = std::make_unique<VisionTower>(*vision_source, vision_source->config.mistral5.vision,
                                                     w_.geometry.norm_epsilon, options.image_max_tokens,
                                                     vision_tensor_cores_);
-        if (device_experts_) load_cache(options, free - fixed - scratch);
         // The widest lent chunk: up to kMaxChunk rows in steps of a
         // micro-batch, its buffers at most a third of the cache
         // (FLYWEIGHT_MISTRAL5_LEND_PERCENT, up to 90).
+        int percent = lending ? 33 : 0;
+        if (const char* setting = lending ? std::getenv("FLYWEIGHT_MISTRAL5_LEND_PERCENT") : nullptr)
+            percent = std::clamp(std::atoi(setting), 0, 90);
+        if (device_experts_) load_cache(options, free - fixed - scratch, percent);
         if (lending) {
-            int percent = 33;
-            if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_LEND_PERCENT"))
-                percent = std::clamp(std::atoi(setting), 0, 90);
             const std::uint64_t budget = static_cast<std::uint64_t>(cache_slots_) * slot_bytes_ * percent / 100;
             int rows = std::min(static_cast<int>(kMaxChunk), static_cast<int>(capacity_)) / kMicro * kMicro;
             while (rows > chunk && workspace(rows, false) > budget) rows -= kMicro;
@@ -1146,19 +1273,57 @@ private:
         }
     }
 
-    void load_cache(const FlyweightV2Mistral5Options& options, std::uint64_t spare) {
+    // The arena for cache_slots_ experts and the ring, the first
+    // `yield_percent` of the slots in segments of their own.
+    bool allocate_cache(int yield_percent) {
+        segment_slots_ = static_cast<int>(std::max<std::uint64_t>(1, segment_bytes_ / slot_bytes_));
+        const int count = static_cast<int>(cache_slots_ * static_cast<std::uint64_t>(yield_percent) / 100) /
+                          segment_slots_;
+        yield_slots_ = count * segment_slots_;
+        std::uint64_t pointer = 0;
+        if (flyweight_gpu_alloc((cache_slots_ - yield_slots_ + kRing) * slot_bytes_, &pointer) != 0 || !pointer)
+            return false;
+        arena_ = pointer;
+        for (int segment = 0; segment < count; ++segment) {
+            pointer = 0;
+            if (flyweight_gpu_alloc(static_cast<std::uint64_t>(segment_slots_) * slot_bytes_, &pointer) == 0 &&
+                pointer) {
+                segments_.push_back(pointer);
+                continue;
+            }
+            for (const auto held : segments_) flyweight_gpu_free(held);
+            segments_.clear();
+            flyweight_gpu_free(arena_);
+            arena_ = 0;
+            return false;
+        }
+        device_memory_.push_back(arena_);
+        return true;
+    }
+
+    // `lend_percent` of the cache has to stay in one piece for long chunks.
+    void load_cache(const FlyweightV2Mistral5Options& options, std::uint64_t spare, int lend_percent) {
         const std::size_t total = expert_layers_.size() * expert_layers_[0]->count;
         std::uint64_t room = spare;
         if (options.expert_cache_bytes) room = std::min(room, options.expert_cache_bytes);
         cache_slots_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(total, room / slot_bytes_));
+        // Up to half of the cache can go back to a system that budgets video
+        // memory. FLYWEIGHT_GPU_YIELD=0 holds on to all of it.
+        std::uint64_t budget = 0, usage = 0;
+        const char* setting = std::getenv("FLYWEIGHT_GPU_YIELD");
+        const bool yielding = !(setting && setting[0] == '0') &&
+                              flyweight_gpu_memory_budget(&budget, &usage) == 0;
+        const int yield_percent = yielding ? std::min(50, 100 - lend_percent) : 0;
+        // For tests, which have neither seconds nor megabytes to spend.
+        if (const char* seconds = std::getenv("FLYWEIGHT_GPU_YIELD_CALM_SECONDS"))
+            calm_seconds_ = std::max(0.0, std::atof(seconds));
+        if (const char* seconds = std::getenv("FLYWEIGHT_GPU_YIELD_CHECK_SECONDS"))
+            check_seconds_ = std::max(0.0, std::atof(seconds));
+        if (const char* size = std::getenv("FLYWEIGHT_GPU_YIELD_SEGMENT_KIB"))
+            segment_bytes_ = std::max<std::uint64_t>(1, std::strtoull(size, nullptr, 10)) << 10;
         // What the probe calls free is not always one piece.
         for (;; cache_slots_ = cache_slots_ / 8 * 7) {
-            std::uint64_t pointer = 0;
-            if (flyweight_gpu_alloc((cache_slots_ + kRing) * slot_bytes_, &pointer) == 0 && pointer) {
-                device_memory_.push_back(pointer);
-                arena_ = pointer;
-                break;
-            }
+            if (allocate_cache(yield_percent)) break;
             if (!cache_slots_) throw std::runtime_error("the GPU is out of memory for routed experts");
         }
         slot_of_.assign(total, -1);
@@ -1638,7 +1803,7 @@ private:
         int route = 0;
         std::uint64_t unit = 0;
         for (int i = 0; i < experts; ++i) {
-            const std::uint64_t address = arena_ + static_cast<std::uint64_t>(slots[i]) * slot_bytes_;
+            const std::uint64_t address = slot_address(slots[i]);
             const int step = tiled ? 64 : 1;
             for (int at = 0; at < work[i].count; at += step, ++unit) {
                 ups[unit] = address;
@@ -1695,7 +1860,7 @@ private:
         auto* routes = reinterpret_cast<std::int32_t*>(downs + tile_count);
         int unit = 0;
         for (int i = 0; i < experts; ++i) {
-            const std::uint64_t address = arena_ + static_cast<std::uint64_t>(slots[i]) * slot_bytes_;
+            const std::uint64_t address = slot_address(slots[i]);
             for (int at = 0; at < work[i].count; at += width, ++unit) {
                 ups[unit] = address;
                 downs[unit] = address + down_offset_;
@@ -1800,7 +1965,7 @@ private:
             // The slot may have been a resident one that queued work still reads.
             if (entry.drain_recorded)
                 check(flyweight_gpu_stream_wait_event(copy_stream_, entry.drained), "wait for a slot");
-            check(flyweight_gpu_upload(arena_ + static_cast<std::uint64_t>(entry.slot) * slot_bytes_,
+            check(flyweight_gpu_upload(slot_address(entry.slot),
                                        entry.stage, slot_bytes_, copy_stream_), "upload an expert");
             check(flyweight_gpu_event_record(entry.uploaded, copy_stream_), "record event");
             entry.upload_recorded = true;
