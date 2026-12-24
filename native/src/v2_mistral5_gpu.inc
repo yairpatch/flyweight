@@ -294,6 +294,9 @@ private:
     bool q8_split_ = false;
     static constexpr std::uint32_t kQ80GemmSplitShared = kQ80GemmShared + 2u * 128u * 8u;
     int batch_routes_ = 0, host_routes_ = 16;
+    // The same for layers with an IQ matrix, which cost the host more to
+    // unpack and are smaller to send.
+    int iq_host_routes_ = 4;
     std::uint64_t arena_ = 0, slot_bytes_ = 0, down_offset_ = 0;
     std::uint32_t cache_slots_ = 0;
     // Yielding, where the system budgets video memory (Windows): the first
@@ -1052,7 +1055,7 @@ private:
         if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_TIMING"))
             timing_.on = setting[0] == '1';
         if (const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_HOST_ROUTES"))
-            host_routes_ = std::max(0, std::atoi(setting));
+            host_routes_ = iq_host_routes_ = std::max(0, std::atoi(setting));
         // FLYWEIGHT_MISTRAL5_EXPERT_MMQ=0 keeps batched experts on the float kernel.
         const char* mmq_setting = std::getenv("FLYWEIGHT_MISTRAL5_EXPERT_MMQ");
         expert_mmq_ = tensor_cores_ && !(mmq_setting && mmq_setting[0] == '0');
@@ -2151,6 +2154,8 @@ private:
                 throw std::runtime_error("mistral5 router returned an invalid expert");
             ++route_count_[stage_ids_[r]];
         }
+        const int host_routes = layer.up_type == kMxfp4Type && layer.down_type == kMxfp4Type
+            ? host_routes_ : iq_host_routes_;
         resident_work_.clear();
         stream_work_.clear();
         host_work_.clear();
@@ -2164,7 +2169,7 @@ private:
             if (!on_device) { host_work_.push_back(work); continue; }
             score_[base + e] += uses * tick_;
             if (slot_of_[base + e] >= 0) resident_work_.push_back(work);
-            else if (uses > host_routes_) stream_work_.push_back(work);
+            else if (uses > host_routes) stream_work_.push_back(work);
             else host_work_.push_back(work);
         }
         hits_ += resident_work_.size();
