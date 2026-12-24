@@ -16,12 +16,13 @@ import base64
 import json
 import struct
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 
 GGUF_UINT32, GGUF_FLOAT32, GGUF_BOOL, GGUF_STRING, GGUF_ARRAY = 4, 6, 7, 8, 9
-F32, Q8_0, IQ3_XXS, IQ3_S, MXFP4 = 0, 8, 18, 21, 39
+F32, Q8_0, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, MXFP4 = 0, 8, 16, 17, 18, 21, 22, 39
 ALIGNMENT = 32
 E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
 
@@ -233,6 +234,12 @@ def _iq3_tables() -> dict[str, np.ndarray]:
             _IQ3_TABLES[key] = ((words[:, None] >> (8 * np.arange(4, dtype=np.uint64)))
                                 & 0xFF).astype(np.float64)
         _IQ3_TABLES["signs"] = table("kIq2xxsSigns", 128).astype(np.uint8)
+        for key, name, size in (("iq2s", "kIq2sGrid", 1024), ("iq2xs", "kIq2xsGrid", 512)):
+            words = table(name, size)
+            _IQ3_TABLES[key] = ((words[:, None] >> (8 * np.arange(8, dtype=np.uint64)))
+                                & 0xFF).astype(np.float64)
+        body = header.split("kIq2xxsGrid[256][8] = {", 1)[1].split("};", 1)[0]
+        _IQ3_TABLES["iq2xxs"] = np.array(re.findall(r"\d+", body), np.float64).reshape(256, 8)
     return _IQ3_TABLES
 
 
@@ -293,14 +300,64 @@ def pack_iq3_xxs(values: np.ndarray, rng) -> tuple[bytes, np.ndarray]:
     return raw.tobytes(), decoded.astype(np.float32).reshape(values.shape)
 
 
+def _pack_iq2(values: np.ndarray, rng, kind: int) -> tuple[bytes, np.ndarray]:
+    """ggml's IQ2 types: per 256 values an f16 d and 32 grid entries of eight
+    magnitudes, each with eight signs, under d * (0.5 + scale) / 4.
+
+    IQ2_XXS (66 bytes): per 32 values four entry bytes, then a word of four
+    7-bit sign selectors under one 4-bit scale. IQ2_XS (74): 32 u16 of a 9-bit
+    entry and a 7-bit selector, then scales[8], a nibble per 16 values, low
+    first. IQ2_S (82): qs[32], signs[32], qh[8] with two more entry bits each,
+    then the same scales."""
+    tables = _iq3_tables()
+    blocks = values.reshape(-1, 256).astype(np.float64)
+    count = len(blocks)
+    grid = tables[{IQ2_XXS: "iq2xxs", IQ2_XS: "iq2xs", IQ2_S: "iq2s"}[kind]]
+    entries = rng.integers(0, len(grid), (count, 32))
+    if kind == IQ2_S:
+        signs = rng.integers(0, 256, (count, 32))
+    else:
+        selectors = rng.integers(0, 128, (count, 32))
+        signs = tables["signs"][selectors]
+    if kind == IQ2_XXS:
+        scales = rng.integers(0, 16, (count, 8))
+        per_entry = np.repeat(scales, 4, axis=1)
+    else:
+        scales = rng.integers(0, 16, (count, 16))
+        per_entry = np.repeat(scales, 2, axis=1)
+    negate = (signs[..., None] >> np.arange(8)) & 1
+    unit = ((0.5 + per_entry)[..., None] * 0.25 * grid[entries]
+            * np.where(negate == 1, -1.0, 1.0)).reshape(count, 256)
+    d = _iq3_d(blocks, unit)
+    parts = [d.view(np.uint8).reshape(count, 2)]
+    if kind == IQ2_XXS:
+        chosen = selectors.reshape(count, 8, 4).astype(np.uint32)
+        words = (scales.astype(np.uint32) << 28) | sum(chosen[:, :, k] << (7 * k) for k in range(4))
+        parts.append(np.concatenate([entries.reshape(count, 8, 4).astype(np.uint8),
+                                     words.astype("<u4")[..., None].view(np.uint8)],
+                                    axis=2).reshape(count, 64))
+    else:
+        if kind == IQ2_XS:
+            parts.append((entries | (selectors << 9)).astype("<u2").view(np.uint8).reshape(count, 64))
+        else:
+            high = (entries >> 8).reshape(count, 8, 4)
+            parts += [(entries & 255).astype(np.uint8), signs.astype(np.uint8),
+                      sum(high[:, :, k] << (2 * k) for k in range(4)).astype(np.uint8)]
+        parts.append((scales[:, 0::2] | (scales[:, 1::2] << 4)).astype(np.uint8))
+    decoded = d.astype(np.float64)[:, None] * unit
+    return np.concatenate(parts, axis=1).tobytes(), decoded.astype(np.float32).reshape(values.shape)
+
+
 def with_iq_experts(spec: Mistral5Spec, types: dict[str, int], seed: int = 5) -> Mistral5Spec:
     """The spec with the expert stacks named in `types` (``blk.N.ffn_up_exps``
-    or ``blk.N.ffn_down_exps``) stored as IQ3_S or IQ3_XXS instead of MXFP4,
+    or ``blk.N.ffn_down_exps``) stored as an IQ2 or IQ3 type, or F32, instead of MXFP4,
     as Unsloth's mixes store some of the published model's down projections:
     random codes at each stack's scale, and the reference made of what they
     decode to. Rows must be a multiple of 256 long."""
     rng = np.random.default_rng(seed)
-    packers = {IQ3_S: pack_iq3_s, IQ3_XXS: pack_iq3_xxs}
+    packers = {IQ3_S: pack_iq3_s, IQ3_XXS: pack_iq3_xxs,
+               **{kind: partial(_pack_iq2, kind=kind) for kind in (IQ2_XXS, IQ2_XS, IQ2_S)},
+               F32: lambda values, _: (values.astype("<f4").tobytes(), values)}
     tensors, packed = dict(spec.tensors), dict(spec.packed)
     for stack, kind in types.items():
         raw, decoded = packers[kind](spec.tensors[stack + ".weight"], rng)

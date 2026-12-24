@@ -121,7 +121,7 @@ def format_mistral5_placement(
     slots, total = stats["expert_slots"], stats["expert_total"]
     experts = (
         f"cache holds {slots:,} of {total:,} ({slots / total:.0%}), misses on CPU"
-        if total else "all on CPU (the GPU caches MXFP4 experts only)")
+        if slots else "all on CPU")
     return "\n".join((
         "GPU",
         f"  {'weights':<26}{_mib(stats['dense_bytes'])}",

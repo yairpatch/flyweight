@@ -154,7 +154,7 @@ public:
         }
         out.chunk_tokens = static_cast<std::uint32_t>(lend_max_ ? lend_max_ : chunk_);
         out.expert_slots = live_slots();
-        out.expert_total = static_cast<std::uint32_t>(slot_of_.size());
+        out.expert_total = static_cast<std::uint32_t>(expert_total_);
         out.dense_bytes = dense_bytes_;
         out.sequence_bytes = sequence_bytes_;
         out.expert_cache_bytes = static_cast<std::uint64_t>(live_slots()) * slot_bytes_;
@@ -231,7 +231,10 @@ private:
     std::vector<std::uint64_t> device_memory_, events_;
     std::vector<void*> host_memory_;
     std::vector<DeviceBlock> blocks_;
+    // The layers whose experts the device can run and cache; the others' run
+    // on the host. `expert_total_` counts the experts of both.
     std::vector<const ExpertLayer*> expert_layers_;
+    std::size_t expert_total_ = 0, host_layers_ = 0;
     std::vector<Sequence> sequences_;
     Stack output_;
     std::uint64_t readout_ = 0, output_norm_ = 0;
@@ -1007,16 +1010,21 @@ private:
     }
 
     // Whether the device kernels read an expert matrix of `type` whose rows are
-    // `width` long (mistral5_expert_group): MXFP4 in 32-blocks, the IQ3 types
-    // in super-blocks of 256.
+    // `width` long (mistral5_expert_group): MXFP4 in 32-blocks, the IQ2
+    // and IQ3 types in super-blocks of 256.
     static bool device_plane(std::uint32_t type, std::uint32_t width) {
         if (type == kMxfp4Type) return width % 32 == 0;
-        return (type == kIq3sType || type == kIq3xxsType) && width % 256 == 0;
+        return (type == kIq3sType || type == kIq3xxsType || type == kIq2sType ||
+                type == kIq2xsType || type == kIq2xxsType) && width % 256 == 0;
     }
     // Its size on the device: MXFP4 as two planes, the others as stored.
     static std::uint64_t plane_bytes(std::uint32_t type, std::uint64_t width, std::uint64_t height) {
         if (type == kMxfp4Type) return height * width / 2 + height * width / 32;
         return height * row_bytes(type, width);
+    }
+    static bool device_layer(const ExpertLayer& layer) {
+        return device_plane(layer.up_type, layer.latent) && device_plane(layer.down_type, layer.hidden) &&
+            !(layer.planar && (layer.up_type != kMxfp4Type || layer.down_type != kMxfp4Type));
     }
     // Whether a layer's batched experts take the block-scaled kernel.
     bool mx_layer(const ExpertLayer& layer) const {
@@ -1068,18 +1076,21 @@ private:
         blocks_.resize(w_.blocks.size());
         for (const auto& block : w_.blocks)
             if (block.layout.feed == Feed::experts) {
+                const auto& layer = block.experts;
+                expert_total_ += layer.count;
+                // One slot size serves every cached layer, so they agree on
+                // their shape; a slot holds the largest up and down matrix.
+                if (!device_layer(layer) || (!expert_layers_.empty() &&
+                        (layer.latent != expert_layers_[0]->latent ||
+                         layer.hidden != expert_layers_[0]->hidden ||
+                         layer.count != expert_layers_[0]->count))) {
+                    ++host_layers_;
+                    continue;
+                }
                 blocks_[&block - w_.blocks.data()].expert_layer = static_cast<int>(expert_layers_.size());
-                expert_layers_.push_back(&block.experts);
+                expert_layers_.push_back(&layer);
             }
-        // One slot size serves them all, so every expert layer has to agree on
-        // its shape; the slot holds the largest up and down matrix of any.
         device_experts_ = !expert_layers_.empty();
-        for (const auto* layer : expert_layers_)
-            device_experts_ &= device_plane(layer->up_type, layer->latent) &&
-                device_plane(layer->down_type, layer->hidden) && !(layer->planar &&
-                (layer->up_type != kMxfp4Type || layer->down_type != kMxfp4Type)) &&
-                layer->latent == expert_layers_[0]->latent && layer->hidden == expert_layers_[0]->hidden &&
-                layer->count == expert_layers_[0]->count;
         expert_mmq_ = expert_mmq_ && device_experts_;
         {
             const char* setting = std::getenv("FLYWEIGHT_MISTRAL5_EXPERT_MX");
@@ -1201,11 +1212,12 @@ private:
                      static_cast<double>(dense_bytes_) / (1ull << 30), slots,
                      static_cast<double>(sequence_bytes_) / (1ull << 30), type_name(key_type_),
                      type_name(value_type_), cache_slots_,
-                     slot_of_.size(), static_cast<double>(cache_slots_ * slot_bytes_) / (1ull << 30),
+                     expert_total_, static_cast<double>(cache_slots_ * slot_bytes_) / (1ull << 30),
                      chunk_, static_cast<double>(scratch) / (1ull << 30), lend_max_);
-        if (!device_experts_ && !expert_layers_.empty())
-            std::fprintf(stderr, "[flyweight] mistral5: the GPU caches MXFP4, IQ3_S and IQ3_XXS "
-                                 "experts only; this checkpoint's all run on the CPU\n");
+        if (host_layers_)
+            std::fprintf(stderr, "[flyweight] mistral5: the GPU caches MXFP4, IQ2 and IQ3 experts only; "
+                                 "%zu of %zu expert layers run on the CPU\n",
+                         host_layers_, host_layers_ + expert_layers_.size());
     }
 
     void load_weights() {
@@ -1846,7 +1858,7 @@ private:
         check(flyweight_gpu_event_record(routed_event_, stream_), "record event");
         // The routed experts read nothing the mixer writes, so they may start
         // as soon as their inputs are here, and their uploads with them.
-        if (device_experts_) {
+        if (blocks_[b].expert_layer >= 0) {
             if (mx_layer(layer) && count > 1)
                 launch("mistral5_quantize_mx8_rows", tiles(latent, 256), count, 256, 0, latents_, latent_q8_,
                        latent_q8_scales_, static_cast<int>(latent));
@@ -2125,7 +2137,8 @@ private:
         const auto& layer = w_.blocks[b].experts;
         const int used = static_cast<int>(layer.used), experts = static_cast<int>(layer.count);
         const int routes = count * used;
-        const int base = blocks_[b].expert_layer * experts;
+        const bool on_device = blocks_[b].expert_layer >= 0;
+        const int base = on_device ? blocks_[b].expert_layer * experts : 0;
         double mark = timing_.on ? now() : 0.0;
         check(flyweight_gpu_event_sync(routed_event_), "wait for routes");
         if (timing_.on) timing_.routes += now() - mark;
@@ -2148,7 +2161,7 @@ private:
             if (!uses) continue;
             const Work work{e, begin, uses};
             begin += uses;
-            if (!device_experts_) { host_work_.push_back(work); continue; }
+            if (!on_device) { host_work_.push_back(work); continue; }
             score_[base + e] += uses * tick_;
             if (slot_of_[base + e] >= 0) resident_work_.push_back(work);
             else if (uses > host_routes_) stream_work_.push_back(work);
@@ -2210,7 +2223,7 @@ private:
         check(flyweight_gpu_upload(host_sums_, stage_sums_,
                                    static_cast<std::uint64_t>(count) * layer.latent * sizeof(float),
                                    stream_), "upload expert sums");
-        if (device_experts_ && cache_slots_) admit_from_host(layer, base, admissions);
+        if (on_device && cache_slots_) admit_from_host(layer, base, admissions);
         return host_sums_;
     }
 

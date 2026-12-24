@@ -15,7 +15,7 @@ import pytest
 from flyweight.v2 import Mistral5Runtime, V2Error, V2Model
 from flyweight.vision import ImageInput
 from tests.mistral5_gguf_fixture import (
-    IQ3_S, IQ3_XXS, make_spec, make_vision, reference_logits, reference_vision_rows,
+    F32, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, make_spec, make_vision, reference_logits, reference_vision_rows,
     truncate_to_bf16, with_iq_experts, write_checkpoint, write_gguf,
 )
 
@@ -134,6 +134,56 @@ def _iq_spec():
 
 # The largest up and down matrices of any layer: MXFP4's 256 x 256, codes and scales.
 IQ_SLOT_BYTES = 2 * (256 * 256 // 2 + 256 * 256 // 32)
+
+
+def _iq2_spec():
+    """A GSQ-RCO mix: no MXFP4 at all, every IQ2 type on both sides or beside
+    an IQ3 one."""
+    spec = make_spec(pattern="MEMEME", experts=24, used=4, latent=256, expert_hidden=256)
+    return with_iq_experts(spec, {
+        "blk.0.ffn_up_exps": IQ2_S, "blk.0.ffn_down_exps": IQ2_XS,
+        "blk.1.ffn_up_exps": IQ2_XS, "blk.1.ffn_down_exps": IQ2_XXS,
+        "blk.2.ffn_up_exps": IQ3_S, "blk.2.ffn_down_exps": IQ2_S})
+
+
+# Its largest up (IQ3_S) and down (IQ2_S) matrices, 110 and 82 bytes a row.
+IQ2_SLOT_BYTES = 256 * 110 + 256 * 82
+
+
+@pytest.mark.parametrize("cache_slots", [1, 5, 1000])
+@pytest.mark.parametrize("host_routes", ["0", "4", "1000"], ids=["stream", "mixed", "host"])
+def test_iq2_experts_run_on_the_device(tmp_path, monkeypatch, host_routes, cache_slots):
+    """IQ2_S and IQ2_XS scale the halves of a 32-weight group apart."""
+    monkeypatch.setenv("FLYWEIGHT_MISTRAL5_HOST_ROUTES", host_routes)
+    spec = _iq2_spec()
+    tokens = _tokens(spec, 170)
+    expected = reference_logits(spec, tokens)
+    with Mistral5Runtime(
+        _open(tmp_path, spec), capacity=256, mode="gpu", chunk_tokens=64,
+        expert_cache_bytes=cache_slots * IQ2_SLOT_BYTES,
+    ) as runtime:
+        assert runtime.stats["expert_slots"] == min(cache_slots, 3 * 24)
+        assert _error(runtime.eval(tokens[:150]), expected[149]) < EXACT
+        for at in range(150, 170):
+            assert _error(runtime.eval([tokens[at]]), expected[at]) < EXACT, at
+        assert runtime.stats["expert_uploads"] > 0
+
+
+@pytest.mark.parametrize("host_layer", [0, 1, 2])
+def test_one_layer_the_device_cannot_read_leaves_the_others_cached(tmp_path, monkeypatch, host_layer):
+    monkeypatch.setenv("FLYWEIGHT_MISTRAL5_HOST_ROUTES", "0")
+    spec = with_iq_experts(_iq2_spec(), {f"blk.{host_layer}.ffn_down_exps": F32})
+    tokens = _tokens(spec, 170)
+    expected = reference_logits(spec, tokens)
+    with Mistral5Runtime(
+        _open(tmp_path, spec), capacity=256, mode="gpu", chunk_tokens=64,
+    ) as runtime:
+        assert runtime.stats["expert_slots"] == 2 * 24
+        assert runtime.stats["expert_total"] == 3 * 24
+        assert _error(runtime.eval(tokens[:150]), expected[149]) < EXACT
+        for at in range(150, 170):
+            assert _error(runtime.eval([tokens[at]]), expected[at]) < EXACT, at
+        assert 0 < runtime.stats["expert_uploads"] <= 2 * 24
 
 
 @pytest.mark.parametrize("cache_slots", [1, 5, 1000])

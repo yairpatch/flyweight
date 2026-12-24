@@ -11,7 +11,9 @@ import pytest
 
 from flyweight.v2 import Mistral5Runtime, V2Model, _library
 from tests.mistral5_gguf_fixture import make_spec, reference_logits, write_gguf
-from tests.test_v2_mistral5_device import EXACT, IQ_SLOT_BYTES, _error, _iq_spec, _tokens
+from tests.test_v2_mistral5_device import (
+    EXACT, IQ2_SLOT_BYTES, IQ_SLOT_BYTES, _error, _iq2_spec, _iq_spec, _tokens,
+)
 
 
 def _gpu_available() -> bool:
@@ -31,9 +33,10 @@ def test_batched_experts_match_the_reference(tmp_path, monkeypatch, mmq, toleran
     spec = make_spec(pattern="MEMEME", experts=40, used=5, latent=64, expert_hidden=96)
     tokens = _tokens(spec, 200)
     expected = reference_logits(spec, tokens)
+    path = write_gguf(tmp_path / "m.gguf", spec)   # once: Windows locks a mapped file
     for cache_slots in (5, 1000):
         with Mistral5Runtime(
-            V2Model(write_gguf(tmp_path / "m.gguf", spec)), capacity=256, mode="gpu",
+            V2Model(path), capacity=256, mode="gpu",
             chunk_tokens=64, expert_cache_bytes=cache_slots * 2 * 3328,
         ) as runtime:
             assert _error(runtime.eval(tokens[:150]), expected[149]) < tolerance
@@ -44,8 +47,12 @@ def test_batched_experts_match_the_reference(tmp_path, monkeypatch, mmq, toleran
 @pytest.mark.parametrize("mmq, mx, tolerance", [
     ("0", "0", EXACT), ("1", "0", 2e-2), ("1", "1", 5e-2),
 ], ids=["float", "q8", "mx"])
-def test_batched_iq3_experts_match_the_reference(tmp_path, monkeypatch, mmq, mx, tolerance):
-    """IQ3_S and IQ3_XXS matrices beside MXFP4 ones (Unsloth's mixes), in
+@pytest.mark.parametrize("make, slot_bytes", [(_iq_spec, IQ_SLOT_BYTES), (_iq2_spec, IQ2_SLOT_BYTES)],
+                         ids=["iq3", "iq2"])
+def test_batched_iq_experts_match_the_reference(tmp_path, monkeypatch, make, slot_bytes, mmq, mx,
+                                                tolerance):
+    """IQ3_S and IQ3_XXS matrices beside MXFP4 ones (Unsloth's mixes), or a mix
+    with every IQ2 type and no MXFP4, in
     chunks of 50 so that every expert takes the batched kernel. Those decode
     the IQ3 groups exactly: the int8 kernel stays within what its 8-bit
     activations cost. With the block-scaled kernel on (sm_120a), only the
@@ -57,13 +64,14 @@ def test_batched_iq3_experts_match_the_reference(tmp_path, monkeypatch, mmq, mx,
     monkeypatch.setenv("FLYWEIGHT_MISTRAL5_EXPERT_MX", mx)
     if mx == "1" and not _mx_kernels():
         pytest.skip("the block-scaled kernels need sm_120a")
-    spec = _iq_spec()
+    spec = make()
     tokens = _tokens(spec, 210)
     expected = reference_logits(spec, tokens)
+    path = write_gguf(tmp_path / "m.gguf", spec)   # once: Windows locks a mapped file
     for cache_slots in (5, 1000):
         with Mistral5Runtime(
-            V2Model(write_gguf(tmp_path / "m.gguf", spec)), capacity=256, mode="gpu",
-            chunk_tokens=64, expert_cache_bytes=cache_slots * IQ_SLOT_BYTES,
+            V2Model(path), capacity=256, mode="gpu",
+            chunk_tokens=64, expert_cache_bytes=cache_slots * slot_bytes,
         ) as runtime:
             for at in range(0, 200, 50):
                 logits = runtime.eval(tokens[at : at + 50])
@@ -85,9 +93,10 @@ def test_mx_experts_round_as_mxfp8(tmp_path, monkeypatch):
     exact = reference_logits(spec, tokens)[-1]
     # A slot: both matrices' codes and scales, each 256-aligned.
     slot = 2 * (128 * 256 // 2 + 128 * 256 // 32)
+    path = write_gguf(tmp_path / "m.gguf", spec)   # once: Windows locks a mapped file
     for cache_slots in (5, 1000):
         with Mistral5Runtime(
-            V2Model(write_gguf(tmp_path / "m.gguf", spec)), capacity=256, mode="gpu",
+            V2Model(path), capacity=256, mode="gpu",
             chunk_tokens=150, expert_cache_bytes=cache_slots * slot,
         ) as runtime:
             if not _mx_kernels():

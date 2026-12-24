@@ -1224,28 +1224,43 @@ __device__ __forceinline__ int mistral5_e2m1_x4(unsigned int codes) {
 }
 
 // The GGUF types an expert matrix may have on the device. MXFP4 is the two
-// planes above; IQ3_S and IQ3_XXS stay the rows the GGUF stores (super-blocks
+// planes above; the IQ2 and IQ3 types stay the rows the GGUF stores (super-blocks
 // of 256, so the width is a multiple of 256), copied as they are.
 #define MISTRAL5_TYPE_MXFP4 39
 #define MISTRAL5_TYPE_IQ3_S 21
 #define MISTRAL5_TYPE_IQ3_XXS 18
+#define MISTRAL5_TYPE_IQ2_XXS 16
+#define MISTRAL5_TYPE_IQ2_XS 17
+#define MISTRAL5_TYPE_IQ2_S 22
+
+// Whether the two 16-weight halves of a group have scales of their own.
+__device__ __forceinline__ bool mistral5_split_scales(int type) {
+    return type == MISTRAL5_TYPE_IQ2_XS || type == MISTRAL5_TYPE_IQ2_S;
+}
 
 // Group `group` (32 weights) of row `row` of an expert matrix of `type`: eight
-// words of four int8 values in order, and the factor all 32 take. Every type
-// here is whole numbers under one scale a group, so this is exact; the IQ
-// types use the Qwen corpus's batched decoders.
-__device__ __forceinline__ float mistral5_expert_group(
+// words of four int8 values in order, and the factors of the first 16 and the
+// last 16, which only differ for mistral5_split_scales types. Every type here
+// is whole numbers under those scales, so this is exact; the IQ types use the
+// Qwen corpus's batched decoders.
+__device__ __forceinline__ float2 mistral5_expert_group(
     const unsigned char* matrix, int type, int width, int height, long long row, int group,
     int* words
 ) {
     float low, high;
-    if (type == MISTRAL5_TYPE_IQ3_S) {
-        iq3s_q8_decode(matrix + row * (width / 256) * 110, group, words, &low, &high);
-        return low;
-    }
-    if (type == MISTRAL5_TYPE_IQ3_XXS) {
-        iq3xxs_q8_decode(matrix + row * (width / 256) * 98, group, words, &low, &high);
-        return low;
+    if (type != MISTRAL5_TYPE_MXFP4) {
+        const long long blocks = row * (width / 256);
+        if (type == MISTRAL5_TYPE_IQ3_S)
+            iq3s_q8_decode(matrix + blocks * 110, group, words, &low, &high);
+        else if (type == MISTRAL5_TYPE_IQ3_XXS)
+            iq3xxs_q8_decode(matrix + blocks * 98, group, words, &low, &high);
+        else if (type == MISTRAL5_TYPE_IQ2_S)
+            iq2s_q8_decode(matrix + blocks * 82, group, words, &low, &high);
+        else if (type == MISTRAL5_TYPE_IQ2_XS)
+            iq2xs_q8_decode(matrix + blocks * 74, group, words, &low, &high);
+        else
+            iq2xxs_q8_decode(matrix + blocks * 66, group, words, &low, &high);
+        return make_float2(low, high);
     }
     const uint4 packed = *(const uint4*)(matrix + row * (width / 2) + group * 16);
     words[0] = mistral5_e2m1_x4(packed.x & 0xFFFFu);
@@ -1256,7 +1271,8 @@ __device__ __forceinline__ float mistral5_expert_group(
     words[5] = mistral5_e2m1_x4(packed.z >> 16);
     words[6] = mistral5_e2m1_x4(packed.w & 0xFFFFu);
     words[7] = mistral5_e2m1_x4(packed.w >> 16);
-    return 0.5f * mistral5_e8m0(matrix[(long long)height * (width / 2) + row * (width / 32) + group]);
+    low = 0.5f * mistral5_e8m0(matrix[(long long)height * (width / 2) + row * (width / 32) + group]);
+    return make_float2(low, low);
 }
 
 // Value `i` (0 to 31) of a group's words.
@@ -1286,12 +1302,15 @@ void mistral5_expert_rows(
         const unsigned char* matrix = (const unsigned char*)matrices[route];
         for (int group = lane; group < width / 32; group += 32) {
             int words[8];
-            const float scale = mistral5_expert_group(matrix, type, width, height, row, group, words);
+            const float2 scale = mistral5_expert_group(matrix, type, width, height, row, group, words);
             const float* at = x + group * 32;
-            float part = 0.0f;
+            float first = 0.0f, second = 0.0f;
             #pragma unroll
-            for (int i = 0; i < 32; ++i) part += mistral5_word_value(words, i) * at[i];
-            sum += part * scale;
+            for (int i = 0; i < 16; ++i) {
+                first += mistral5_word_value(words, i) * at[i];
+                second += mistral5_word_value(words, i + 16) * at[i + 16];
+            }
+            sum += first * scale.x + second * scale.y;
         }
     } else {
         const unsigned int* codes = (const unsigned int*)matrices[route];
@@ -1347,8 +1366,10 @@ void mistral5_expert_tile(
             // The four threads of a row each decode the whole group: this
             // kernel only runs where the tensor cores do not.
             int words[8] = {};
-            const float scale =
-                live ? mistral5_expert_group(matrix, type, width, height, load_row, group, words) : 0.0f;
+            const float2 scales_of = live
+                ? mistral5_expert_group(matrix, type, width, height, load_row, group, words)
+                : make_float2(0.0f, 0.0f);
+            const float scale = word < 2 ? scales_of.x : scales_of.y;
             #pragma unroll
             for (int i = 0; i < 8; ++i)
                 weight_tile[word * 8 + i][load] = mistral5_word_value(words, word * 8 + i) * scale;
@@ -1435,7 +1456,7 @@ __device__ __forceinline__ void mistral5_expert_mmq_t(
     const unsigned long long* matrices, const int* slot_routes, const signed char* vectors,
     const __half* vector_scales, float* outputs, int width, int height, int used, int scatter,
     signed char* q8, __half* q8_scales, float clamp, int type,
-    int4 (*w_units)[FLYWEIGHT_MMQ_ROW_UNITS], float (*w_scale)[FLYWEIGHT_MMQ_GROUPS],
+    int4 (*w_units)[FLYWEIGHT_MMQ_ROW_UNITS], float2 (*w_scale)[FLYWEIGHT_MMQ_GROUPS],
     int4 (*a_units)[FLYWEIGHT_MMQ_ROW_UNITS], float (*a_scale)[FLYWEIGHT_MMQ_GROUPS], int* slot_row
 ) {
     constexpr int FRAGS = SLOTS / 16;   // 8-slot MMA columns per warp
@@ -1445,6 +1466,7 @@ __device__ __forceinline__ void mistral5_expert_mmq_t(
     const int slot_base = tile * SLOTS;
     const unsigned char* matrix = (const unsigned char*)matrices[tile];
     const int groups = width / 32;
+    const bool split = mistral5_split_scales(type);
     for (int t = threadIdx.x; t < SLOTS; t += blockDim.x) {
         const int route = slot_routes[slot_base + t];
         slot_row[t] = route < 0 ? -1 : (used > 0 ? route / used : slot_base + t);
@@ -1464,7 +1486,7 @@ __device__ __forceinline__ void mistral5_expert_mmq_t(
         for (int i = threadIdx.x; i < MISTRAL5_MMQ_ROWS * FLYWEIGHT_MMQ_GROUPS; i += blockDim.x) {
             const int r = i / FLYWEIGHT_MMQ_GROUPS, g = i % FLYWEIGHT_MMQ_GROUPS;
             int* decoded = (int*)&w_units[r][g * 2];
-            float d = 0.0f;
+            float2 d = make_float2(0.0f, 0.0f);
             if (row_base + r < height && base + g < groups) {
                 d = mistral5_expert_group(matrix, type, width, height, row_base + r, base + g, decoded);
             } else {
@@ -1506,15 +1528,24 @@ __device__ __forceinline__ void mistral5_expert_mmq_t(
                 int frag_low[2], frag_high[2];
                 ldmatrix_x2_b16(frag_low, &w_units[rb + (lane & 15)][g * 2]);
                 ldmatrix_x2_b16(frag_high, &w_units[rb + (lane & 15)][g * 2 + 1]);
-                const float w0 = w_scale[rb + quad][g], w1 = w_scale[rb + quad + 8][g];
+                const float2 w0 = w_scale[rb + quad][g], w1 = w_scale[rb + quad + 8][g];
                 #pragma unroll
                 for (int tf = 0; tf < FRAGS; ++tf) {
                     int dot[4] = {0, 0, 0, 0};
-                    mma_m16n8k32_s8(dot, frag_low, frag_high, a_low[tf], a_high[tf]);
+                    // Halves under scales of their own take a product each.
+                    mma_m16n8k32_s8(dot, frag_low, frag_high, a_low[tf], split ? 0 : a_high[tf]);
                     #pragma unroll
                     for (int item = 0; item < 4; ++item)
-                        acc[rf][tf][item] += (float)dot[item] * (item < 2 ? w0 : w1) *
+                        acc[rf][tf][item] += (float)dot[item] * (item < 2 ? w0.x : w1.x) *
                                              ((item & 1) ? a_s1[tf] : a_s0[tf]);
+                    if (split) {
+                        int rest[4] = {0, 0, 0, 0};
+                        mma_m16n8k32_s8(rest, frag_low, frag_high, 0, a_high[tf]);
+                        #pragma unroll
+                        for (int item = 0; item < 4; ++item)
+                            acc[rf][tf][item] += (float)rest[item] * (item < 2 ? w0.y : w1.y) *
+                                                 ((item & 1) ? a_s1[tf] : a_s0[tf]);
+                    }
                 }
             }
         }
@@ -1572,7 +1603,7 @@ void NAME(                                                                      
     signed char* q8, __half* q8_scales, float clamp, int type                                  \
 ) {                                                                                             \
     __shared__ int4 w_units[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_ROW_UNITS];                        \
-    __shared__ float w_scale[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];                          \
+    __shared__ float2 w_scale[MISTRAL5_MMQ_ROWS][FLYWEIGHT_MMQ_GROUPS];                         \
     __shared__ int4 a_units[SLOTS][FLYWEIGHT_MMQ_ROW_UNITS];                                    \
     __shared__ float a_scale[SLOTS][FLYWEIGHT_MMQ_GROUPS];                                      \
     __shared__ int slot_row[SLOTS];                                                             \
