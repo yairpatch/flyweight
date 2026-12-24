@@ -39,12 +39,13 @@ CATALOG_URL = ("https://raw.githubusercontent.com/yairpatch/flyweight/main/"
 SIDECAR = "flyweight-model.json"
 USER_AGENT = "flyweight-desktop"
 
-# What the runtime will load (v2_runtime.cpp's own check, plus the two
+# What the runtime will load (v2_runtime.cpp's own check, plus the
 # families with their own runtimes). Image-generation weights also start with
 # "qwen" and are not chat models.
 SUPPORTED_ARCHITECTURES = {
     "gemma4", "laguna", "muse-glimmer", "k2-horizon", "lfm2", "lfm2moe",
     "nemotron_h_moe", "bailingmoe3", "deepseek4", "inkling2", "mistral5",
+    "dory2",
     "nemochonk",  # llama.cpp's name for mistral5
 }
 

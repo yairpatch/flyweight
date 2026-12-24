@@ -603,6 +603,13 @@ def _add_runtime_options(
              "embedded in the target model is used",
     )
     add(
+        placement, "--loops", type=int, default=0, metavar="N",
+        help="Dory 2.0 only: how many times its recurrent layers run per token, "
+             "1 to 4. More loops answer better and cost more time and KV "
+             "memory; NVIDIA suggests 2 for everyday use (default 0: the "
+             "checkpoint's own count)",
+    )
+    add(
         placement, "--ple", type=Path, metavar="PATH",
         help="read a Qwen4 model's n-gram (PLE / Engram) table from this "
              "file instead of the model's own last shard: a table-only GGUF, "
@@ -1537,6 +1544,8 @@ def _validate_runtime_args(args: argparse.Namespace) -> None:
         raise SystemExit("--thinking-budget must be non-negative")
     if args.cpu_prefetch_mib and args.cpu_prefetch_auto:
         raise SystemExit("use either --cpu-prefetch-mib or --cpu-prefetch-auto")
+    if getattr(args, "loops", 0) < 0:
+        raise SystemExit("--loops must be non-negative")
     if not 0 <= args.next_layer_prefetch <= 64:
         raise SystemExit("--next-layer-prefetch must be within [0, 64]")
 
@@ -1694,6 +1703,22 @@ def _plan(args: argparse.Namespace) -> int:
                               "cache_type_v": cache_types[1]}, indent=2) if args.json
                   else format_mistral5_placement(stats, cache_types))
             return 0
+        elif str(model.config["architecture"]) == "dory2":
+            from .placement import format_dory2_placement
+            from .v2 import Dory2Runtime
+
+            cache_type_k, cache_type_v = _mistral5_cache_types(args, args.context_window)
+            with Dory2Runtime(
+                model, capacity=args.context_window,
+                slots=getattr(args, "parallel_sequences", 1),
+                loops=getattr(args, "loops", 0), device=getattr(args, "device", 0),
+                cache_type_k=cache_type_k, cache_type_v=cache_type_v,
+            ) as dory2:
+                stats, cache_types = dory2.stats, dory2.cache_types
+            print(json.dumps({**stats, "cache_type_k": cache_types[0],
+                              "cache_type_v": cache_types[1]}, indent=2) if args.json
+                  else format_dory2_placement(stats, cache_types))
+            return 0
         else:
             options = _runtime_options(args)
             options["context_limit"] = args.context_window
@@ -1771,6 +1796,29 @@ def _benchmark(args: argparse.Namespace) -> int:
                 }
             finally:
                 mistral5.close()
+            request_counters = None
+        elif str(model.config["architecture"]) == "dory2":
+            from .v2 import Dory2Runtime
+
+            cache_type_k, cache_type_v = _mistral5_cache_types(args, args.context)
+            started = time.perf_counter()
+            dory2 = Dory2Runtime(
+                model, capacity=args.context, loops=getattr(args, "loops", 0),
+                device=getattr(args, "device", 0),
+                cache_type_k=cache_type_k, cache_type_v=cache_type_v,
+            )
+            prepare_seconds = time.perf_counter() - started
+            try:
+                sampling = SimpleNamespace(
+                    temperature=args.temperature, top_k=args.top_k,
+                    top_p=args.top_p, seed=None,
+                )
+                all_generated, arrivals, total_seconds = _benchmark_bailing_generate(
+                    dory2, prompt, 1 + args.warmup + args.iterations, sampling,
+                )
+                info = {"expert_mode": "gpu" if dory2.uses_gpu else "cpu", **dory2.stats}
+            finally:
+                dory2.close()
             request_counters = None
         elif str(model.config["architecture"]) == "raon1":
             from .v2 import RaonRuntime
@@ -2028,6 +2076,7 @@ def _generate(args: argparse.Namespace) -> int:
             max_new_tokens=args.max_new_tokens,
             gpu_cache_mib=args.gpu_cache_mib,
             device=args.device,
+            loops=getattr(args, "loops", 0),
             # expert_top_k/top_p are benchmark-only knobs: they measure a
             # cheaper model than the one being served, so generate does not
             # take them. gpu_cache_bytes is spelled gpu_cache_mib above.
@@ -2119,6 +2168,7 @@ def _serve(args: argparse.Namespace) -> int:
         mtp_drafts=args.mtp_drafts,
         cache_type_k=cache_type_k,
         cache_type_v=cache_type_v,
+        loops=getattr(args, "loops", 0),
         prefill_checkpoint_interval=args.prefill_checkpoint_interval,
         prefill_checkpoint_slots=args.prefill_checkpoint_slots,
         parallel_sequences=args.parallel_sequences,

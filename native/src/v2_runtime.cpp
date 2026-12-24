@@ -28,6 +28,8 @@
 #include "flyweight_v2_mistral5_kernels.hpp"
 #include "flyweight_v2_mistral5_checkpoint.hpp"
 #include "flyweight_v2_mistral5_gguf.hpp"
+#include "flyweight_v2_dory2.hpp"
+#include "flyweight_v2_dory2_kernels.hpp"
 #include "mistral5_cpu.h"
 #include "flyweight_v2_hf_quantize.hpp"
 #include "flyweight_v2_hf_cache.hpp"
@@ -3101,14 +3103,14 @@ void build_tokenizer_tables(FlyweightV2Model& m) {
     m.control_tokens.clear();
     for(int rank=0;rank<static_cast<int>(m.merges.size());rank++)m.merge_ranks[m.merges[rank]]=rank;
     for(uint32_t id=0;id<static_cast<uint32_t>(m.vocabulary.size());id++)m.vocabulary_ids.emplace(m.vocabulary[id],id);
-    // LFM2 and Nemotron H spell their chat tags (<think>, <tool_call>,
+    // LFM2, Nemotron H and Dory 2.0 spell their chat tags (<think>, <tool_call>,
     // <tool_response> and their closers) as user-defined (type 4) tokens that
     // their templates emit as text; llama.cpp splits those out exactly like the
     // control tokens, and BPE would otherwise shred them into "<", "think",
     // ">". Nemotron is keyed on the architecture: its `pixtral` pre-tokenizer
     // name is shared with Mistral checkpoints.
     const bool user_defined_specials=m.tokenizer_pre=="lfm2"||
-        m.architecture=="nemotron_h_moe";
+        m.architecture=="nemotron_h_moe"||m.architecture=="dory2";
     // Longest first, so a control token that prefixes another still matches the
     // longer one when scanning input left to right.
     for(uint32_t id=0;id<static_cast<uint32_t>(m.vocabulary.size());id++){
@@ -3306,6 +3308,28 @@ int parse(FlyweightV2Model& m) {
         }
         return false;
     };
+    // Dory 2.0's own keys; its `num_loops`, `ssm.*` and shared keys are in the
+    // tables below.
+    auto dory2_config = [&](const std::string& key, uint32_t type)->bool {
+        if(key.compare(0,6,"dory2.")!=0)return false;
+        const auto name=key.substr(6);
+        auto& own=m.config.dory2;
+        const std::pair<const char*,std::uint32_t*> integers[]={
+            {"input_layer_count",&own.input_layers},
+            {"recurrent_layer_count",&own.recurrent_layers},
+            {"output_layer_count",&own.output_layers},
+            {"loop_conditioning.hidden_size",&own.condition_size},
+            {"loop_conditioning.max_loops",&own.max_loops},
+            {"loop_adapter_rank",&own.adapter_rank},
+            {"ssm.householder_count",&own.householder_count}};
+        if(type==4||type==10)
+            for(const auto& [tail,target]:integers)
+                if(name==tail){*target=static_cast<std::uint32_t>(read_uint(type));return true;}
+        if(type==8&&name=="layer_pattern"){own.layer_pattern=r.str();return true;}
+        if(type==8&&name=="recurrent_kv_cache_mode"){own.kv_cache_mode=r.str();return true;}
+        if(type==7&&name=="loop_input_mixing"){own.input_mixing=r.get<std::uint8_t>()!=0;return true;}
+        return false;
+    };
     auto set_config = [&](const std::string& key, uint32_t type)->bool {
         if(type!=4 && type!=10)return false;
         auto suffix=[&](const char* text){size_t n=std::strlen(text);return key.size()>=n && key.compare(key.size()-n,n,text)==0;};
@@ -3402,6 +3426,7 @@ int parse(FlyweightV2Model& m) {
         else if (key=="tokenizer.ggml.pre" && type==8) m.tokenizer_pre=r.str();
         else if (key=="tokenizer.ggml.tekken_special_count" && (type==4||type==10)) m.config.mistral5.special_tokens=static_cast<uint32_t>(read_uint(type));
         else if (mistral5_config(key,type)) {}
+        else if (dory2_config(key,type)) {}
         // mmproj (`general.architecture = clip`) vision tower geometry.
         else if (key=="clip.has_vision_encoder" && type==7) m.vision.present=r.get<uint8_t>()!=0;
         else if (key=="clip.projector_type" && type==8) m.vision.projector_type=r.str();
@@ -3718,6 +3743,12 @@ int parse(FlyweightV2Model& m) {
             m.config.attention_heads=*std::max_element(
                 m.config.attention_heads_by_layer.begin(),
                 m.config.attention_heads_by_layer.end());
+    }
+    if(m.architecture=="dory2"&&!m.tensors_only){
+        if(!m.config.rms_norm_epsilon)
+            m.config.rms_norm_epsilon=m.config.layer_norm_epsilon?m.config.layer_norm_epsilon:1e-5f;
+        if(!m.config.attention_head_dim)m.config.attention_head_dim=m.config.key_length;
+        flyweight::v2::dory2::validate(m.config);
     }
     if((m.architecture=="mistral5"||m.architecture=="nemochonk")&&!m.tensors_only){
         // Two names for one family: everything past this point knows the first.
@@ -21391,6 +21422,9 @@ int flyweight_v2_qwen_runtime_create(FlyweightV2Model*m,const FlyweightV2QwenRun
     if(m->config.architecture=="inkling2")throw std::runtime_error(
         "inkling2 checkpoints need the dedicated inkling2 runtime (flyweight_v2_inkling2_create), "
         "not the Qwen runtime");
+    if(m->config.architecture=="dory2")throw std::runtime_error(
+        "dory2 checkpoints need the dedicated dory2 runtime (flyweight_v2_dory2_create), "
+        "not the Qwen runtime");
     if(m->config.architecture.find("qwen")!=0&&!gemma4&&!laguna&&!muse&&!k2horizon&&!lfm2&&!nemotron)
         throw std::runtime_error("native runtime supports Qwen, Gemma 4, Laguna, Muse Glimmer, K2-Horizon, LFM2 and Nemotron H models");
     // Dense checkpoints report no experts at all, so only require a routing
@@ -37919,3 +37953,4 @@ int flyweight_v2_qwen_engine_idle_maintenance(FlyweightV2QwenRuntime*runtime){re
 
 #include "v2_inkling2.inc"
 #include "v2_mistral5.inc"
+#include "v2_dory2.inc"

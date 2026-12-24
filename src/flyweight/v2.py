@@ -2103,7 +2103,7 @@ def open_mistral5_vision(
 def mistral5_cache_types(
     cache_type_k: str | None, cache_type_v: str | None, capacity: int
 ) -> tuple[str, str]:
-    """The attention cache types Mistral 5 gives a --cache-type-k/v pair.
+    """The attention cache types Mistral 5 and Dory 2.0 give a --cache-type-k/v pair.
 
     ``auto`` leaves f16 for q8_0 above 32K tokens, as it does for the other
     models; every other type is stored as asked.
@@ -2315,6 +2315,174 @@ class Mistral5Runtime:
             self._handle = ctypes.c_void_p()
 
     def __enter__(self) -> "Mistral5Runtime":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+class _Dory2Options(ctypes.Structure):
+    _fields_ = [
+        ("context_limit", ctypes.c_uint32),
+        ("slots", ctypes.c_uint32),
+        ("device", ctypes.c_int32),
+        ("device_mode", ctypes.c_int32),
+        ("loops", ctypes.c_uint32),
+        ("chunk_tokens", ctypes.c_uint32),
+        ("cache_type_k", ctypes.c_int32),
+        ("cache_type_v", ctypes.c_int32),
+    ]
+
+
+class _Dory2Stats(ctypes.Structure):
+    _fields_ = [
+        ("vocabulary", ctypes.c_uint32),
+        ("uses_gpu", ctypes.c_uint32),
+        ("chunk_tokens", ctypes.c_uint32),
+        ("hidden", ctypes.c_uint32),
+        ("loops", ctypes.c_uint32),
+        ("max_loops", ctypes.c_uint32),
+        ("dense_bytes", ctypes.c_uint64),
+        ("sequence_bytes", ctypes.c_uint64),
+    ]
+
+
+class Dory2Runtime:
+    """Execution for Nemotron-Labs Dory 2.0 checkpoints.
+
+    ``loops`` is how many times the recurrent layers run per token: more loops
+    think harder and cost proportionally more time and attention cache. 0 takes
+    the checkpoint's own count. Holds ``slots`` independent sequences; the
+    interface mirrors ``BailingRuntime`` so the shared streaming engine can
+    drive it.
+    """
+
+    _DEVICE_MODES = {"auto": 0, "cpu": 1, "gpu": 2}
+
+    def __init__(
+        self, model: "V2Model", capacity: int = 4096, slots: int = 1, *,
+        loops: int = 0, device: int = 0, mode: str = "auto", chunk_tokens: int = 0,
+        cache_type_k: str = "f16", cache_type_v: str = "f16",
+    ):
+        if mode not in self._DEVICE_MODES:
+            raise ValueError(f"mode must be one of {sorted(self._DEVICE_MODES)}")
+        if not {cache_type_k, cache_type_v} <= set(MISTRAL5_CACHE_TYPES):
+            raise ValueError("cache_type_k/v must be one of " + ", ".join(MISTRAL5_CACHE_TYPES))
+        if loops < 0:
+            raise ValueError("loops must not be negative")
+        self._model = model
+        self._lib = lib = model._lib
+        self._handle = ctypes.c_void_p()
+        u32, u64, handle = ctypes.c_uint32, ctypes.c_uint64, ctypes.c_void_p
+        signatures: tuple[tuple[Any, list[Any]], ...] = (
+            (lib.flyweight_v2_dory2_create, [
+                handle, ctypes.POINTER(_Dory2Options), ctypes.POINTER(handle)]),
+            (lib.flyweight_v2_dory2_reset, [handle, u32]),
+            (lib.flyweight_v2_dory2_position, [handle, u32, ctypes.POINTER(u32)]),
+            (lib.flyweight_v2_dory2_eval, [
+                handle, u32, ctypes.POINTER(u32), u32, ctypes.POINTER(ctypes.c_float)]),
+            (lib.flyweight_v2_dory2_state_size, [handle, u32, ctypes.POINTER(u64)]),
+            (lib.flyweight_v2_dory2_state_save, [handle, u32, ctypes.c_void_p, u64]),
+            (lib.flyweight_v2_dory2_state_load, [handle, u32, ctypes.c_char_p, u64]),
+            (lib.flyweight_v2_dory2_stats, [handle, ctypes.POINTER(_Dory2Stats)]),
+        )
+        for function, arguments in signatures:
+            function.argtypes = arguments
+            function.restype = ctypes.c_int
+        lib.flyweight_v2_dory2_destroy.argtypes = [handle]
+        lib.flyweight_v2_dory2_destroy.restype = None
+        options = _Dory2Options(
+            context_limit=int(capacity), slots=max(1, int(slots)), device=int(device),
+            device_mode=self._DEVICE_MODES[mode], loops=int(loops),
+            chunk_tokens=int(chunk_tokens),
+            cache_type_k=CACHE_TYPE_CODES[cache_type_k],
+            cache_type_v=CACHE_TYPE_CODES[cache_type_v],
+        )
+        self._check(lib.flyweight_v2_dory2_create(
+            model._handle, ctypes.byref(options), ctypes.byref(self._handle)))
+        stats = self.stats
+        self._vocabulary = stats["vocabulary"]
+        self._chunk = stats["chunk_tokens"]
+        self._logits = (ctypes.c_float * self._vocabulary)()
+        self._generator: Any = None
+        self._progress: Any = None
+        self.slot_count = max(1, int(slots))
+        # What the attention cache holds; the host has no other type than f32.
+        self.cache_types = (
+            (cache_type_k, cache_type_v) if stats["uses_gpu"] else ("f32", "f32"))
+
+    def _check(self, status: int) -> None:
+        if status:
+            message = self._lib.flyweight_v2_last_error() or b"native dory2 error"
+            raise V2Error(message.decode(errors="replace"))
+
+    @property
+    def stats(self) -> dict[str, int]:
+        out = _Dory2Stats()
+        self._check(self._lib.flyweight_v2_dory2_stats(self._handle, ctypes.byref(out)))
+        return {name: int(getattr(out, name)) for name, _ in out._fields_}
+
+    @property
+    def uses_gpu(self) -> bool:
+        return bool(self._handle) and bool(self.stats["uses_gpu"])
+
+    def position(self, slot: int = 0) -> int:
+        out = ctypes.c_uint32()
+        self._check(self._lib.flyweight_v2_dory2_position(self._handle, slot, ctypes.byref(out)))
+        return int(out.value)
+
+    def set_progress(self, callback: Any) -> None:
+        self._progress = callback
+
+    def eval_into(self, tokens: Sequence[int], slot: int = 0) -> None:
+        if not tokens:
+            raise ValueError("eval needs at least one token")
+        total = len(tokens)
+        # One native call per chunk when someone is watching, so a long prompt
+        # reports as it goes and can be abandoned between chunks.
+        step = self._chunk if self._progress is not None and self._chunk else total
+        for offset in range(0, total, step):
+            piece = tokens[offset : offset + step]
+            end = offset + len(piece)
+            buffer = (ctypes.c_uint32 * len(piece))(*piece)
+            self._check(self._lib.flyweight_v2_dory2_eval(
+                self._handle, slot, buffer, len(piece), self._logits if end == total else None))
+            if self._progress is not None and self._progress(end, total) is False:
+                raise V2Error("prefill cancelled")
+
+    def eval(self, tokens: Sequence[int], slot: int = 0) -> Any:
+        self.eval_into(tokens, slot)
+        if _numpy is not None:
+            return _numpy.frombuffer(self._logits, dtype=_numpy.float32).copy()
+        return list(self._logits)
+
+    def sample(self, config: Any = None, generated: Sequence[int] | None = None) -> int:
+        token, self._generator = _sample_from_logits_buffer(
+            self._logits, self._vocabulary, config,
+            generated=generated, generator=self._generator,
+        )
+        return token
+
+    def reset(self, slot: int = 0) -> None:
+        self._check(self._lib.flyweight_v2_dory2_reset(self._handle, slot))
+
+    def save_state(self, slot: int = 0) -> bytes:
+        size = ctypes.c_uint64()
+        self._check(self._lib.flyweight_v2_dory2_state_size(self._handle, slot, ctypes.byref(size)))
+        buffer = ctypes.create_string_buffer(size.value)
+        self._check(self._lib.flyweight_v2_dory2_state_save(self._handle, slot, buffer, size.value))
+        return buffer.raw
+
+    def load_state(self, snapshot: bytes, slot: int = 0) -> None:
+        self._check(self._lib.flyweight_v2_dory2_state_load(
+            self._handle, slot, snapshot, len(snapshot)))
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.flyweight_v2_dory2_destroy(self._handle)
+            self._handle = ctypes.c_void_p()
+
+    def __enter__(self) -> "Dory2Runtime":
         return self
 
     def __exit__(self, *_: object) -> None:

@@ -49,6 +49,7 @@ add_custom_command(
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_native_kernels.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_diffusion_kernels.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_mistral5_kernels.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_dory2_kernels.hpp
         --preprocessor "${CMAKE_CXX_COMPILER}"
     DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_cpu_kernels.py
@@ -56,6 +57,7 @@ add_custom_command(
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_native_kernels.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_diffusion_kernels.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_mistral5_kernels.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/flyweight_v2_dory2_kernels.hpp
     COMMENT "Generating host kernel corpus for the CPU backend"
     VERBATIM
 )

@@ -27,7 +27,9 @@ ROOT = Path(__file__).resolve().parents[1]
 HEADERS = (
     ROOT / "native/include/flyweight_v2_qwen_kernels.hpp",
     ROOT / "native/include/flyweight_v2_native_kernels.hpp",
+    ROOT / "native/include/flyweight_v2_diffusion_kernels.hpp",
     ROOT / "native/include/flyweight_v2_mistral5_kernels.hpp",
+    ROOT / "native/include/flyweight_v2_dory2_kernels.hpp",
 )
 CHUNK = re.compile(r'R"FLYWEIGHT_CUDA\((.*?)\)FLYWEIGHT_CUDA"', re.DOTALL)
 

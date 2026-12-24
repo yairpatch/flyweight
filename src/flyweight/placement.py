@@ -134,3 +134,20 @@ def format_mistral5_placement(
         f"  experts: {experts}",
         f"  attention: KV {cache_types[0]}/{cache_types[1]}",
     ))
+
+
+def format_dory2_placement(
+    stats: Mapping[str, int], cache_types: tuple[str, str]
+) -> str:
+    """The same report for Dory 2.0, which is wholly on one device."""
+    loops = f"{stats['loops']} of up to {stats['max_loops']}"
+    if not stats["uses_gpu"]:
+        return f"GPU  not used: the whole model runs on the CPU, loops {loops}"
+    return "\n".join((
+        "GPU",
+        f"  {'weights':<26}{_mib(stats['dense_bytes'])}",
+        f"  {'KV + recurrent state':<26}{_mib(stats['sequence_bytes'])}",
+        "Layers",
+        f"  loops: {loops}",
+        f"  attention: KV {cache_types[0]}/{cache_types[1]}",
+    ))
