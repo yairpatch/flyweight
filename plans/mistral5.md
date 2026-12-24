@@ -82,7 +82,7 @@ separate planes, the GGUF interleaves them; both are read without repacking.
   its experts on the host, without keeping the others off the device.
   `--gpu-cache-mib` sets that cache. A missing expert is
   streamed in when a chunk sends it more than
-  `FLYWEIGHT_MISTRAL5_HOST_ROUTES` (16) tokens, and computed on the host
+  `FLYWEIGHT_MISTRAL5_HOST_ROUTES` (16, or 4 for a layer with an IQ matrix) tokens, and computed on the host
   otherwise, which is always so while decoding.
 - Prompts run in chunks of up to 8192 tokens, the most that a fifth of the
   room for experts can pay for. Any chunk needs most of the experts, so fewer
