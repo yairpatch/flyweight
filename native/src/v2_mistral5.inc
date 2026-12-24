@@ -16,10 +16,12 @@ using flyweight::v2::bailing::rms_norm;
 using flyweight::v2::bailing::row_bytes;
 using flyweight::v2::bailing::row_decode;
 using flyweight::v2::bailing::row_kernel;
+using flyweight::v2::bailing::RowKernel;
 using flyweight::v2::bailing::short_conv_step;
 
 constexpr std::uint32_t kMxfp4Type = 39;
 constexpr std::uint32_t kIq3xxsType = 18, kIq3sType = 21;
+constexpr std::uint32_t kIq2xxsType = 16, kIq2xsType = 17, kIq2sType = 22;
 
 // One routed expert's two projections. For MXFP4 the scales have their own
 // pointers (see Mxfp4View); every other storage only uses the codes.
@@ -416,10 +418,14 @@ private:
             }
             return;
         }
-        if (type != kMxfp4Type && count <= 2) {
-            const auto kernel = row_kernel(type, width);
-            for (int v = 0; v < count; ++v)
-                for (int r = 0; r < rows; ++r)
+        // The IQ types' SIMD dots beat unpacking rows for the GEMM below at any
+        // count: their unpacking is scalar, and took nearly all of a prompt.
+        const bool iq = type == kIq2xxsType || type == kIq2xsType || type == kIq2sType ||
+            type == kIq3xxsType || type == kIq3sType;
+        const auto kernel = type != kMxfp4Type ? row_kernel(type, width) : RowKernel{};
+        if (type != kMxfp4Type && (count <= 2 || (iq && kernel.path != RowKernel::Path::Scalar))) {
+            for (int r = 0; r < rows; ++r)
+                for (int v = 0; v < count; ++v)
                     store(r, v, kernel(view.codes, vectors[v], width,
                                        static_cast<std::size_t>(first) + r));
             return;

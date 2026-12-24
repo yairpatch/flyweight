@@ -72,12 +72,14 @@ separate planes, the GGUF interleaves them; both are read without repacking.
 - **Host**: everything, 64 tokens at a time. AVX2 and AVX-512 expert kernels.
 - **GPU**: all dense weights (Q8_0, converted at upload; routers stay float),
   the K/V cache in f16 or q8_0, the recurrent state, and a cache of routed
-  experts in whatever VRAM is left. The cache takes MXFP4, IQ3_S and IQ3_XXS
-  matrices (IQ3 as the GGUF stores it; a slot fits the largest up and down
-  matrix of any layer), so Unsloth's UD-Q3_K_XL, whose down projections mix
-  all three, caches every layer. A layer with an IQ3 matrix runs its batched
-  experts on the int8 kernel rather than the block-scaled MXFP8 one. A
-  checkpoint with any other expert type runs all of them on the host.
+  experts in whatever VRAM is left. The cache takes MXFP4, IQ3 (S, XXS)
+  and IQ2 (S, XS, XXS) matrices (the IQ types as the GGUF stores them; a slot
+  fits the largest up and down matrix of any cached layer), so Unsloth's
+  UD-Q3_K_XL and the GSQ-RCO IQ3_XXS mix cache every layer. A layer with an IQ
+  matrix runs its batched experts on the int8 kernel rather than the
+  block-scaled MXFP8 one; IQ2_S and IQ2_XS take two products a group there, as
+  its halves have scales of their own. A layer with any other expert type runs
+  its experts on the host, without keeping the others off the device.
   `--gpu-cache-mib` sets that cache. A missing expert is
   streamed in when a chunk sends it more than
   `FLYWEIGHT_MISTRAL5_HOST_ROUTES` (16) tokens, and computed on the host
