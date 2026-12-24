@@ -60,6 +60,7 @@ from .v2 import (
     RaonRuntime,
     Inkling2Runtime,
     Mistral5Runtime,
+    Dory2Runtime,
     mistral5_cache_types,
     raon_cache_type,
     V2Model,
@@ -2493,7 +2494,7 @@ class BailingEngine:
 
     def __init__(
         self,
-        runtime: "BailingRuntime | RaonRuntime | Inkling2Runtime | Mistral5Runtime",
+        runtime: "BailingRuntime | RaonRuntime | Inkling2Runtime | Mistral5Runtime | Dory2Runtime",
         snapshot_budget_bytes: int | None = None,
     ):
         self.runtime = runtime
@@ -3050,6 +3051,20 @@ class Mistral5Generator(ChatGenerator):
         return self.engine.cache_stats()
 
 
+class Dory2Generator(ChatGenerator):
+    """Streaming generator backed by the Dory 2.0 runtime."""
+
+    def __init__(self, model: V2Model, runtime: "Dory2Runtime",
+                 tokenizer: NativeV2Tokenizer,
+                 snapshot_budget_bytes: int | None = None):
+        super().__init__(model, BailingEngine(runtime, snapshot_budget_bytes),
+                         tokenizer)
+        self.runtime = runtime
+
+    def prefix_cache_stats(self) -> dict[str, int]:
+        return self.engine.cache_stats()
+
+
 class Inkling2Generator(ChatGenerator):
     """Streaming generator backed by the Inkling 2 runtime."""
 
@@ -3129,6 +3144,7 @@ class NativeV2InferenceService(InferenceService):
         mtp_drafts: int = 0,
         cache_type_k: str = "f16",
         cache_type_v: str = "f16",
+        loops: int = 0,  # Dory 2.0 only; 0 = the checkpoint's own count
         prefill_checkpoint_interval: int = 256,
         prefill_checkpoint_slots: int = 4,
         parallel_sequences: int = 1,
@@ -3195,6 +3211,10 @@ class NativeV2InferenceService(InferenceService):
         self.raon_runtime: RaonRuntime | None = None
         self.inkling2_runtime: Inkling2Runtime | None = None
         self.mistral5_runtime: Mistral5Runtime | None = None
+        self.dory2_runtime: Dory2Runtime | None = None
+        if loops and self.architecture != "dory2":
+            self.v2_model.close()
+            raise V2Error("--loops applies to Dory 2.0 models only")
         if mistral5_vision is not None and self.architecture != "mistral5":
             self.v2_model.close()
             raise V2Error("--mmproj: a Mistral checkpoint folder is a vision tower "
@@ -3254,6 +3274,59 @@ class NativeV2InferenceService(InferenceService):
                 raise
             self.generation_defaults_source = generation_defaults_source
             self.gpu_cache_mib = gpu_cache_mib
+            self.mtp_drafts = 0
+            return
+        elif self.architecture == "dory2":
+            # What NVIDIA recommends for it; the GGUF's sampling keys say the same.
+            generation_defaults = {
+                "temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.0,
+                **generation_defaults,
+            }
+            if generation_defaults_source == "engine":
+                generation_defaults_source = "engine(dory2-defaults)"
+            ignored = [
+                option for option, given in (
+                    ("--expert-mode", (expert_mode or "auto") != "auto"),
+                    ("--n-gpu-layers", gpu_layers is not None),
+                    ("--gpu-cache-mib", gpu_cache_mib > 0),
+                    ("--mtp-drafts", mtp_drafts > 0),
+                    ("--cache-dir", prompt_cache_dir is not None),
+                ) if given
+            ]
+            if ignored:
+                log_notice(f"{', '.join(ignored)}: no effect on Dory 2.0")
+            cache_type_k, cache_type_v = mistral5_cache_types(
+                cache_type_k, cache_type_v, context_window)
+            try:
+                self._init_dory2(
+                    model_name=model_name or Path(model_path).stem,
+                    max_new_tokens=max_new_tokens,
+                    context_window=context_window,
+                    api_key=api_key,
+                    cors_origin=cors_origin,
+                    strict_model=strict_model,
+                    max_concurrent_requests=max_concurrent_requests,
+                    request_timeout_seconds=request_timeout_seconds,
+                    sse_keepalive_seconds=sse_keepalive_seconds,
+                    max_tool_call_tokens=max_tool_call_tokens,
+                    generation_defaults=generation_defaults,
+                    default_thinking_budget=default_thinking_budget,
+                    reasoning_effort=reasoning_effort,
+                    prompt_cache_mib=prompt_cache_mib,
+                    parallel_sequences=parallel_sequences,
+                    device=device,
+                    cache_type_k=cache_type_k,
+                    cache_type_v=cache_type_v,
+                    loops=loops,
+                )
+            except BaseException:
+                if self.dory2_runtime is not None:
+                    self.dory2_runtime.close()
+                    self.dory2_runtime = None
+                self.v2_model.close()
+                raise
+            self.generation_defaults_source = generation_defaults_source
+            self.gpu_cache_mib = 0
             self.mtp_drafts = 0
             return
         elif self.architecture == "bailingmoe3":
@@ -3604,6 +3677,53 @@ class NativeV2InferenceService(InferenceService):
         # The engine interleaves its slots on one thread.
         self._serialize_generation = self.mistral5_runtime.slot_count == 1
 
+    def _init_dory2(self, *, model_name, max_new_tokens, context_window, api_key,
+                    cors_origin, strict_model, max_concurrent_requests,
+                    request_timeout_seconds, sse_keepalive_seconds,
+                    max_tool_call_tokens, generation_defaults,
+                    default_thinking_budget=None,
+                    reasoning_effort=None, prompt_cache_mib=0,
+                    parallel_sequences=1, device=0,
+                    cache_type_k="f16", cache_type_v="f16", loops=0) -> None:
+        self.v2_runtime = None
+        tokenizer = NativeV2Tokenizer(
+            self.v2_model, image_max_tokens=self.image_max_tokens)
+        self.dory2_runtime = Dory2Runtime(
+            self.v2_model, capacity=context_window,
+            slots=max(1, int(parallel_sequences or 1)), loops=loops, device=device,
+            cache_type_k=cache_type_k, cache_type_v=cache_type_v,
+        )
+        stats = self.dory2_runtime.stats
+        log_notice(f"dory2: {stats['loops']} of up to {stats['max_loops']} loops (--loops)")
+        snapshot_budget = (
+            None if prompt_cache_mib >= AUTO_PROMPT_CACHE_MIB
+            else prompt_cache_mib * 1024**2
+        )
+        super().__init__(
+            model_name,
+            Dory2Generator(self.v2_model, self.dory2_runtime, tokenizer,
+                           snapshot_budget),
+            max_new_tokens=max_new_tokens,
+            context_window=context_window,
+            api_key=api_key,
+            cors_origin=cors_origin,
+            strict_model=strict_model,
+            max_concurrent_requests=max_concurrent_requests,
+            request_timeout_seconds=request_timeout_seconds,
+            sse_keepalive_seconds=sse_keepalive_seconds,
+            max_tool_call_tokens=max_tool_call_tokens,
+            default_thinking_budget=default_thinking_budget,
+            reasoning_effort=reasoning_effort,
+            generation_defaults=generation_defaults,
+        )
+        # There are no experts to place.
+        self.requested_expert_mode = "n/a"
+        self.expert_mode = "n/a"
+        self.expert_fallback_reason = ""
+        self.moe_device = "n/a"
+        # The engine interleaves its slots on one thread.
+        self._serialize_generation = self.dory2_runtime.slot_count == 1
+
     def _init_raon(self, *, model_name, max_new_tokens, context_window, api_key,
                    cors_origin, strict_model, max_concurrent_requests,
                    request_timeout_seconds, sse_keepalive_seconds,
@@ -3741,6 +3861,10 @@ class NativeV2InferenceService(InferenceService):
         if mistral5 is not None:
             mistral5.close()
             self.mistral5_runtime = None
+        dory2 = getattr(self, "dory2_runtime", None)
+        if dory2 is not None:
+            dory2.close()
+            self.dory2_runtime = None
         if self.v2_runtime is not None:
             self.v2_runtime.close()
             self.v2_runtime = None
@@ -3813,6 +3937,19 @@ class NativeV2InferenceService(InferenceService):
                 "cache_type_v": mistral5.cache_types[1],
                 # What the web UI reads to offer image attachments.
                 "vision": self._vision_health(),
+            }
+            return value
+        dory2 = getattr(self, "dory2_runtime", None)
+        if dory2 is not None:
+            value = super().health()
+            value["execution"] = {
+                "backend": "native-v2-dory2",
+                "architecture": self.architecture,
+                "device": "gpu" if dory2.uses_gpu else "cpu",
+                "parallel_sequences": dory2.slot_count,
+                **dory2.stats,
+                "cache_type_k": dory2.cache_types[0],
+                "cache_type_v": dory2.cache_types[1],
             }
             return value
         if self.v2_runtime is None:

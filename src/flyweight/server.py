@@ -4726,7 +4726,7 @@ def serve(
 # our own rendering, which is what a checkpoint without tool support needs.
 NATIVE_TOOL_ARCHITECTURES = (
     "deepseek4", "bailingmoe3", "k2-horizon", "muse-glimmer", "lfm2", "lfm2moe",
-    "nemotron_h_moe", "mistral5",
+    "nemotron_h_moe", "mistral5", "dory2",
 )
 
 

@@ -29,6 +29,7 @@ toolkit needed. **[Download it](#the-easy-way-download-the-app)**, or run
 | Nemotron 3.5 Bolt (`nemotron_h_moe`) | GGUF | Mamba-2 + GQA + latent-MoE hybrid; routed experts on the CPU; no speculative decoding |
 | Inkling 2 Mini (`inkling2`) | GGUF | Loopable MoE transformer with SiTU experts, relative-position attention and short convolutions. Runs on its own CPU runtime; prefill is one token at a time |
 | Mistral 5 Nano "NemoChonk" (`mistral5`, `nemochonk`) | GGUF; Mistral's own checkpoint folder | Gated DeltaNet + sparse attention + latent-MoE hybrid on its own runtime, with a GPU cache for routed experts. Loads the published MXFP4 weights without converting them. The GPU caches MXFP4, IQ3_S and IQ3_XXS experts (Unsloth's UD-Q3_K_XL keeps the up projections MXFP4 and stores some down projections as IQ3); a GGUF with experts of any other type runs them all on the CPU. Native reasoning and tool calls; image input on the GPU (the tower from Mistral's folder, `--mmproj` for a GGUF); no speculative decoding yet |
+| Nemotron-Labs Dory 2.0 (`dory2`) | GGUF | Gated DeltaNet + attention hybrid whose middle layers run 1 to 4 times per token, on its own runtime; `--loops N` picks how often (default: the file's count, 4). Wholly on the GPU or wholly on the CPU. Native reasoning and tool calls; no speculative decoding |
 
 Image generation with [Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo)
 or [Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) (RGBA out)
@@ -275,6 +276,7 @@ app's **Set up GPU** button does, and `flyweight serve` uses the result.
 | `--cache auto\|off\|MIB` | auto | host-RAM cache for displaced conversations, restored by longest prefix. `auto` is one eighth of free RAM, capped at 8 GiB |
 | `--cache-dir DIR` | off | keep that cache on disk across restarts: saved at shutdown (Ctrl-C or SIGTERM), restored at startup within the `--cache` budget. Each model and configuration gets its own subdirectory, and the three most recent are kept |
 | `--cache-type-k`, `--cache-type-v` | f16 | KV precision: `f32`, `f16`, `bf16`, `q8_0`, `turbo3`, `turbo4` |
+| `--loops N` | 0 | Dory 2.0 only: how many times its recurrent layers run per token, 1 to 4. More loops answer better and cost more time and KV memory; NVIDIA suggests 2 for everyday use. 0 takes the checkpoint's own count |
 | `--gpu-cache-mib N` | 0 | VRAM for the expert cache; 0 sizes it from what is free at startup |
 | `--expert-mode` | auto | where routed experts run, below |
 | `-ngl N\|auto\|all` | auto | layers kept on the GPU, as llama.cpp's `-ngl`: a dense model's FFN blocks, or a MoE model's whole expert layers (the rest run on the CPU). Attention and KV stay on the GPU |

@@ -97,6 +97,7 @@ typedef struct FlyweightV2BailingRuntime FlyweightV2BailingRuntime;
 typedef struct FlyweightV2RaonRuntime FlyweightV2RaonRuntime;
 typedef struct FlyweightV2Inkling2Runtime FlyweightV2Inkling2Runtime;
 typedef struct FlyweightV2Mistral5Runtime FlyweightV2Mistral5Runtime;
+typedef struct FlyweightV2Dory2Runtime FlyweightV2Dory2Runtime;
 
 /* Inkling 2: a looped MoE transformer. The runtime owns its recurrent
    convolution state and KV cache; eval processes the tokens in order and
@@ -157,6 +158,40 @@ FLYWEIGHT_V2_API int flyweight_v2_mistral5_state_size(FlyweightV2Mistral5Runtime
 FLYWEIGHT_V2_API int flyweight_v2_mistral5_state_save(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, void* buffer, uint64_t bytes);
 FLYWEIGHT_V2_API int flyweight_v2_mistral5_state_load(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, const void* buffer, uint64_t bytes);
 FLYWEIGHT_V2_API int flyweight_v2_mistral5_stats(const FlyweightV2Mistral5Runtime* runtime, FlyweightV2Mistral5Stats* out);
+
+/* Nemotron-Labs Dory 2.0: a hybrid of gated delta products and attention whose
+   middle layers run `loops` times per token. The runtime holds `slots`
+   independent sequences of up to `context_limit` tokens each. */
+enum {
+    FLYWEIGHT_V2_DORY2_AUTO = 0,   /* the GPU when it can run the model */
+    FLYWEIGHT_V2_DORY2_HOST = 1,
+    FLYWEIGHT_V2_DORY2_DEVICE = 2  /* the GPU, or an error */
+};
+typedef struct FlyweightV2Dory2Options {
+    uint32_t context_limit, slots;
+    int32_t device, device_mode;
+    uint32_t loops;               /* 1..max_loops; 0 = the checkpoint's num_loops */
+    uint32_t chunk_tokens;        /* prefill chunk on the GPU; 0 = automatic */
+    /* GPU attention cache, as the --cache-type codes. The host's is f32. */
+    int32_t cache_type_k, cache_type_v;
+} FlyweightV2Dory2Options;
+typedef struct FlyweightV2Dory2Stats {
+    uint32_t vocabulary, uses_gpu, chunk_tokens, hidden, loops, max_loops;
+    uint64_t dense_bytes, sequence_bytes;
+} FlyweightV2Dory2Stats;
+FLYWEIGHT_V2_API int flyweight_v2_dory2_create(const FlyweightV2Model* model, const FlyweightV2Dory2Options* options, FlyweightV2Dory2Runtime** out);
+FLYWEIGHT_V2_API void flyweight_v2_dory2_destroy(FlyweightV2Dory2Runtime* runtime);
+FLYWEIGHT_V2_API int flyweight_v2_dory2_reset(FlyweightV2Dory2Runtime* runtime, uint32_t slot);
+FLYWEIGHT_V2_API int flyweight_v2_dory2_position(const FlyweightV2Dory2Runtime* runtime, uint32_t slot, uint32_t* out);
+/* Append `count` tokens to a sequence; `logits` (one float per vocabulary
+   entry, or null) receives the last token's. */
+FLYWEIGHT_V2_API int flyweight_v2_dory2_eval(FlyweightV2Dory2Runtime* runtime, uint32_t slot, const uint32_t* tokens, uint32_t count, float* logits);
+/* A sequence as bytes. Only a runtime of the same model, loop count, cache
+   types and backend reads one back. */
+FLYWEIGHT_V2_API int flyweight_v2_dory2_state_size(FlyweightV2Dory2Runtime* runtime, uint32_t slot, uint64_t* bytes);
+FLYWEIGHT_V2_API int flyweight_v2_dory2_state_save(FlyweightV2Dory2Runtime* runtime, uint32_t slot, void* buffer, uint64_t bytes);
+FLYWEIGHT_V2_API int flyweight_v2_dory2_state_load(FlyweightV2Dory2Runtime* runtime, uint32_t slot, const void* buffer, uint64_t bytes);
+FLYWEIGHT_V2_API int flyweight_v2_dory2_stats(const FlyweightV2Dory2Runtime* runtime, FlyweightV2Dory2Stats* out);
 
 typedef struct FlyweightV2GpuInfo {
     int32_t available;

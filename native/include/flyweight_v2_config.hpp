@@ -43,6 +43,17 @@ struct Mistral5Config {
     bool update_major=false;    // recurrent k/v/beta rows ordered by update
 };
 
+// Nemotron-Labs Dory 2.0 (flyweight_v2_dory2.hpp). `num_loops` and the ssm_* /
+// conv_kernel geometry of its delta products are ModelConfig's own.
+struct Dory2Config {
+    std::string layer_pattern;                  // M delta product, * attention, - feed-forward
+    std::string kv_cache_mode="per_loop";       // recurrent_kv_cache_mode
+    std::uint32_t input_layers=0, recurrent_layers=0, output_layers=0;
+    std::uint32_t max_loops=0, condition_size=0, adapter_rank=0;
+    std::uint32_t householder_count=0;          // updates per token
+    bool input_mixing=false;
+};
+
 struct ModelConfig {
     std::string architecture;
     std::uint32_t hidden_size=0, layer_count=0, attention_heads=0,
@@ -218,5 +229,6 @@ struct ModelConfig {
     // The embedding/output rows are padded past the tokenizer's vocabulary.
     std::uint32_t vocab_size_unpadded=0;
     Mistral5Config mistral5;
+    Dory2Config dory2;
 };
 }
