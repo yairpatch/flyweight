@@ -407,6 +407,59 @@ class Qwen4ExpCoreSubSpanTest(unittest.TestCase):
         self.assertEqual(len(whole), 8)
         self.assertEqual(whole, split)
 
+    def _short_prompts(self, interval: int,
+                       prompts: list[list[int]]) -> tuple[list[list[int]], list[dict]]:
+        """Run `prompts` in one runtime whose core sub-spans are longer than
+        any of them."""
+        replies: list[list[int]] = []
+        infos: list[dict] = []
+        environment = {"FLYWEIGHT_PREFILL_ROWS": "256",
+                       "FLYWEIGHT_PREFILL_CORE_ROWS": "192"}
+        V2Model.select_backend("cpu")
+        previous = {key: os.environ.get(key) for key in environment}
+        os.environ.update(environment)
+        try:
+            with V2Model(str(self.path)) as model:
+                with model.native_qwen_runtime(
+                        context_limit=512,
+                        prefill_checkpoint_interval=interval) as runtime:
+                    runtime.prepare()
+                    for prompt in prompts:
+                        reply: list[int] = []
+                        runtime.generate(
+                            prompt, 8,
+                            lambda token: (reply.append(token) or len(reply) < 8))
+                        replies.append(reply)
+                        infos.append(dict(runtime.info))
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            V2Model.select_backend("auto")
+        return replies, infos
+
+    def test_checkpoints_do_not_cut_a_short_prompt(self) -> None:
+        # Shorter than one core sub-span. Each cut used to send the routed
+        # experts to the card again: a 1,000-token prompt took longer to its
+        # first token than a 3,000-token one.
+        prompt = [(7 * i + 3) % 88 + 6 for i in range(150)]
+        (whole,), (plain,) = self._short_prompts(0, [prompt])
+        (cut,), (checkpointed,) = self._short_prompts(16, [prompt])
+        self.assertEqual(plain["prefill_calls"], 1)
+        self.assertEqual(checkpointed["prefill_calls"], 1)
+        self.assertEqual(cut, whole)
+
+    def test_a_checkpoint_inside_a_short_prompt_resumes(self) -> None:
+        prompt = [(7 * i + 3) % 88 + 6 for i in range(150)]
+        rewritten = prompt[:120] + [(5 * i + 1) % 88 + 6 for i in range(30)]
+        (expected,), _ = self._short_prompts(16, [rewritten])
+        (_, resumed), infos = self._short_prompts(16, [prompt, rewritten])
+        # The checkpoints sit at 16, 50 and 100, and at the prompt's end.
+        self.assertEqual(infos[-1]["prefix_cache_last_reused_tokens"], 100)
+        self.assertEqual(resumed, expected)
+
 
 class Qwen4ExpFusedPrefillAttentionTest(unittest.TestCase):
     """Prefill attention at the released checkpoint's head geometry (256-dim
