@@ -22,6 +22,7 @@ names one.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import os
 import shutil
@@ -34,7 +35,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGING = ROOT / "packaging"
 APPIMAGETOOL_URL = ("https://github.com/AppImage/appimagetool/releases/download/"
-                    "continuous/appimagetool-x86_64.AppImage")
+                    "1.9.1/appimagetool-x86_64.AppImage")
+APPIMAGETOOL_SHA256 = "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 
 
 def installed_package() -> Path:
@@ -128,6 +130,10 @@ def appimage(app: Path, dist: Path, work: Path, tool: str | None) -> Path:
         if not Path(tool).is_file():
             print(f"downloading {APPIMAGETOOL_URL}")
             urllib.request.urlretrieve(APPIMAGETOOL_URL, tool)
+            digest = hashlib.sha256(Path(tool).read_bytes()).hexdigest()
+            if digest != APPIMAGETOOL_SHA256:
+                Path(tool).unlink()
+                raise SystemExit(f"{APPIMAGETOOL_URL} has the wrong checksum: {digest}")
         Path(tool).chmod(Path(tool).stat().st_mode | stat.S_IEXEC)
     output = dist / "Flyweight-linux-x86_64.AppImage"
     # CI containers have no FUSE; the tool can run itself unpacked instead.

@@ -1,0 +1,2 @@
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/mammoth.browser-DiXWxtd9.js","assets/desktop-CuE3yLM0.js","assets/desktop-DDMTa_j1.css"])))=>i.map(i=>d[i]);
+import{i as e,t}from"./desktop-CuE3yLM0.js";async function n(n){let r=await t(()=>import(`./mammoth.browser-DiXWxtd9.js`).then(t=>e(t.default,1)),__vite__mapDeps([0,1,2]));return(await(r.default??r).convertToMarkdown({arrayBuffer:await n.arrayBuffer()})).value.trim()}export{n as docxToMarkdown};

@@ -2234,6 +2234,9 @@ class Mistral5Runtime:
             if view.nbytes % (4 * len(positions)):
                 raise ValueError("embedded rows do not split into one row per position")
             width = view.nbytes // (4 * len(positions))
+            if width != self.hidden_size:
+                raise ValueError(f"embedded rows are {width} wide, the model needs "
+                                 f"{self.hidden_size}")
             rows = (ctypes.c_uint8 * view.nbytes).from_buffer_copy(view)
         # One native call per chunk when someone is watching, so a long prompt
         # reports as it goes and can be abandoned between chunks.
