@@ -227,7 +227,10 @@ class RealServerTests(unittest.TestCase):
                     patch.object(tune, "_has_bf16_dense", return_value=False):
                 report = tune.run(
                     "m.gguf", {}, context=4096, goal="prefill", time_limit=120,
-                    prompt_tokens=200, decode_tokens=8, repeats=1, min_gain=0.03,
+                    # q8_0 halves the stand-in's prefill. A bar well under that and
+                    # well over timer jitter (15 ms on Windows, on a 100 ms sleep)
+                    # keeps settings that change nothing from winning.
+                    prompt_tokens=200, decode_tokens=8, repeats=1, min_gain=0.3,
                     load_timeout=30, skip={"threads", "routed-moe", "hybrid-prefill",
                                            "prefill-cache-seed", "expert-paging"},
                     verify=True, build_argv=argv_for, api_key=None, report=lines.append)

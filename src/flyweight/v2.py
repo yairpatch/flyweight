@@ -1600,7 +1600,8 @@ def _sample_from_logits_buffer(
     )
     if has_penalties:
         view = view.copy()
-        window = generated if penalty_window <= 0 else generated[-penalty_window:]
+        history: Sequence[int] = generated or ()
+        window = history if penalty_window <= 0 else history[-penalty_window:]
         if repetition_penalty != 1.0:
             for t in set(window):
                 if 0 <= t < view.size:
@@ -4073,13 +4074,14 @@ class V2QwenRuntime:
         explicit_gpu_layers, gpu_layers_count, gpu_layer_selection_bytes = (
             parse_layer_selection(gpu_layers)
         )
-        model_layer_count = int(model.config.get("layer_count") or 0)
-        if gpu_layer_selection_bytes and model_layer_count:
+        if gpu_layer_selection_bytes:
+            layer_count = model.config.get("layer_count")
+            model_layer_count = layer_count if isinstance(layer_count, int) else 0
             selected_indices = [
                 int(x) for x in gpu_layer_selection_bytes.decode("utf-8").split(",") if x
             ]
             for idx in selected_indices:
-                if idx >= model_layer_count:
+                if model_layer_count and idx >= model_layer_count:
                     raise ValueError(
                         f"layer selection index {idx} exceeds model layer count ({model_layer_count})"
                     )

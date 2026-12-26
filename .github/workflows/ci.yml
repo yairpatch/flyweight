@@ -28,11 +28,50 @@ jobs:
       - name: Version bumped for shipped changes
         run: python tools/check_version_bump.py origin/${{ github.base_ref }}
 
+  # Its own job, so that an unused import cannot keep the tests from running:
+  # as steps ahead of them these did, for two months.
+  static:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --upgrade pip mypy numpy ruff
+      - name: Lint
+        run: ruff check src tests bench tools native/tools setup.py
+      - name: Type check
+        if: ${{ !cancelled() }}
+        run: mypy src/flyweight
+      # The POSIX-only calls (os.sysconf, POSIX_FADV_DONTNEED) are guarded at
+      # runtime, but mypy checks against the stubs of the platform it is told.
+      - name: Type check as Windows
+        if: ${{ !cancelled() }}
+        run: mypy --platform win32 src/flyweight
+      - uses: actions/setup-node@v4
+        if: ${{ !cancelled() }}
+        with:
+          node-version: "22"
+      # The web UI builds are committed; this fails if they are stale.
+      - name: Web UI
+        if: ${{ !cancelled() }}
+        run: |
+          cd web
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm build
+          git -C .. add --intent-to-add src/flyweight/ui src/flyweight/desktop_ui
+          git -C .. diff --exit-code --stat -- src/flyweight/ui src/flyweight/desktop_ui
+
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Pinned, compilers included. The -latest labels moved to GCC 15 and
+        # Visual Studio 2026 in November: three contract tests fail under the
+        # first, and the second takes 90 minutes over v2_runtime.cpp, which
+        # Visual Studio 2022 compiles in under one. Move these on purpose.
+        os: [ubuntu-24.04, windows-2022]
         python-version: ["3.11", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -46,7 +85,7 @@ jobs:
         # dependency of the package, which installs with none. Without it here
         # every one of those modules is a collection error, which is what the
         # test job had been failing on.
-        run: python -m pip install --upgrade pip build mypy numpy pytest pytest-xdist ruff wheel
+        run: python -m pip install --upgrade pip build numpy pytest pytest-xdist wheel
       # The install is what a first-time user runs, so CI runs exactly that and
       # nothing else to obtain the runtime. It used to build via native_build
       # with PYTHONPATH=src, which is why `pip install -e .` was free to stop
@@ -55,6 +94,7 @@ jobs:
       # that produced no library still reported success in 39 seconds, and
       # the first sign was the doctor step below, with nothing to go on.
       - name: Install (builds the native runtime)
+        id: install
         run: pip install -v -e .
       - name: Check the install reports itself healthy
         run: flyweight doctor
@@ -65,61 +105,25 @@ jobs:
         run: python -m flyweight.native_build
       - name: Native contract tests
         run: ctest --test-dir build/native --output-on-failure -C Release
+      # The pytest run picks up vitest where the web dependencies are present.
       - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
         with:
           node-version: "22"
-      # The web UI build is committed; CI rebuilds it and fails if the
-      # committed bundle is stale, then the pytest run picks up vitest.
-      - name: Web UI
+      - name: Web test dependencies
         if: runner.os == 'Linux'
-        shell: bash
         run: |
           cd web
           corepack enable
           pnpm install --frozen-lockfile
-          pnpm build
-          git -C .. diff --exit-code --stat -- src/flyweight/ui
-      - name: Lint
-        run: ruff check src tests bench tools native/tools setup.py
-      - name: Type check
-        run: mypy src/flyweight
-      # The POSIX-only calls (os.sysconf, POSIX_FADV_DONTNEED) are guarded at
-      # runtime, but mypy checks against the stubs of the platform it is
-      # running on, so only the Windows job saw them -- and that job spent a
-      # month failing at an earlier step, so it never did. Asking the question
-      # on Linux too costs seconds and is reproducible on a developer's box.
-      - name: Type check as Windows
-        if: runner.os == 'Linux'
-        run: mypy --platform win32 src/flyweight
       - name: Test
         # CI runs everything, including the tests marked slow, in parallel:
-        # they are the parity checks worth having a machine wait for.
+        # they are the parity checks worth having a machine wait for. A failed
+        # contract test does not make these any less worth knowing.
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: pytest -q -n auto --run-slow
       - name: Build platform wheel
         run: python -m build --wheel
-      - name: Inspect wheel contents
-        shell: python
-        run: |
-          import pathlib, zipfile
-          wheel = next(pathlib.Path("dist").glob("*.whl"))
-          assert "none-any" not in wheel.name, wheel.name
-          names = zipfile.ZipFile(wheel).namelist()
-          libraries = [name for name in names if name.endswith((".so", ".dll", ".dylib"))]
-          assert len(libraries) == 1, libraries
-          # A reused build/lib from before a rename packed a second, stale
-          # package beside the real one -- two libraries in one wheel, and the
-          # count above was the only thing that noticed. Name the cause too.
-          packages = {name.split("/")[0] for name in names}
-          # setuptools normalises the distribution name flyweight-llm to
-          # flyweight_llm in the dist-info directory.
-          import tomllib
-          version = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"]
-          assert packages <= {"flyweight", f"flyweight_llm-{version}.dist-info"}, packages
-          # Contract tests and benchmarks belong in the build tree, never in
-          # the shipped package.
-          strays = [
-              name for name in names
-              if "_native/" in name
-              and not name.endswith((".so", ".dll", ".dylib", ".gitkeep"))
-          ]
-          assert not strays, strays
+      - name: Check the wheel
+        shell: bash
+        run: python tools/check_wheel.py dist/*.whl

@@ -95,6 +95,11 @@ print(json.dumps(results))
                 # No cache: each bulk pass reads every distinct row once.
                 (uncached,), bulk = self._run(backend, 1, FLYWEIGHT_PLE_ROW_CACHE="0")
                 self.assertEqual(uncached, reference)
+                if sys.platform == "win32":
+                    # The direct reader is not used there: every row comes
+                    # from the mapping, so there is no bulk pass to inspect.
+                    self.assertEqual(bulk, [])
+                    continue
                 self.assertGreaterEqual(len(bulk), 1)
                 for rows, distinct, cached, read in bulk:
                     self.assertEqual(cached, 0, bulk)

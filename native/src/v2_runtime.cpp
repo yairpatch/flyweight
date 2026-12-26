@@ -15982,7 +15982,10 @@ int flyweight_v2_raon_create_ex(
             }
         }
 
-        if (expert_mode != 1 && flyweight_gpu_available() && flyweight_gpu_init(0) == 0) {
+        // The raon kernels are CUDA only: the CPU backend's corpus does not carry
+        // them, so it takes the host path, as expert_mode cpu does.
+        if (expert_mode != 1 && !flyweight_backend_is_cpu() &&
+            flyweight_gpu_available() && flyweight_gpu_init(0) == 0) {
             std::vector<std::string> option_storage;
 #if !defined(_WIN32)
             for (const char* path : {"/opt/cuda/include", "/usr/local/cuda/include", "/usr/include"})
