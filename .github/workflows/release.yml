@@ -169,6 +169,9 @@ jobs:
           flyweight doctor
           exit $LASTEXITCODE
           '@ | Set-Content wheelhouse\verify.ps1
+          # Installed on the image, but not running.
+          Set-Service docker -StartupType Manual
+          Start-Service docker
           docker run --rm -v "${PWD}\wheelhouse:C:\wheelhouse" python:3.13-windowsservercore-ltsc2022 `
             powershell -NoProfile -ExecutionPolicy Bypass -File C:\wheelhouse\verify.ps1
           exit $LASTEXITCODE

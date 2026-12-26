@@ -72,7 +72,8 @@ def problems(wheel: Path) -> list[str]:
         found.append("tagged none-any, but it carries a compiled library")
     version = wheel.name.split("-")[1]
     with zipfile.ZipFile(wheel) as archive:
-        names = archive.namelist()
+        # auditwheel writes entries for the directories themselves.
+        names = [name for name in archive.namelist() if not name.endswith("/")]
         native = [name for name in names if name.startswith("flyweight/_native/")]
         runtime = [name for name in native
                    if Path(name).stem == "flyweight_v2" and name.endswith(LIBRARY_SUFFIXES)]

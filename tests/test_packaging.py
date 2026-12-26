@@ -28,7 +28,8 @@ def _wheel(directory: Path, *files: str) -> Path:
 
 
 def test_a_wheel_with_one_library_passes(tmp_path: Path) -> None:
-    assert check_wheel.problems(_wheel(tmp_path, "flyweight/_native/flyweight_v2.so")) == []
+    assert check_wheel.problems(_wheel(
+        tmp_path, "flyweight/_native/", "flyweight/_native/flyweight_v2.so")) == []
 
 
 @pytest.mark.parametrize("files, expected", [
