@@ -339,11 +339,34 @@ class NativeV2ServerTests(unittest.TestCase):
         # Generation stopped promptly on cancel; the prompt did not, so an
         # abandoned request still cost its full prefill -- and on this runtime
         # that also blocks every request behind it.
-        runtime = StubBailingRuntime()
+        class GatedRuntime(StubBailingRuntime):
+            """Holds four tokens into the prompt until the test has cancelled.
+
+            Without it the stub finishes the prompt microseconds after submit,
+            so on a busy machine the cancel came too late and the test failed.
+            """
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.reached = threading.Event()
+                self.gate = threading.Event()
+
+            def set_progress(self, callback) -> None:
+                def held(processed: int, total: int) -> bool:
+                    if processed == 4:
+                        self.reached.set()
+                        self.gate.wait(10)
+                    return callback(processed, total)
+
+                super().set_progress(held if callback is not None else None)
+
+        runtime = GatedRuntime()
         engine = BailingEngine(runtime)  # type: ignore[arg-type]
         try:
             task_id, events = engine.submit(list(range(40)), 1, ())
+            self.assertTrue(runtime.reached.wait(10))
             engine.cancel(task_id)
+            runtime.gate.set()
             with self.assertRaises(Empty):
                 while True:
                     if events.get(timeout=0.5)[0] == "done":
@@ -351,8 +374,8 @@ class NativeV2ServerTests(unittest.TestCase):
         finally:
             engine.close()
 
-        # It stopped inside the prompt rather than evaluating all of it.
-        self.assertLess(runtime.position, 40)
+        # It stopped where the cancel found it rather than evaluating the rest.
+        self.assertEqual(runtime.position, 4)
         self.assertEqual(runtime.eval_calls, [])
         # And what the runtime holds is no longer known, so it is forgotten.
         self.assertFalse(engine._slot_initialized[0])
