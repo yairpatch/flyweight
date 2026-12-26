@@ -22,6 +22,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 from flyweight.v2 import V2Model
 
 from tests.dense_gguf_fixture import DenseQwenSpec, build_dense_qwen35_gguf
@@ -389,24 +391,30 @@ class MoePathParityTests(_ParityCase):
 
 
 class PrefillExpertStreamParityTests(_ParityCase):
-    """Qwen3.5 MoE fixture: streamed prefill experts vs the resident path.
+    """Qwen3.5 MoE fixture: streamed prefill experts vs the CPU's.
 
     Prefill expert streaming stages routed experts into a scratch arena and
-    runs the same grouped kernels the resident table path runs, in the same
-    compact order -- so with every expert covered on both sides, the outputs
-    must be bit-identical. Both sides seed the full expert set so decode
-    placement is identical too; only the prefill staging differs. The
-    engagement counter guards against this passing vacuously with the
-    streaming path never taken.
+    runs them on the GPU. The reference is the same prompt with every expert
+    on the CPU, compared by the K/V each layer wrote: a layer's K/V carries
+    what the experts of the layers before it added, where a few greedy tokens
+    of a random-weight model say only that something differed.
+
+    The GPU has two families of kernels for this. The float ones differ from
+    the CPU only in the order they add, a few parts in 10,000. The 8-bit
+    ones, which real checkpoints run, round the experts' input and can only
+    be held to the size of that rounding, about 1%. A staging, routing or
+    combine bug is far larger than either. The engagement counter guards
+    against passing vacuously with the streaming path never taken.
     """
 
     TOKENS = 6
+    PROMPT_TOKENS = 100
 
     @classmethod
     def setUpClass(cls):
-        # The CPU backend forces every expert mode to `cpu`, so neither the
-        # resident reference nor the streamed side exists there -- and the
-        # streaming gate itself requires the registered-mmap DMA path.
+        # The CPU backend forces every expert mode to `cpu`, so the streamed
+        # side does not exist there -- and the streaming gate itself requires
+        # the registered-mmap DMA path.
         if V2Model.select_backend("auto") != "cuda":
             raise unittest.SkipTest("prefill expert streaming needs real CUDA")
         path = _workspace("flyweight-parity-stream-") / "moe.gguf"
@@ -446,19 +454,15 @@ class PrefillExpertStreamParityTests(_ParityCase):
             runtime.close()
 
     def test_seed_places_experts(self):
-        # The resident reference below leans on the seed, but a seed that
-        # places nothing still passes it (both sides then page on demand).
+        # The token comparisons below need decode placement to be the same on
+        # both sides, but a seed that places nothing still passes them (both
+        # sides then page on demand).
         _, info = self._generate_info(
             expert_mode="legacy-hybrid", hybrid_prefill="split")
         self.assertGreater(int(info["prefill_cache_seeded_experts"]), 0,
                            "the prefill cache seed placed no expert")
 
-    def test_streamed_all_matches_resident_all(self):
-        resident, resident_streamed = self._generate(
-            expert_mode="legacy-hybrid", hybrid_prefill="split"
-        )
-        self.assertEqual(resident_streamed, 0,
-                         "the resident reference must not stream")
+    def test_streaming_repeats_itself(self):
         streamed_a, streamed_bytes_a = self._generate(
             expert_mode="auto", prefill_expert_stream_mib=64)
         streamed_b, streamed_bytes_b = self._generate(
@@ -468,7 +472,84 @@ class PrefillExpertStreamParityTests(_ParityCase):
         self.assertEqual(streamed_bytes_a, streamed_bytes_b,
                          "a fixed budget must stage the same bytes")
         self._assert_same("stream determinism", streamed_a, streamed_b)
-        self._assert_same("streamed vs resident", resident, streamed_a)
+
+    def _attention_model(self, width: int) -> tuple[V2Model, DenseQwenSpec]:
+        """A Q8_0 MoE whose every layer is attention, so every layer has K/V,
+        with `width` for both the hidden size and the experts' inner size."""
+        path = _workspace("flyweight-parity-stream-kv-") / f"moe-{width}.gguf"
+        spec = build_dense_qwen35_gguf(
+            path,
+            DenseQwenSpec(hidden=width, expert_intermediate=width, layers=4,
+                          attention_every=1, experts=8, experts_used=2),
+            quantize="q8_0")
+        model = V2Model(path)
+        self.addCleanup(model.close)
+        return model, spec
+
+    def _prompt_kv(self, model: V2Model, spec: DenseQwenSpec,
+                   **options) -> tuple[list[np.ndarray], int]:
+        """Each layer's K/V after a prompt, and the bytes streamed for it."""
+        prompt = _prompts(spec.vocabulary, (self.PROMPT_TOKENS,))[0]
+        dump = _workspace("flyweight-parity-kv-") / "kv.bin"
+        runtime = model.native_runtime(
+            mtp_drafts=0, **self._options(options))
+        try:
+            runtime.prepare()
+            _blocking_run(runtime, prompt, 1)
+            layers = []
+            for layer in range(spec.layers):
+                runtime.dump_kv(layer, str(dump))
+                raw = dump.read_bytes()
+                rows, width = np.frombuffer(raw, "<i4", 2)
+                kv = np.frombuffer(raw, "<f4", offset=8).reshape(
+                    2, spec.kv_heads, rows // spec.kv_heads, width)
+                # The last prompt token goes through decode, not the prefill.
+                layers.append(kv[:, :, :self.PROMPT_TOKENS - 1])
+            return layers, int(runtime.info["prefill_streamed_bytes"])
+        finally:
+            runtime.close()
+
+    def _worst_row(self, expected: np.ndarray, actual: np.ndarray) -> tuple[float, int]:
+        """The largest relative gap of any K or V row, and its prompt token."""
+        gap = (np.linalg.norm(expected - actual, axis=3)
+               / np.linalg.norm(expected, axis=3))
+        return float(gap.max()), int(gap.max(axis=(0, 1)).argmax())
+
+    def test_streamed_float_kernels_match_the_cpu(self):
+        # 128 is no multiple of the 8-bit kernels' 256-wide block, and
+        # routed_moe=False keeps out the routed kernel that takes 128 anyway.
+        model, spec = self._attention_model(128)
+        expected, _ = self._prompt_kv(model, spec, expert_mode="cpu")
+        streamed, streamed_bytes = self._prompt_kv(
+            model, spec, expert_mode="auto", prefill_expert_stream_mib=64,
+            routed_moe=False)
+        self.assertGreater(streamed_bytes, 0,
+                           "the streaming path did not engage")
+        for layer in range(spec.layers):
+            gap, token = self._worst_row(expected[layer], streamed[layer])
+            # Measured: 0.0004 at the last layer. The 8-bit kernels give 0.02.
+            self.assertLess(
+                gap, 0.002,
+                f"layer {layer}: prompt token {token} differs from the CPU's")
+
+    def test_streamed_8_bit_kernels_stay_within_rounding(self):
+        # Layer 1 is the first whose K/V has seen an expert. Later layers
+        # amplify the rounding, so they say less about a bug.
+        model, spec = self._attention_model(256)
+        expected, _ = self._prompt_kv(model, spec, expert_mode="cpu")
+        for routed in (None, False):
+            with self.subTest(routed_moe=routed):
+                streamed, streamed_bytes = self._prompt_kv(
+                    model, spec, expert_mode="auto",
+                    prefill_expert_stream_mib=64, routed_moe=routed)
+                self.assertGreater(streamed_bytes, 0,
+                                   "the streaming path did not engage")
+                gap, token = self._worst_row(expected[1], streamed[1])
+                # Measured: 0.021.
+                self.assertLess(
+                    gap, 0.05,
+                    f"prompt token {token} is further from the CPU's than "
+                    "8-bit rounding explains")
 
     def test_default_streams_and_zero_disables(self):
         # Streaming is on by default (auto budget); an explicit zero -- via
