@@ -1030,7 +1030,7 @@ struct QwenEngineTask {
     bool cancelled = false;
 };
 
-// The decode doorbell (FLYWEIGHT_DOORBELL=1, see qwen_doorbell_layer). The
+// The decode doorbell (FLYWEIGHT_DOORBELL=0 turns it off, see qwen_doorbell_layer). The
 // GPU splits each routed layer into cache hits and misses against a device
 // copy of the expert residency, rings a sequence word in mapped memory, and
 // waits on a flag word for the CPU's misses; the host enqueues the whole
@@ -30314,7 +30314,7 @@ static void qwen_run_hybrid_experts(
     }
 }
 
-// ---- The decode doorbell (FLYWEIGHT_DOORBELL=1) ----------------------------
+// ---- The decode doorbell (FLYWEIGHT_DOORBELL=0 turns it off) ----------------
 //
 // The hybrid decode above splits a layer's routes on the host: it waits for
 // the routing result, looks each expert up in the residency map, builds and
@@ -30389,11 +30389,11 @@ static bool qwen_doorbell_layers_ok(const FlyweightV2QwenRuntime& runtime) {
 static bool qwen_doorbell_token(
     FlyweightV2QwenRuntime& runtime,
     const flyweight::v2::ExpertExecutionPolicy& policy, int top_k) {
-    static const bool requested = [] {
-        const char* setting = std::getenv("FLYWEIGHT_DOORBELL");
-        return setting && setting[0] == '1';
-    }();
-    if (!requested) return false;
+    // On by default. FLYWEIGHT_DOORBELL=0 keeps the host split.
+    static const char* const setting = std::getenv("FLYWEIGHT_DOORBELL");
+    static const bool enabled = !setting || setting[0] != '0';
+    static const bool requested = setting && setting[0] == '1';
+    if (!enabled) return false;
     if (flyweight_backend_is_cpu() || flyweight_gpu_is_hip()) return false;
     if (runtime.nemotron || runtime.gemma4 || !policy.is_hybrid()) return false;
     if (qwen_hybrid_gpu_miss_mode() != 0 || runtime.expert_native_cache) return false;
@@ -30415,7 +30415,8 @@ static bool qwen_doorbell_token(
             flyweight_gpu_kernel_available("qwen_doorbell_wait_add") &&
             flyweight_gpu_kernel_available("quantize_q8_blocks") &&
             flyweight_gpu_kernel_available("quantize_q8_blocks_rows") ? 1 : 0;
-        if (!bell.layers_ok)
+        // Only worth a line to someone who asked for it by name.
+        if (!bell.layers_ok && requested)
             std::fprintf(stderr,
                 "[flyweight] FLYWEIGHT_DOORBELL=1: this model's routed experts are not "
                 "eligible (needs counted Q8 grouped kernels, and per-expert scales only "
@@ -30467,7 +30468,8 @@ static void qwen_doorbell_begin_token(
         bell.announced = true;
         std::fprintf(stderr,
             "[flyweight] doorbell decode: the GPU splits cache hits from misses; "
-            "CPU misses hand off through mapped memory (FLYWEIGHT_DOORBELL=1)\n");
+            "CPU misses hand off through mapped memory (FLYWEIGHT_DOORBELL=0 "
+            "turns it off)\n");
     }
     if (!bell.host) {
         bell.hidden = hidden;

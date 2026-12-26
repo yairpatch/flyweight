@@ -1,4 +1,4 @@
-"""The decode doorbell (FLYWEIGHT_DOORBELL=1).
+"""The decode doorbell (on by default; FLYWEIGHT_DOORBELL=0 turns it off).
 
 The doorbell moves the hybrid hit/miss split onto the GPU and hands misses to
 the CPU worker through mapped memory. Two properties are exact:
@@ -26,7 +26,8 @@ round alike, pins drafting against plain decode; see
 test_v2_qwen4exp_mtp_plan.) The draft block is random, so most rounds reject
 and roll back.
 
-The switch is read once per process, so each run is a subprocess.
+The switch is read once per process, so each run is a subprocess. Doorbell runs
+leave it unset, so they also check that the default is on.
 """
 
 from __future__ import annotations
@@ -121,10 +122,13 @@ class _DoorbellCases:
         # The budget covers the runtime's base allocations (some 40 MiB here,
         # with the prefill expert stream off) before any expert slot. IQ
         # experts reach the GPU cache only behind a seed.
-        env = dict(os.environ, FLYWEIGHT_DOORBELL="1" if doorbell else "0",
-                   FLYWEIGHT_DOORBELL_TRACE="1", FLYWEIGHT_PREFILL_EXPERT_STREAM_MIB="0",
+        env = dict(os.environ, FLYWEIGHT_DOORBELL_TRACE="1",
+                   FLYWEIGHT_PREFILL_EXPERT_STREAM_MIB="0",
                    FLYWEIGHT_DOORBELL_GRAPH="1" if graphs else "0",
                    FLYWEIGHT_MTP_ADAPTIVE="0", FLYWEIGHT_MTP_MIN_P="0")
+        env.pop("FLYWEIGHT_DOORBELL", None)
+        if not doorbell:
+            env["FLYWEIGHT_DOORBELL"] = "0"
         env.update(environment)
         done = subprocess.run(
             [sys.executable, "-c", _CHILD, str(path or self.path), json.dumps(PROMPT),
