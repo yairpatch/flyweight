@@ -125,6 +125,13 @@ void check(const char* label, std::uint32_t type, std::uint32_t block_bytes,
         char name[64];
         std::snprintf(name, sizeof(name), "%s row %d", label, row);
         expect_close(name, actual, expected, scale);
+        if ((type == 16 || type == 17 || type == 18 || type == 21 || type == 22) &&
+            avx512_available()) {
+            const float wide = qwen_iq_dot_avx512(
+                packed.data(), type, input.data(), kElements, row);
+            std::snprintf(name, sizeof(name), "%s AVX-512 one-row %d", label, row);
+            expect_close(name, wide, expected, scale);
+        }
         if (type == 17 && avx512_available()) {
             const float wide = qwen_quant_dot_avx512(
                 packed.data(), type, input.data(), kElements, row);
