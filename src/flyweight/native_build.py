@@ -8,6 +8,9 @@ from pathlib import Path
 
 
 LIBRARY_STEM = "flyweight_v2"
+# Microsoft's OpenMP runtime. It comes with the Visual C++ redistributable, not
+# with Windows, so a copy is installed beside the library that imports it.
+OPENMP_DLL = "vcomp140.dll"
 
 
 def source_root() -> Path | None:
@@ -55,6 +58,27 @@ def _replace_library(built: Path, destination: Path) -> None:
             "Stop whatever has it loaded (a running `flyweight serve`) and "
             "build again."
         ) from error
+
+
+def _install_openmp(output: Path, environment: dict[str, str]) -> None:
+    """Put the redistributable OpenMP runtime beside the library.
+
+    Windows looks in the library's own directory first, so the copy is found on
+    a PC that has never had Visual Studio or the redistributable on it.
+    """
+    destination = output / OPENMP_DLL
+    redist = environment.get("VCToolsRedistDir")
+    found = sorted(Path(redist).glob(f"x64/Microsoft.VC*.OpenMP/{OPENMP_DLL}")) if redist else []
+    if not found:
+        if not destination.is_file():
+            print(f"flyweight: {OPENMP_DLL} was not found in this Visual Studio install; "
+                  "the library will only load where the Visual C++ redistributable is "
+                  "installed")
+        return
+    # It rarely changes, and a running server holds the old one open.
+    if destination.is_file() and destination.read_bytes() == found[-1].read_bytes():
+        return
+    _replace_library(found[-1], destination)
 
 
 def build_native(
@@ -143,6 +167,8 @@ def build_native(
             destination = output / candidate.name
             if candidate != destination:
                 _replace_library(candidate, destination)
+            if os.name == "nt":
+                _install_openmp(output, environment)
             return destination
     raise FileNotFoundError("native build completed without a runtime library")
 

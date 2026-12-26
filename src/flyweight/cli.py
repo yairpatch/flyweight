@@ -1670,13 +1670,8 @@ def _plan(args: argparse.Namespace) -> int:
             finally:
                 raon.close()
         elif str(model.config["architecture"]) == "bailingmoe3":
-            from .v2 import BailingRuntime
-
-            bailing = BailingRuntime(model, capacity=args.context_window)
-            try:
-                placement = bailing.placement
-            finally:
-                bailing.close()
+            # Its runtime does not report where it put things.
+            raise SystemExit("flyweight plan does not support bailingmoe3 models yet")
         elif str(model.config["architecture"]) == "mistral5":
             from .placement import format_mistral5_placement
             from .v2 import Mistral5Runtime
@@ -1850,7 +1845,7 @@ def _benchmark(args: argparse.Namespace) -> int:
                 "hybrid" if placement.get("expert_mode") == 2
                 else ("gpu" if placement.get("expert_mode") == 0 else "cpu")
             )
-            info: dict[str, object] = {
+            info = {
                 "expert_mode": expert_mode_label,
                 "moe_device": "hybrid" if gpu_layers_count > 0 else "cpu",
                 "head_device": "gpu" if uses_gpu else "cpu",
@@ -2564,8 +2559,14 @@ def _doctor() -> int:
             library_ok = True
             report("native runtime", True, f"{library.name}, built {stamp}")
         except Exception as error:  # noqa: BLE001 - reported, not handled
-            report("native runtime", False, f"{library} does not load: {error}",
-                   "python -m flyweight.native_build --clean" if source else "")
+            fix = "python -m flyweight.native_build --clean" if source else ""
+            # Windows says only "or one of its dependencies", never which one.
+            openmp = library.with_name(native_build.OPENMP_DLL)
+            if os.name == "nt" and not openmp.is_file():
+                fix = (f"{openmp.name} is missing beside it; "
+                       + (fix or "reinstall flyweight-llm, or install the Visual C++ "
+                                 "redistributable"))
+            report("native runtime", False, f"{library} does not load: {error}", fix)
 
     if source is None:
         report("sources", None, "no checkout beside this install",

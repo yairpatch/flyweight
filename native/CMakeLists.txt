@@ -19,13 +19,33 @@ if(MSVC)
     # Prevent <windows.h> from defining min/max macros that clash with
     # std::min/std::max.
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+    # MSVCP140.dll comes with the Visual C++ redistributable, which neither
+    # Windows nor Python installs, so the C++ runtime is linked in. The
+    # Universal CRT is part of Windows and stays shared: a static copy keeps its
+    # own environment, and FLYWEIGHT_* variables set from Python after the
+    # library loaded would never be seen.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_link_options(
+        "/NODEFAULTLIB:libucrt$<$<CONFIG:Debug>:d>.lib"
+        "/DEFAULTLIB:ucrt$<$<CONFIG:Debug>:d>.lib"
+    )
 endif()
 
-# MSVC's default OpenMP runtime is the 2.0-era vcomp; the LLVM runtime gets
-# modern scheduling for the CPU-expert layers on decode's serial path. The
-# variable is honored by CMake >= 3.30 and harmlessly ignored before that.
+# -openmp:experimental is vcomp140, which Microsoft lets programs ship.
+# -openmp:llvm needs libomp140.x86_64.dll, which it does not: that one is under
+# debug_nonredist and only Visual Studio installs it, so a library built with it
+# loads on developers' machines and nowhere else. Honored by CMake >= 3.30; older
+# ones take plain -openmp, the same runtime.
 # Found here, above every target that checks OpenMP_CXX_FOUND.
-set(OpenMP_RUNTIME_MSVC "llvm")
+if(NOT DEFINED OpenMP_RUNTIME_MSVC)
+    set(OpenMP_RUNTIME_MSVC "experimental")
+endif()
+# FindOpenMP keeps the flag it found in the cache, so a build tree from before
+# this change would go on linking libomp140.
+if(MSVC AND OpenMP_CXX_FLAGS AND NOT OpenMP_CXX_FLAGS STREQUAL "-openmp:${OpenMP_RUNTIME_MSVC}")
+    unset(OpenMP_CXX_FLAGS CACHE)
+    unset(OpenMP_CXX_LIB_NAMES CACHE)
+endif()
 find_package(OpenMP)
 
 # The CPU backend compiles the CUDA corpus as host C++ rather than carrying a

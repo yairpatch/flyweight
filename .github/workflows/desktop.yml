@@ -36,7 +36,7 @@ jobs:
       matrix:
         include:
           - name: Windows installer
-            os: windows-latest
+            os: windows-2022
             wheel: wheel-win-amd64
             output: Flyweight-Setup-windows-x86_64.exe
           - name: Linux AppImage
