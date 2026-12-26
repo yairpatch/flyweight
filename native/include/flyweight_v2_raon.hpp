@@ -1155,7 +1155,9 @@ inline void moe_experts_cpu(const float* x_norm, const LayerWeights& layer, cons
         return;
     }
     const auto expert_size = g.expert_size;
-    const auto narrow_stride = expert_size * row_bytes(layer.ffn.gate_experts.type, g.hidden);
+    // A mixed-quant file may store the two halves in different types.
+    const auto gate_stride = expert_size * row_bytes(layer.ffn.gate_experts.type, g.hidden);
+    const auto up_stride = expert_size * row_bytes(layer.ffn.up_experts.type, g.hidden);
     const auto wide_stride = g.hidden * row_bytes(layer.ffn.down_experts.type, expert_size);
     const auto* gate_base = reinterpret_cast<const std::uint8_t*>(layer.ffn.gate_experts.data);
     const auto* up_base = reinterpret_cast<const std::uint8_t*>(layer.ffn.up_experts.data);
@@ -1164,7 +1166,8 @@ inline void moe_experts_cpu(const float* x_norm, const LayerWeights& layer, cons
     std::vector<float> activated(count * expert_size);
     {
         std::vector<float> gate_up(2 * count * expert_size);
-        const auto narrow_kernel = row_kernel(layer.ffn.gate_experts.type, g.hidden);
+        const auto gate_kernel = row_kernel(layer.ffn.gate_experts.type, g.hidden);
+        const auto up_kernel = row_kernel(layer.ffn.up_experts.type, g.hidden);
         const auto rows = static_cast<std::int64_t>(2 * count * expert_size);
         const auto span = static_cast<std::int64_t>(count * expert_size);
 #ifdef _OPENMP
@@ -1175,8 +1178,9 @@ inline void moe_experts_cpu(const float* x_norm, const LayerWeights& layer, cons
             const auto within = static_cast<std::size_t>(is_up ? r - span : r);
             const auto slot = within / expert_size, row = within % expert_size;
             const auto expert = static_cast<std::size_t>(experts[slot]);
-            const auto* base = (is_up ? up_base : gate_base) + expert * narrow_stride;
-            gate_up[static_cast<std::size_t>(r)] = narrow_kernel(base, x_norm, g.hidden, row);
+            gate_up[static_cast<std::size_t>(r)] = is_up
+                ? up_kernel(up_base + expert * up_stride, x_norm, g.hidden, row)
+                : gate_kernel(gate_base + expert * gate_stride, x_norm, g.hidden, row);
         }
         situ_glu(gate_up.data(), gate_up.data() + span, span, g.situ_beta, g.situ_linear_beta, activated.data());
     }
@@ -1247,13 +1251,14 @@ inline void ffn_step(
             ProfileScope experts(profile().moe_experts);
             flyweight_gpu_memset(gpu_scratch->moe_accum, 0, g.hidden * sizeof(float), 0);
 
-            const auto narrow_stride = g.expert_size * row_bytes(gpu_layer->gate_type, g.hidden);
+            const auto gate_stride = g.expert_size * row_bytes(gpu_layer->gate_type, g.hidden);
+            const auto up_stride = g.expert_size * row_bytes(gpu_layer->up_type, g.hidden);
             const auto wide_stride = g.hidden * row_bytes(gpu_layer->down_type, g.expert_size);
 
             for (std::size_t slot = 0; slot < g.experts_used; ++slot) {
                 const auto expert = static_cast<std::size_t>(order[slot]);
-                const auto gate_addr = gpu_layer->gate_exps + expert * narrow_stride;
-                const auto up_addr = gpu_layer->up_exps + expert * narrow_stride;
+                const auto gate_addr = gpu_layer->gate_exps + expert * gate_stride;
+                const auto up_addr = gpu_layer->up_exps + expert * up_stride;
                 const auto down_addr = gpu_layer->down_exps + expert * wide_stride;
 
                 gpu_scratch->matvec_fn(gpu_layer->gate_type, gate_addr, gpu_scratch->input, gpu_scratch->expert_gate, static_cast<int>(g.hidden), static_cast<int>(g.expert_size), 0, 1.0f);

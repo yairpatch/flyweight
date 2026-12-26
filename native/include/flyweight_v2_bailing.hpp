@@ -787,7 +787,9 @@ inline void moe_block(
 
     // One expert's slice, in bytes: the stacked block is expert-major, so the
     // stride is however much one expert's matrix occupies in its own storage.
-    const auto narrow_stride = expert_size * row_bytes(gate_experts.type, hidden_size);
+    // A mixed-quant file may store the two halves in different types.
+    const auto gate_stride = expert_size * row_bytes(gate_experts.type, hidden_size);
+    const auto up_stride = expert_size * row_bytes(up_experts.type, hidden_size);
     const auto wide_stride = hidden_size * row_bytes(down_experts.type, expert_size);
     const auto* gate_base = reinterpret_cast<const std::uint8_t*>(gate_experts.data);
     const auto* up_base = reinterpret_cast<const std::uint8_t*>(up_experts.data);
@@ -810,7 +812,8 @@ inline void moe_block(
         // gate and up over every chosen expert. Row r decodes to (half, slot,
         // row): the two halves are laid end to end so one loop covers both.
         std::vector<float> gate_up(2 * used * expert_size);
-        const auto narrow_kernel = row_kernel(gate_experts.type, hidden_size);
+        const auto gate_kernel = row_kernel(gate_experts.type, hidden_size);
+        const auto up_kernel = row_kernel(up_experts.type, hidden_size);
         const auto rows = static_cast<std::int64_t>(2 * used * expert_size);
         const auto span = static_cast<std::int64_t>(used * expert_size);
 #ifdef _OPENMP
@@ -821,9 +824,9 @@ inline void moe_block(
             const auto within = static_cast<std::size_t>(is_up ? r - span : r);
             const auto slot = within / expert_size, row = within % expert_size;
             const auto expert = static_cast<std::size_t>(chosen[slot]);
-            const auto* base = (is_up ? up_base : gate_base) + expert * narrow_stride;
-            gate_up[static_cast<std::size_t>(r)] =
-                narrow_kernel(base, hidden, hidden_size, row);
+            gate_up[static_cast<std::size_t>(r)] = is_up
+                ? up_kernel(up_base + expert * up_stride, hidden, hidden_size, row)
+                : gate_kernel(gate_base + expert * gate_stride, hidden, hidden_size, row);
         }
         swiglu(gate_up.data(), gate_up.data() + used * expert_size,
                used * expert_size, swiglu_limit, activated.data());
@@ -1621,7 +1624,9 @@ inline void moe_block_batch(
             assignment[static_cast<std::size_t>(chosen[token * used + slot])]
                 .emplace_back(token, weights[token * used + slot]);
 
-    const auto narrow_stride = expert_size * row_bytes(gate_experts.type, hidden_size);
+    // A mixed-quant file may store the two halves in different types.
+    const auto gate_stride = expert_size * row_bytes(gate_experts.type, hidden_size);
+    const auto up_stride = expert_size * row_bytes(up_experts.type, hidden_size);
     const auto wide_stride = hidden_size * row_bytes(down_experts.type, expert_size);
     const auto* gate_base = reinterpret_cast<const std::uint8_t*>(gate_experts.data);
     const auto* up_base = reinterpret_cast<const std::uint8_t*>(up_experts.data);
@@ -1654,9 +1659,9 @@ inline void moe_block_batch(
         activated.resize(count * expert_size);
         projected.resize(count * hidden_size);
         std::optional<ProfileScope> work; work.emplace(profile().moe_experts);
-        matmul({gate_base + expert * narrow_stride, gate_experts.type},
+        matmul({gate_base + expert * gate_stride, gate_experts.type},
                gathered.data(), count, hidden_size, expert_size, gate.data());
-        matmul({up_base + expert * narrow_stride, up_experts.type},
+        matmul({up_base + expert * up_stride, up_experts.type},
                gathered.data(), count, hidden_size, expert_size, up.data());
         swiglu(gate.data(), up.data(), count * expert_size, swiglu_limit,
                activated.data());

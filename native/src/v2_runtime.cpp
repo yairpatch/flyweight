@@ -333,7 +333,84 @@ std::uint64_t gguf_row_bytes(std::uint32_t type,std::uint64_t columns,std::uint3
         case 42:block_elements=64;block_bytes=18;break;   // Q2_0
         default: block_elements=0;return 0;
     }
-    return columns/block_elements*block_bytes;
+    const auto blocks=columns/block_elements;
+    if(blocks>std::numeric_limits<std::uint64_t>::max()/block_bytes)
+        throw std::runtime_error("tensor row width overflows");
+    return blocks*block_bytes;
+}
+
+// "[2048, 512]", for the messages below.
+std::string shape_text(const std::vector<std::uint64_t>& shape){
+    std::string text="[";
+    for(std::size_t d=0;d<shape.size();++d)
+        text+=(d?", ":"")+std::to_string(shape[d]);
+    return text+"]";
+}
+
+// a*b, or an error that names the tensor: both factors come from the file.
+std::uint64_t checked_extent(std::uint64_t a,std::uint64_t b,const std::string& name){
+    if(a&&b>std::numeric_limits<std::uint64_t>::max()/a)
+        throw std::runtime_error("GGUF tensor "+name+" shape overflows");
+    return a*b;
+}
+
+// A tensor's shape and type must be backed by bytes actually present. Its size
+// is the gap to the next tensor (or the file end) and every consumer strides
+// by shape, so a truncated download or a header that lies about a shape read
+// past the mapping (SIGBUS) or into the neighbouring tensor (silently wrong
+// numerics) instead of failing here. Returns false for a type whose layout is
+// not known, which the loaders refuse by themselves.
+bool check_tensor_storage(const Tensor& t){
+    const std::uint64_t columns=t.shape.empty()?1:t.shape[0];
+    std::uint32_t block_elements=0;
+    std::uint64_t row_bytes=0;
+    // MXFP4 and NVFP4 are absent from gguf_row_bytes, whose other callers cut
+    // tensors by row: their scales may follow the rows. The rows themselves
+    // are packed blocks like any other type's.
+    if(t.type==39||t.type==40){
+        block_elements=t.type==39?32:64;
+        row_bytes=checked_extent(columns/block_elements,t.type==39?17:36,t.name);
+    }else row_bytes=gguf_row_bytes(t.type,columns,block_elements);
+    if(block_elements==0)return false;
+    if(columns%block_elements)
+        throw std::runtime_error("GGUF tensor "+t.name+" has a row width of "+
+            std::to_string(columns)+" that is not a multiple of its "+
+            std::to_string(block_elements)+"-element block");
+    std::uint64_t rows=1;
+    for(std::size_t d=1;d<t.shape.size();++d)rows=checked_extent(rows,t.shape[d],t.name);
+    checked_extent(rows,columns,t.name);
+    const auto expected=checked_extent(rows,row_bytes,t.name);
+    if(expected>t.size)
+        throw std::runtime_error("GGUF tensor "+t.name+" is truncated: its shape needs "+
+            std::to_string(expected)+" bytes but only "+std::to_string(t.size)+
+            " are present (the file is incomplete or its header is wrong)");
+    return true;
+}
+
+// The metadata sizes every buffer and stride, and the tensors are found by
+// name, so a loader states here what the metadata says a weight holds: rows of
+// `columns` values, at least `rows` of them (an embedding table may be padded).
+const Tensor& require_extent(const Tensor& t,std::uint64_t columns,std::uint64_t rows=1){
+    std::uint64_t elements=1;
+    for(const auto extent:t.shape)elements=checked_extent(elements,extent,t.name);
+    const auto needed=checked_extent(columns,rows,t.name);
+    const auto width=t.shape.empty()?1:t.shape[0];
+    if(!needed||elements<needed||(rows>1&&width!=columns))
+        throw std::runtime_error("tensor "+t.name+" has shape "+shape_text(t.shape)+
+            " where the model's metadata needs "+std::to_string(columns)+
+            (rows>1?" x "+std::to_string(rows):std::string())+" values");
+    if(!check_tensor_storage(t))
+        throw std::runtime_error("tensor "+t.name+" has an unsupported type: "+
+            std::to_string(t.type));
+    return t;
+}
+
+// The same for the small tensors the kernels read as plain floats.
+const Tensor& require_floats(const Tensor& t,std::uint64_t columns,std::uint64_t rows=1){
+    if(t.type!=0)
+        throw std::runtime_error("tensor "+t.name+" must be f32 but it is type "+
+            std::to_string(t.type));
+    return require_extent(t,columns,rows);
 }
 
 struct Reader {
@@ -3854,36 +3931,16 @@ int parse(FlyweightV2Model& m) {
     // with no padding up to the alignment the data section would start at.
     if(m.tensors.empty()&&data_offset>m.size) data_offset=m.size;
     if(data_offset>m.size) throw std::runtime_error("GGUF tensor data is outside the file"); for(auto& t:m.tensors) { if(t.offset>m.size-data_offset) throw std::runtime_error("GGUF tensor offset out of bounds"); t.offset += data_offset; }
-    for(size_t i=0;i<m.tensors.size();i++) { auto& t=m.tensors[i]; uint64_t next=m.size; for(auto const& other:m.tensors) if(other.offset>t.offset) next=std::min(next,other.offset); t.size=next-t.offset; }
-    // A tensor's shape and type must be backed by bytes actually present.
-    // t.size above is the gap to the next tensor (or the file end), never
-    // compared with what the shape implies, and every consumer strides by
-    // shape -- so a truncated download or a header that lies about a shape
-    // read past the mapping (SIGBUS) or into the neighbouring tensor
-    // (silently wrong numerics) instead of failing here.
-    for(const auto& t:m.tensors){
-        if(t.shape.empty())continue;
-        std::uint32_t block_elements=0;
-        const auto row_bytes=gguf_row_bytes(t.type,t.shape[0],block_elements);
-        if(block_elements==0)continue;  // a type this table does not describe
-        if(t.shape[0]%block_elements)
-            throw std::runtime_error("GGUF tensor "+t.name+" has a row width of "+
-                std::to_string(t.shape[0])+" that is not a multiple of its "+
-                std::to_string(block_elements)+"-element block");
-        std::uint64_t rows=1;
-        for(std::size_t d=1;d<t.shape.size();++d){
-            if(t.shape[d]&&rows>std::numeric_limits<std::uint64_t>::max()/t.shape[d])
-                throw std::runtime_error("GGUF tensor "+t.name+" shape overflows");
-            rows*=t.shape[d];
-        }
-        if(row_bytes&&rows>std::numeric_limits<std::uint64_t>::max()/row_bytes)
-            throw std::runtime_error("GGUF tensor "+t.name+" shape overflows");
-        const auto expected=rows*row_bytes;
-        if(expected>t.size)
-            throw std::runtime_error("GGUF tensor "+t.name+" is truncated: its shape needs "+
-                std::to_string(expected)+" bytes but only "+std::to_string(t.size)+
-                " are present (the file is incomplete or its header is wrong)");
+    // A tensor ends where the next one starts, or with the file.
+    std::vector<std::uint64_t> starts;
+    starts.reserve(m.tensors.size());
+    for(const auto& t:m.tensors)starts.push_back(t.offset);
+    std::sort(starts.begin(),starts.end());
+    for(auto& t:m.tensors){
+        const auto next=std::upper_bound(starts.begin(),starts.end(),t.offset);
+        t.size=(next==starts.end()?static_cast<std::uint64_t>(m.size):*next)-t.offset;
     }
+    for(const auto& t:m.tensors)check_tensor_storage(t);
     build_tokenizer_tables(m);
     return 0;
 }
@@ -3913,6 +3970,33 @@ std::uint64_t tensor_elements(const Tensor& tensor) {
     for (const auto extent : tensor.shape) elements *= extent;
     return elements;
 }
+
+// The row count of a weight that has to be a matrix.
+std::uint64_t matrix_rows(const Tensor& tensor) {
+    if (tensor.shape.size() < 2)
+        throw std::runtime_error("tensor " + tensor.name + " is not a matrix");
+    return tensor.shape[1];
+}
+
+// Lets a loader state its whole geometry in one table. A tensor that is not in
+// the file is skipped: the loader that needs it names it better.
+struct ExtentCheck {
+    std::unordered_map<std::string, const Tensor*> by_name;
+    explicit ExtentCheck(const FlyweightV2Model& model) {
+        by_name.reserve(model.tensors.size() * 2);
+        for (const auto& tensor : model.tensors) by_name.emplace(tensor.name, &tensor);
+    }
+    const Tensor* find(const std::string& name) const {
+        const auto found = by_name.find(name);
+        return found == by_name.end() ? nullptr : found->second;
+    }
+    void matrix(const std::string& name, std::uint64_t columns, std::uint64_t rows) const {
+        if (const auto* tensor = find(name)) require_extent(*tensor, columns, rows);
+    }
+    void floats(const std::string& name, std::uint64_t columns, std::uint64_t rows = 1) const {
+        if (const auto* tensor = find(name)) require_floats(*tensor, columns, rows);
+    }
+};
 
 bool has_tensor(const FlyweightV2Model& model, const std::string& name) {
     for (const auto& tensor : model.tensors) if (tensor.name == name) return true;
@@ -4078,7 +4162,7 @@ int qwen_dense_intermediate(
 ) {
     if(runtime.laguna||runtime.k2horizon||runtime.lfm2)
         return static_cast<int>(
-            runtime.model->tensors[layer.static_tensors.at(moe_base+1)].shape[1]);
+            matrix_rows(runtime.model->tensors[layer.static_tensors.at(moe_base+1)]));
     return static_cast<int>(runtime.moe_intermediate);
 }
 
@@ -4261,7 +4345,7 @@ void build_qwen_plan(FlyweightV2QwenRuntime& runtime) {
     const auto& front = runtime.layers.front();
     const std::size_t ffn_base = qwen_ffn_base(runtime, front);
     const auto& gate = model.tensors[front.static_tensors[ffn_base + (front.dense_ffn ? 1 : 2)]];
-    runtime.moe_intermediate=static_cast<std::uint32_t>(gate.shape[1]);
+    runtime.moe_intermediate=static_cast<std::uint32_t>(matrix_rows(gate));
     // The dense SwiGLU stages gate and up contiguously so silu_mul can read one
     // buffer, so one scratch slot has to hold both halves.
     if(front.dense_ffn)
@@ -4484,8 +4568,10 @@ void build_qwen4exp_plan(FlyweightV2QwenRuntime& runtime) {
         }
         draft.attention_heads = model.config.attention_heads;
         draft.kv_heads = model.config.attention_kv_heads;
+        if (!draft.kv_heads)
+            throw std::runtime_error("GGUF attention geometry is incomplete: attention.head_count_kv is zero");
         draft.head_dim = static_cast<std::uint32_t>(
-            model.tensors[draft.static_tensors[2]].shape[1] / draft.kv_heads);
+            matrix_rows(model.tensors[draft.static_tensors[2]]) / draft.kv_heads);
         draft.rotary_dim = std::min<std::uint32_t>(
             model.config.rotary_dimension ? model.config.rotary_dimension
                                           : draft.head_dim, draft.head_dim);
@@ -4532,7 +4618,7 @@ void build_qwen4exp_plan(FlyweightV2QwenRuntime& runtime) {
     const auto& front = runtime.layers.front();
     const std::size_t ffn_base = front.attention ? 7 : 10;
     const auto& gate = model.tensors[front.static_tensors[ffn_base + 2]];
-    runtime.moe_intermediate=static_cast<std::uint32_t>(gate.shape[1]);
+    runtime.moe_intermediate=static_cast<std::uint32_t>(matrix_rows(gate));
 }
 
 // YaRN correction band. `beta_fast` and `beta_slow` are expressed as numbers of
@@ -4612,7 +4698,7 @@ void build_laguna_plan(FlyweightV2QwenRuntime& runtime) {
         // The gate is per-head (one scalar broadcast over head_dim). The
         // per-element variant the larger Laguna checkpoints use would need a
         // different apply kernel, so reject it rather than silently mis-scale.
-        const auto gate_width=model.tensors[layer.static_tensors[7]].shape[1];
+        const auto gate_width=matrix_rows(model.tensors[layer.static_tensors[7]]);
         if(gate_width!=layer.attention_heads)
             throw std::runtime_error(
                 "native Laguna supports only the per-head attention gate");
@@ -4707,7 +4793,7 @@ void build_muse_glimmer_plan(FlyweightV2QwenRuntime& runtime) {
         // The gate is one value per query channel, not per head: it multiplies
         // the attention output elementwise before the output projection. A
         // per-head checkpoint would silently broadcast wrong, so check.
-        const auto gate_width=model.tensors[layer.static_tensors[7]].shape[1];
+        const auto gate_width=matrix_rows(model.tensors[layer.static_tensors[7]]);
         if(gate_width!=static_cast<std::uint64_t>(layer.attention_heads)*head_dim)
             throw std::runtime_error(
                 "native Muse Glimmer expects a per-channel attention gate");
@@ -4788,7 +4874,7 @@ void build_lfm2_plan(FlyweightV2QwenRuntime& runtime) {
             if(model.tensors[layer.static_tensors[2]].shape.size()<2||
                model.tensors[layer.static_tensors[2]].shape[1]!=
                    static_cast<std::uint64_t>(layer.kv_heads)*layer.head_dim||
-               model.tensors[layer.static_tensors[5]].shape[0]!=layer.head_dim)
+               tensor_elements(model.tensors[layer.static_tensors[5]])!=layer.head_dim)
                 throw std::runtime_error(
                     "LFM2 attention projections disagree with hidden_size / head_count");
             if(layer.kv_heads!=model.config.attention_kv_heads)
@@ -4977,6 +5063,7 @@ void build_nemotron_plan(FlyweightV2QwenRuntime& runtime) {
             const auto&k=model.tensors[layer.static_tensors[2]];
             const auto&v=model.tensors[layer.static_tensors[3]];
             const auto&o=model.tensors[layer.static_tensors[4]];
+            for(const auto*projection:{&q,&k,&v,&o})matrix_rows(*projection);
             layer.head_dim=static_cast<std::uint32_t>(k.shape[1]/layer.kv_heads);
             const auto q_width=static_cast<std::uint64_t>(layer.attention_heads)*layer.head_dim;
             if(!layer.head_dim||k.shape[1]%layer.kv_heads||v.shape[1]!=k.shape[1]||
@@ -5335,6 +5422,233 @@ void build_k2horizon_plan(FlyweightV2QwenRuntime& runtime) {
             runtime.scratch_elements,
             2u * std::max(runtime.moe_intermediate, head_dim_total));
     }
+}
+
+// Every executor below multiplies by the config's widths and finds its weights
+// by slot, so the two are compared once here, for the stack and the draft.
+void check_qwen_layer_extents(
+    const FlyweightV2QwenRuntime& runtime, const ExtentCheck& check,
+    const QwenLayerPlan& layer, const std::string& prefix
+) {
+    const auto& model = *runtime.model;
+    const auto& config = model.config;
+    const std::uint64_t hidden = config.hidden_size;
+    const auto at = [&](const char* suffix) { return prefix + suffix; };
+    for (const char* norm : {"attn_norm.weight", "ffn_norm.weight",
+                             "post_attention_norm.weight", "post_ffw_norm.weight",
+                             "post_ffw_norm_1.weight", "pre_ffw_norm_2.weight",
+                             "post_ffw_norm_2.weight"})
+        check.floats(at(norm), hidden);
+
+    if (layer.attention) {
+        const std::uint64_t heads = layer.attention_heads ? layer.attention_heads
+                                                          : config.attention_heads;
+        const std::uint64_t kv_heads = layer.kv_heads ? layer.kv_heads
+                                                      : config.attention_kv_heads;
+        const std::uint64_t head_dim = layer.head_dim;
+        if (!heads || !kv_heads || !head_dim || heads % kv_heads)
+            throw std::runtime_error(
+                "attention geometry of " + prefix + " is invalid: " +
+                std::to_string(heads) + " heads, " + std::to_string(kv_heads) +
+                " key/value heads, " + std::to_string(head_dim) + " wide");
+        const auto wide = heads * head_dim, narrow = kv_heads * head_dim;
+        // Qwen's own query projection carries its output gate as well.
+        const bool gated = !runtime.gemma4 && !runtime.laguna && !runtime.muse &&
+                           !runtime.k2horizon && !runtime.lfm2 && !runtime.nemotron;
+        check.matrix(at("attn_q.weight"), hidden, gated ? 2 * wide : wide);
+        check.matrix(at("attn_k.weight"), hidden, narrow);
+        check.matrix(at("attn_v.weight"), hidden, narrow);
+        check.matrix(at("attn_output.weight"), wide, hidden);
+        check.floats(at("attn_q_norm.weight"), head_dim);
+        check.floats(at("attn_k_norm.weight"), head_dim);
+        if (runtime.laguna) check.matrix(at("attn_gate.weight"), hidden, heads);
+        else if (runtime.muse || runtime.k2horizon)
+            check.matrix(at("attn_gate.weight"), hidden, wide);
+        if (layer.mova_v_gate != std::numeric_limits<std::uint64_t>::max()) {
+            check.matrix(at("attn_v_gate.weight"), hidden, config.value_expert_count);
+            check.floats(at("attn_v_gate.bias"), config.value_expert_count);
+        }
+        if (runtime.qwen4exp) {
+            const std::uint64_t key = config.indexer_key_length;
+            if (config.indexer_head_count && key) {
+                check.matrix(at("indexer.q_proj.weight"), hidden,
+                             key * config.indexer_head_count);
+                check.matrix(at("indexer.k_proj.weight"), hidden, key);
+                check.floats(at("indexer.q_norm.weight"), key);
+                check.floats(at("indexer.k_norm.weight"), key);
+            }
+        }
+    } else if (runtime.lfm2) {
+        check.matrix(at("shortconv.in_proj.weight"), hidden, 3 * hidden);
+        check.matrix(at("shortconv.out_proj.weight"), hidden, hidden);
+        check.floats(at("shortconv.conv.weight"), config.conv_kernel, hidden);
+    } else if (runtime.nemotron) {
+        if (layer.mamba) {
+            const std::uint64_t channels = config.ssm_inner_size +
+                2ull * config.ssm_group_count * config.ssm_state_size;
+            check.floats(at("ssm_conv1d.bias"), channels);
+            check.floats(at("ssm_norm.weight"),
+                         config.ssm_inner_size / config.ssm_group_count,
+                         config.ssm_group_count);
+            for (const char* suffix : {"ssm_dt.bias", "ssm_a", "ssm_d"})
+                check.floats(at(suffix), config.ssm_time_step_rank);
+        }
+    } else {
+        // Gated DeltaNet reads its head counts off the tensors themselves.
+        const auto* qkv = check.find(at("attn_qkv.weight"));
+        const auto* conv = check.find(at("ssm_conv1d.weight"));
+        const auto* decay = check.find(at("ssm_a"));
+        const auto* norm = check.find(at("ssm_norm.weight"));
+        if (!qkv || !conv || !decay || !norm || qkv->shape.size() < 2 ||
+            conv->shape.size() < 2 || decay->shape.empty() || norm->shape.empty())
+            throw std::runtime_error("the DeltaNet tensors of " + prefix + " are incomplete");
+        const std::uint64_t channels = qkv->shape[1], heads = decay->shape[0],
+                            head_dim = norm->shape[0];
+        const auto wide = checked_extent(heads, head_dim, norm->name);
+        if (!wide || wide >= channels || (channels - wide) % (2 * head_dim) ||
+            heads % ((channels - wide) / (2 * head_dim)))
+            throw std::runtime_error("the DeltaNet head counts of " + prefix +
+                                     " do not fit its projections");
+        require_extent(*qkv, hidden, channels);
+        check.matrix(at("attn_gate.weight"), hidden, wide);
+        check.matrix(at("ssm_out.weight"), wide, hidden);
+        check.matrix(at("ssm_alpha.weight"), hidden, heads);
+        check.matrix(at("ssm_beta.weight"), hidden, heads);
+        require_extent(*conv, conv->shape[0], channels);
+        check.floats(at("ssm_dt.bias"), heads);
+        require_floats(*decay, heads);
+        require_floats(*norm, head_dim);
+    }
+
+    if (runtime.qwen4exp) {
+        const std::uint64_t streams = config.hyper_connection_count,
+                            rank = config.hyper_connection_low_rank,
+                            wide = streams * hidden;
+        for (const char* side : {"hc_attn_", "hc_ffn_", "nextn.hc_head_"}) {
+            check.floats(prefix + side + "norm.weight", wide);
+            check.matrix(prefix + side + "down.weight", wide, rank);
+            check.matrix(prefix + side + "up.weight", rank, wide);
+            check.matrix(prefix + side + "inject.weight", wide, streams);
+        }
+        if (layer.ple_conv != std::numeric_limits<std::uint64_t>::max()) {
+            const auto& conv = model.tensors[layer.ple_conv];
+            if (conv.shape.size() < 2)
+                throw std::runtime_error("tensor " + conv.name + " is not a matrix");
+            require_extent(conv, conv.shape[0], wide);
+            check.matrix(at("ple_key.weight"), hidden, wide);
+            check.matrix(at("ple_value.weight"), hidden, hidden);
+            for (const char* norm : {"ple_norm_conv.weight", "ple_norm_key.weight",
+                                     "ple_norm_query.weight"})
+                check.floats(at(norm), wide);
+        }
+    }
+
+    // Nemotron's MoE geometry is compared with the config where it is planned.
+    if (runtime.nemotron) return;
+    if (runtime.gemma4) {
+        const std::uint64_t experts = config.expert_count,
+                            dense = config.dense_intermediate_size,
+                            routed = config.expert_intermediate_size;
+        check.matrix(at("ffn_gate.weight"), hidden, dense);
+        check.matrix(at("ffn_up.weight"), hidden, dense);
+        check.matrix(at("ffn_down.weight"), dense, hidden);
+        check.matrix(at("ffn_gate_inp.weight"), hidden, experts);
+        check.matrix(at("ffn_gate_up_exps.weight"), hidden,
+                     checked_extent(2 * routed, experts, prefix));
+        check.matrix(at("ffn_down_exps.weight"), routed,
+                     checked_extent(hidden, experts, prefix));
+        check.floats(at("ffn_down_exps.scale"), experts);
+        check.floats(at("layer_output_scale.weight"), 1);
+        return;
+    }
+    if (layer.dense_ffn) {
+        const auto width = static_cast<std::uint64_t>(qwen_dense_intermediate(
+            runtime, layer, qwen_ffn_base(runtime, layer)));
+        check.matrix(at("ffn_gate.weight"), hidden, width);
+        check.matrix(at("ffn_up.weight"), hidden, width);
+        check.matrix(at("ffn_down.weight"), width, hidden);
+        return;
+    }
+    const std::uint64_t experts = config.expert_count, routed = runtime.moe_intermediate;
+    if (!config.expert_used_count || config.expert_used_count > experts)
+        throw std::runtime_error("the model routes to " +
+            std::to_string(config.expert_used_count) + " of " +
+            std::to_string(experts) + " experts");
+    check.matrix(at("ffn_gate_inp.weight"), hidden, experts);
+    check.floats(at("exp_probs_b.bias"), experts);
+    if (const auto* gate = check.find(at("ffn_gate_inp_shexp.weight"))) {
+        // One row, read by a kernel for each of the two types it is stored in.
+        if (gate->type != 0 && gate->type != 30)
+            throw std::runtime_error("tensor " + gate->name + " must be f32 or bf16");
+        require_extent(*gate, hidden);
+    }
+    if (const auto* shared = check.find(at("ffn_gate_shexp.weight"));
+        shared && qwen_has_shared_expert(runtime)) {
+        // Laguna and K2-Horizon may size the shared expert on its own.
+        const std::uint64_t width =
+            (runtime.laguna || runtime.k2horizon) && config.expert_shared_intermediate_size
+                ? config.expert_shared_intermediate_size : routed;
+        require_extent(*shared, hidden, width);
+        check.matrix(at("ffn_up_shexp.weight"), hidden, width);
+        check.matrix(at("ffn_down_shexp.weight"), width, hidden);
+    }
+    const auto stacked = checked_extent(routed, experts, prefix);
+    check.matrix(at("ffn_gate_exps.weight"), hidden, stacked);
+    check.matrix(at("ffn_up_exps.weight"), hidden, stacked);
+    check.matrix(at("ffn_down_exps.weight"), routed,
+                 checked_extent(hidden, experts, prefix));
+}
+
+void check_qwen_extents(const FlyweightV2QwenRuntime& runtime) {
+    const auto& model = *runtime.model;
+    const auto& config = model.config;
+    const ExtentCheck check(model);
+    const std::uint64_t hidden = config.hidden_size;
+    const auto wide = hidden * (runtime.qwen4exp ? config.hyper_connection_count : 1u);
+    require_extent(model.tensors[runtime.token_embeddings], hidden,
+                   std::max(1u, config.vocabulary_size));
+    require_extent(model.tensors[runtime.lm_head], hidden,
+                   std::max(1u, config.vocabulary_size));
+    require_floats(model.tensors[runtime.final_norm], wide);
+    if (runtime.qwen4exp) {
+        require_extent(model.tensors[runtime.output_hc_down], wide,
+                       config.hyper_connection_low_rank);
+        require_extent(model.tensors[runtime.output_hc_up],
+                       config.hyper_connection_low_rank, wide);
+        if (runtime.ple_table != std::numeric_limits<std::uint64_t>::max()) {
+            const auto& table = model.tensors[runtime.ple_table];
+            // Each head hashes into its own range of rows.
+            std::uint64_t rows = matrix_rows(table);
+            const auto heads = std::min(config.ple_head_offsets.size(),
+                                        config.ple_head_vocab_sizes.size());
+            for (std::size_t head = 0; head < heads; ++head) {
+                const auto first = config.ple_head_offsets[head];
+                const auto count = config.ple_head_vocab_sizes[head];
+                if (count > rows || first > rows - count)
+                    throw std::runtime_error("tensor " + table.name + " has " +
+                        std::to_string(rows) + " rows, too few for its hash heads");
+            }
+            require_extent(table, config.per_layer_embedding_size, rows);
+        }
+    }
+    for (std::size_t index = 0; index < runtime.layers.size(); ++index)
+        check_qwen_layer_extents(runtime, check, runtime.layers[index],
+                                 "blk." + std::to_string(index) + ".");
+    if (!runtime.mtp_available) return;
+    const std::string prefix = "blk." + std::to_string(model.mtp_layer) + ".";
+    auto draft = runtime.mtp_layer_plan;
+    if (!draft.head_dim && config.attention_kv_heads) {
+        const auto* key = check.find(prefix + "attn_k.weight");
+        if (key && key->shape.size() >= 2)
+            draft.head_dim = static_cast<std::uint32_t>(
+                key->shape[1] / config.attention_kv_heads);
+    }
+    check_qwen_layer_extents(runtime, check, draft, prefix);
+    check.matrix(prefix + "nextn.eh_proj.weight", 2 * hidden, hidden);
+    check.floats(prefix + "nextn.enorm.weight", hidden);
+    check.floats(prefix + "nextn.hnorm.weight", wide);
+    if (runtime.mtp_special_tensors[3] != runtime.final_norm)
+        require_floats(model.tensors[runtime.mtp_special_tensors[3]], hidden);
 }
 
 // qwen_half_value now lives in src/qwen_kquant.h so the contract tests can
@@ -10966,6 +11280,8 @@ void raon_adapt_gguf(FlyweightV2Model& m) {
         const std::uint64_t qk_nope = config.key_length_mla > rotary_dim ? (config.key_length_mla - rotary_dim) : 128;
         const std::uint64_t v_head = config.value_length_mla ? config.value_length_mla : 128;
         const std::uint64_t kv_lora = config.kv_lora_rank ? config.kv_lora_rank : 512;
+        require_extent(*k_b,qk_nope,checked_extent(heads,kv_lora,k_b->name));
+        require_extent(*v_b,kv_lora,checked_extent(heads,v_head,v_b->name));
 
         std::vector<float> keys(heads*kv_lora*qk_nope);
         std::vector<float> values(heads*v_head*kv_lora);
@@ -11490,6 +11806,7 @@ void load_hf(const char* path, FlyweightV2Model& m) {
             tensor.offset=arena_offset+entry.offset;
             tensor.size=entry.size;
             tensor.source=base;
+            check_tensor_storage(tensor);
             m.tensors.push_back(std::move(tensor));
         }
         // The same scan the GGUF parse runs. Without it an HF checkpoint whose
@@ -11852,6 +12169,85 @@ flyweight::v2::bailing::Matrix bailing_matrix(const FlyweightV2Model& m,
     }
     if (required) throw std::runtime_error("bailingmoe3 is missing " + name);
     return {};
+}
+
+// The widths mla_step, kda_step and the feed-forward multiply with, compared
+// with the file once so none of them has to.
+void check_bailing_extents(const FlyweightV2Model& m,
+                           const flyweight::v2::bailing::Geometry& g) {
+    const auto& c = m.config;
+    const ExtentCheck check(m);
+    if (!g.hidden || !g.heads || c.key_length < c.rotary_dimension)
+        throw std::runtime_error("bailingmoe3 attention geometry is incomplete");
+    if (c.expert_count && (!g.experts_used || g.experts_used > g.experts))
+        throw std::runtime_error("bailingmoe3 routes to " +
+            std::to_string(g.experts_used) + " of " + std::to_string(g.experts) +
+            " experts");
+    const std::uint64_t rows = std::max(1u, c.vocabulary_size);
+    check.matrix("token_embd.weight", g.hidden, rows);
+    check.matrix("output.weight", g.hidden, rows);
+    check.floats("output_norm.weight", g.hidden);
+    const bool draft = m.mtp_layer != std::numeric_limits<std::uint32_t>::max();
+    const auto channels = checked_extent(g.heads, g.head_dim, "bailingmoe3 heads");
+    const auto values = checked_extent(g.heads, g.v_head_dim, "bailingmoe3 values");
+    const auto queries = g.qk_nope + g.qk_rope;
+    for (std::uint32_t index = 0; index < c.layer_count + (draft ? 1u : 0u); ++index) {
+        const bool trunk = index < c.layer_count;
+        const std::string p = "blk." +
+            std::to_string(trunk ? index : m.mtp_layer) + ".";
+        check.floats(p + "attn_norm.weight", g.hidden);
+        check.floats(p + "ffn_norm.weight", g.hidden);
+        if (!trunk || flyweight::v2::bailing::layer_is_full_attention(
+                index, c.layer_count, c.full_attention_interval)) {
+            if (g.q_lora) {
+                check.matrix(p + "attn_q_a.weight", g.hidden, g.q_lora);
+                check.floats(p + "attn_q_a_norm.weight", g.q_lora);
+                check.matrix(p + "attn_q_b.weight", g.q_lora, g.heads * queries);
+            } else {
+                check.matrix(p + "attn_q.weight", g.hidden, g.heads * queries);
+            }
+            check.matrix(p + "attn_kv_a_mqa.weight", g.hidden, g.kv_lora + g.qk_rope);
+            check.floats(p + "attn_kv_a_norm.weight", g.kv_lora);
+            check.matrix(p + "attn_kv_b.weight", g.kv_lora,
+                         g.heads * (g.qk_nope + g.v_head_dim));
+            check.matrix(p + "attn_gate.weight", g.hidden, g.heads);
+            check.matrix(p + "attn_output.weight", values, g.hidden);
+        } else {
+            for (const char* name : {"ssm_q", "ssm_k", "ssm_v", "ssm_f", "ssm_g"})
+                check.matrix(p + name + ".weight", g.hidden, channels);
+            for (const char* name : {"ssm_q", "ssm_k", "ssm_v"})
+                check.floats(p + name + "_conv1d.weight", g.conv_width, channels);
+            check.matrix(p + "ssm_b.weight", g.hidden, g.heads);
+            check.floats(p + "ssm_a", g.heads);
+            check.floats(p + "ssm_dt.bias", channels);
+            check.floats(p + "ssm_norm.weight", g.head_dim);
+            check.matrix(p + "ssm_out.weight", channels, g.hidden);
+        }
+        if (c.expert_count && (!trunk || index >= c.leading_dense_block_count)) {
+            const auto stacked = checked_extent(g.expert_size, g.experts, p);
+            check.matrix(p + "ffn_gate_inp.weight", g.hidden, g.experts);
+            check.floats(p + "exp_probs_b.bias", g.experts);
+            check.matrix(p + "ffn_gate_exps.weight", g.hidden, stacked);
+            check.matrix(p + "ffn_up_exps.weight", g.hidden, stacked);
+            check.matrix(p + "ffn_down_exps.weight", g.expert_size,
+                         checked_extent(g.hidden, g.experts, p));
+            if (g.shared_size) {
+                check.matrix(p + "ffn_gate_shexp.weight", g.hidden, g.shared_size);
+                check.matrix(p + "ffn_up_shexp.weight", g.hidden, g.shared_size);
+                check.matrix(p + "ffn_down_shexp.weight", g.shared_size, g.hidden);
+            }
+        } else {
+            check.matrix(p + "ffn_gate.weight", g.hidden, g.dense_size);
+            check.matrix(p + "ffn_up.weight", g.hidden, g.dense_size);
+            check.matrix(p + "ffn_down.weight", g.dense_size, g.hidden);
+        }
+        if (trunk) continue;
+        check.matrix(p + "nextn.eh_proj.weight", 2 * g.hidden, g.hidden);
+        for (const char* name : {"nextn.enorm.weight", "nextn.hnorm.weight",
+                                 "nextn.shared_head_norm.weight",
+                                 "layer_output_norm.weight"})
+            check.floats(p + name, g.hidden);
+    }
 }
 
 // Small tensors the policy always keeps f32: norms, biases, A_log, dt_bias and
@@ -13303,6 +13699,7 @@ int flyweight_v2_bailing_create_slots(const FlyweightV2Model* model, uint32_t ca
     // differ between the routed and the shared half, so they are bound onto
     // LayerWeights below.
 
+    check_bailing_extents(*model, g);
     runtime->embedding_matrix = bailing_matrix(*model, "token_embd.weight");
     runtime->output_norm = bailing_f32(*model, "output_norm.weight");
     runtime->head = bailing_matrix(*model, "output.weight");
@@ -15409,6 +15806,88 @@ static const float* raon_f32(const FlyweightV2Model& m, const std::string& name,
     return nullptr;
 }
 
+// The widths the Raon steps multiply with, and the limits of their fixed
+// per-head and per-stream buffers.
+static void check_raon_extents(const FlyweightV2Model& m,
+                               const flyweight::v2::raon::Geometry& g) {
+    const ExtentCheck check(m);
+    if (!g.head_dim || g.head_dim > 128)
+        throw std::runtime_error("raon1 supports heads of up to 128 values, not " +
+                                 std::to_string(g.head_dim));
+    if (g.mhc_streams != 4)
+        throw std::runtime_error("raon1 supports 4 residual streams, not " +
+                                 std::to_string(g.mhc_streams));
+    if (g.head_count_kv.size() < g.layers)
+        throw std::runtime_error("raon1 head_count_kv is shorter than block_count");
+    if (g.experts && (!g.experts_used || g.experts_used > g.experts))
+        throw std::runtime_error("raon1 routes to " + std::to_string(g.experts_used) +
+                                 " of " + std::to_string(g.experts) + " experts");
+    const std::uint64_t rows = std::max(1u, m.config.vocabulary_size);
+    check.matrix("token_embd.weight", g.hidden, rows);
+    check.matrix("output.weight", g.hidden, rows);
+    check.floats("output_norm.weight", g.hidden);
+    const auto channels = checked_extent(g.heads, g.head_dim, "raon1 heads");
+    const auto values = checked_extent(g.heads, g.v_head_dim, "raon1 values");
+    // Two coefficients a stream and a block of the mixing matrix.
+    const auto mixes = 2 * g.mhc_streams + (g.mhc_streams - 1) * (g.mhc_streams - 1);
+    for (std::size_t index = 0; index < g.layers; ++index) {
+        const std::string p = "blk." + std::to_string(index) + ".";
+        check.floats(p + "attn_norm.weight", g.hidden);
+        check.floats(p + "ffn_norm.weight", g.hidden);
+        for (const char* side : {"hc_attn_", "hc_ffn_"}) {
+            check.matrix(p + side + "fn.weight", g.mhc_streams * g.hidden, mixes);
+            check.floats(p + side + "base.weight", mixes);
+            check.floats(p + side + "scale.weight", 4);
+        }
+        if (g.is_rda(index)) {
+            for (const char* name : {"attn_q", "attn_k", "attn_v", "ssm_g"})
+                check.matrix(p + name + ".weight", g.hidden, channels);
+            for (const char* name : {"ssm_conv1d_q", "ssm_conv1d_k", "ssm_conv1d_v"})
+                check.floats(p + name + ".weight", g.conv_width, channels);
+            check.matrix(p + "ssm_f_a.weight", g.hidden, g.ssm_dt_rank);
+            check.matrix(p + "ssm_f_b.weight", g.ssm_dt_rank, channels);
+            check.matrix(p + "ssm_beta.weight", g.hidden, g.heads);
+            check.matrix(p + "ssm_rda.weight", g.hidden, g.heads);
+            check.floats(p + "ssm_a", g.heads);
+            check.floats(p + "ssm_dt.bias", channels);
+            check.floats(p + "ssm_norm.weight", g.head_dim);
+            check.floats(p + "ssm_o_norm.weight", g.head_dim);
+            check.matrix(p + "attn_output.weight", channels, g.hidden);
+        } else {
+            check.matrix(p + "attn_q_a.weight", g.hidden, g.q_lora);
+            check.floats(p + "attn_q_a_norm.weight", g.q_lora);
+            check.matrix(p + "attn_q_b.weight", g.q_lora,
+                         g.heads * (g.qk_nope + g.qk_rope));
+            check.matrix(p + "attn_kv_a_mqa.weight", g.hidden, g.kv_lora + g.qk_rope);
+            check.floats(p + "attn_kv_a_norm.weight", g.kv_lora);
+            check.matrix(p + "attn_k_b.weight", g.qk_nope, g.heads * g.kv_lora);
+            check.matrix(p + "attn_v_b.weight", g.kv_lora, values);
+            check.matrix(p + "attn_kv_b.weight", g.kv_lora,
+                         g.heads * (g.qk_nope + g.v_head_dim));
+            check.matrix(p + "attn_gate.weight", g.hidden, values);
+            check.matrix(p + "attn_output.weight", values, g.hidden);
+        }
+        if (index >= g.leading_dense_layers && g.experts) {
+            const auto stacked = checked_extent(g.expert_size, g.experts, p);
+            check.matrix(p + "ffn_gate_inp.weight", g.hidden, g.experts);
+            check.floats(p + "exp_probs_b.bias", g.experts);
+            check.matrix(p + "ffn_gate_exps.weight", g.hidden, stacked);
+            check.matrix(p + "ffn_up_exps.weight", g.hidden, stacked);
+            check.matrix(p + "ffn_down_exps.weight", g.expert_size,
+                         checked_extent(g.hidden, g.experts, p));
+            if (g.shared_experts) {
+                check.matrix(p + "ffn_gate_shexp.weight", g.hidden, g.shared_size);
+                check.matrix(p + "ffn_up_shexp.weight", g.hidden, g.shared_size);
+                check.matrix(p + "ffn_down_shexp.weight", g.shared_size, g.hidden);
+            }
+        } else {
+            check.matrix(p + "ffn_gate.weight", g.hidden, g.dense_size);
+            check.matrix(p + "ffn_up.weight", g.hidden, g.dense_size);
+            check.matrix(p + "ffn_down.weight", g.dense_size, g.hidden);
+        }
+    }
+}
+
 static std::uint64_t raon_gpu_scratch(FlyweightV2RaonRuntime& runtime, std::size_t bytes) {
     std::uint64_t pointer = 0;
     if (flyweight_gpu_alloc(bytes, &pointer) != 0)
@@ -15868,6 +16347,7 @@ int flyweight_v2_raon_create_ex(
         g.expert_weights_norm = c.expert_weights_norm;
         g.cache_type = cache_type;
 
+        check_raon_extents(*model, g);
         runtime->embedding_matrix = raon_matrix(*model, "token_embd.weight");
         runtime->output_norm = raon_f32(*model, "output_norm.weight");
         runtime->head = raon_matrix(*model, "output.weight");
@@ -15917,31 +16397,27 @@ int flyweight_v2_raon_create_ex(
                 w.mla.kv_a_norm = raon_f32(*model, prefix + "attn_kv_a_norm.weight");
 
                 if (has_tensor(*model, prefix + "attn_k_b.weight") && has_tensor(*model, prefix + "attn_v_b.weight")) {
-                    const auto kb = raon_matrix(*model, prefix + "attn_k_b.weight");
-                    const auto vb = raon_matrix(*model, prefix + "attn_v_b.weight");
-                    const std::size_t total_elements = g.heads * (g.qk_nope + g.v_head_dim) * g.kv_lora;
-                    runtime->decoded_kv_b[l].resize(total_elements);
+                    // One matrix of [head][qk_nope + v_head][kv_lora]: the key half
+                    // is stored transposed within each head, the value half is not.
+                    std::vector<float> keys(g.heads * g.kv_lora * g.qk_nope);
+                    std::vector<float> values(g.heads * g.v_head_dim * g.kv_lora);
+                    flyweight::v2::raon::matrix_decode(
+                        raon_matrix(*model, prefix + "attn_k_b.weight"),
+                        g.qk_nope, g.heads * g.kv_lora, keys.data());
+                    flyweight::v2::raon::matrix_decode(
+                        raon_matrix(*model, prefix + "attn_v_b.weight"),
+                        g.kv_lora, g.heads * g.v_head_dim, values.data());
+                    const std::size_t rows = g.qk_nope + g.v_head_dim;
+                    runtime->decoded_kv_b[l].resize(g.heads * rows * g.kv_lora);
                     float* dst = runtime->decoded_kv_b[l].data();
-
-                    const auto* kb_bytes = reinterpret_cast<const std::uint8_t*>(kb.data);
-                    const auto* vb_bytes = reinterpret_cast<const std::uint8_t*>(vb.data);
-
                     for (std::size_t h = 0; h < g.heads; ++h) {
-                        float* head_dst = dst + h * (g.qk_nope + g.v_head_dim) * g.kv_lora;
-                        // Key weights: kb is [40, 512, 128] in GGML -> transpose each head to [128, 512]
-                        const auto* kb_h = kb_bytes + h * g.kv_lora * g.qk_nope * 2;
-                        for (std::size_t row = 0; row < g.qk_nope; ++row) {
-                            for (std::size_t i = 0; i < g.kv_lora; ++i) {
-                                head_dst[row * g.kv_lora + i] = flyweight::v2::bailing::f16_element(kb_h, i * g.qk_nope + row);
-                            }
-                        }
-                        // Value weights: vb is [40, 128, 512] in GGML -> direct copy of [128, 512]
-                        const auto* vb_h = vb_bytes + h * g.v_head_dim * g.kv_lora * 2;
-                        for (std::size_t row = 0; row < g.v_head_dim; ++row) {
-                            for (std::size_t i = 0; i < g.kv_lora; ++i) {
-                                head_dst[(g.qk_nope + row) * g.kv_lora + i] = flyweight::v2::bailing::f16_element(vb_h, row * g.kv_lora + i);
-                            }
-                        }
+                        float* head = dst + h * rows * g.kv_lora;
+                        const float* key = keys.data() + h * g.kv_lora * g.qk_nope;
+                        for (std::size_t row = 0; row < g.qk_nope; ++row)
+                            for (std::size_t i = 0; i < g.kv_lora; ++i)
+                                head[row * g.kv_lora + i] = key[i * g.qk_nope + row];
+                        std::copy_n(values.data() + h * g.v_head_dim * g.kv_lora,
+                                    g.v_head_dim * g.kv_lora, head + g.qk_nope * g.kv_lora);
                     }
                     w.mla.kv_b = dst;
                 } else {
@@ -16784,6 +17260,10 @@ int flyweight_v2_raon_eval_slot(FlyweightV2RaonRuntime* runtime, uint32_t slot_i
         auto& s = runtime->slot(slot_index);
         if (s.position + count > runtime->capacity)
             throw std::runtime_error("raon sequence exceeds runtime capacity");
+        // Checked for the whole prompt first, so a refused one changes nothing.
+        for (uint32_t i = 0; i < count; ++i)
+            if (tokens[i] >= runtime->model->config.vocabulary_size)
+                throw std::runtime_error("token id is outside the vocabulary");
 
         const auto& g = runtime->geometry;
         const auto embd_stride = flyweight::v2::bailing::row_bytes(runtime->embedding_matrix.type, g.hidden);
@@ -17280,6 +17760,10 @@ int flyweight_v2_model_attach_mtp(FlyweightV2Model* m,const char*path){return gu
         auto elements=[](const Tensor&tensor){std::uint64_t result=1;for(const auto dimension:tensor.shape)result*=dimension;return result;};
         if(found->shape!=target.shape&&elements(*found)!=elements(target))
             throw std::runtime_error("MTP sidecar tensor shape mismatch: "+target.name);
+        // The target keeps its own shape, so that is what the bytes must hold.
+        auto merged=*found;
+        merged.shape=target.shape;
+        check_tensor_storage(merged);
         replacements.emplace_back(&target,&*found);
     }
     std::size_t replaced=0;
@@ -17287,7 +17771,7 @@ int flyweight_v2_model_attach_mtp(FlyweightV2Model* m,const char*path){return gu
         target->type=found->type;
         target->offset=found->offset;
         target->size=found->size;
-        target->source=sidecar->data;
+        target->source=found->source?found->source:sidecar->data;
         ++replaced;
     }
     m->mtp_layer=mtp_layer;
@@ -17299,7 +17783,7 @@ int flyweight_v2_model_attach_mtp(FlyweightV2Model* m,const char*path){return gu
             [&](const Tensor&target){return target.name==candidate.name;});
         if(present)continue;
         auto added=candidate;
-        added.source=sidecar->data;
+        if(!added.source)added.source=sidecar->data;
         m->tensors.push_back(std::move(added));
         ++replaced;
     }
@@ -17603,6 +18087,87 @@ struct FlyweightV2Deepseek4Snapshot {
     std::vector<float> captured;
 };
 
+// The widths the DeepSeek-V4 steps multiply with. The planned indexes are
+// checked, so a DSpark draft goes through the same table.
+static void check_deepseek4_extents(const FlyweightV2Deepseek4Runtime& rt) {
+    const auto& tensors = rt.model->tensors;
+    constexpr auto absent = Deepseek4LayerPlan::kAbsent;
+    const auto check = [&](std::uint64_t index, std::uint64_t columns,
+                           std::uint64_t rows = 1) {
+        if (index != absent) require_extent(tensors[index], columns, rows);
+    };
+    if (!rt.heads || !rt.head_dim || !rt.hc || !rt.groups || rt.heads % rt.groups)
+        throw std::runtime_error("deepseek4 attention geometry is invalid");
+    if (rt.rope_dim > rt.head_dim)
+        throw std::runtime_error("deepseek4 rotary dimension exceeds the head width");
+    if (!rt.experts_used || rt.experts_used > rt.experts)
+        throw std::runtime_error("deepseek4 routes to " +
+            std::to_string(rt.experts_used) + " of " + std::to_string(rt.experts) +
+            " experts");
+    const std::uint64_t hidden = rt.n_embd, streams = hidden * rt.hc,
+        wide = static_cast<std::uint64_t>(rt.heads) * rt.head_dim,
+        grouped = static_cast<std::uint64_t>(rt.groups) * rt.lora_rank,
+        mixes = static_cast<std::uint64_t>(rt.hc) * (rt.hc + 2);
+    check(rt.token_embd, hidden, rt.vocabulary);
+    check(rt.output, hidden, rt.vocabulary);
+    check(rt.output_norm, hidden);
+    check(rt.head_fn, streams, rt.hc);
+    check(rt.head_base, rt.hc);
+    check(rt.head_scale, 1);
+    for (const auto& layer : rt.layers) {
+        const auto& p = layer.plan;
+        check(p.attn_norm, hidden);
+        check(p.ffn_norm, hidden);
+        check(p.q_a, hidden, rt.q_lora);
+        check(p.q_a_norm, rt.q_lora);
+        check(p.q_b, rt.q_lora, wide);
+        check(p.kv, hidden, rt.head_dim);
+        check(p.kv_a_norm, rt.head_dim);
+        check(p.sinks, rt.heads);
+        check(p.output_a, wide / rt.groups, grouped);
+        check(p.output_b, grouped, hidden);
+        for (const auto fn : {p.hc_attn_fn, p.hc_ffn_fn}) check(fn, streams, mixes);
+        for (const auto base : {p.hc_attn_base, p.hc_ffn_base}) check(base, mixes);
+        for (const auto scale : {p.hc_attn_scale, p.hc_ffn_scale}) check(scale, 3);
+        check(p.gate_inp, hidden, rt.experts);
+        check(p.exp_probs_b, rt.experts);
+        const auto stacked = checked_extent(rt.expert_ffn, rt.experts, "expert stack");
+        check(p.gate_exps, hidden, stacked);
+        check(p.up_exps, hidden, stacked);
+        check(p.down_exps, rt.expert_ffn, checked_extent(hidden, rt.experts, "expert stack"));
+        check(p.gate_shexp, hidden, rt.expert_ffn);
+        check(p.up_shexp, hidden, rt.expert_ffn);
+        check(p.down_shexp, rt.expert_ffn, hidden);
+        if (p.tid2eid != absent) {
+            // Token to experts: its entries index the stacks above.
+            const auto& table = tensors[p.tid2eid];
+            if (table.type != 26)
+                throw std::runtime_error("deepseek4 expects " + table.name + " to be i32");
+            require_extent(table, rt.experts_used, std::max(1u, rt.vocabulary));
+            const auto* entries = reinterpret_cast<const std::int32_t*>(
+                tensor_data(*rt.model, table));
+            const auto count = static_cast<std::uint64_t>(rt.experts_used) * rt.vocabulary;
+            for (std::uint64_t i = 0; i < count; ++i)
+                if (entries[i] < 0 || static_cast<std::uint32_t>(entries[i]) >= rt.experts)
+                    throw std::runtime_error("deepseek4 " + table.name +
+                                             " names an expert the model does not have");
+        }
+        if (!layer.ratio) continue;
+        check(p.comp_kv, hidden, layer.state_width);
+        check(p.comp_gate, hidden, layer.state_width);
+        check(p.comp_ape, layer.state_width, layer.ratio);
+        check(p.comp_norm, rt.head_dim);
+        if (!layer.indexer_dim) continue;
+        check(p.indexer_proj, hidden, rt.indexer_heads);
+        check(p.indexer_q_b, rt.q_lora,
+              static_cast<std::uint64_t>(rt.indexer_heads) * layer.indexer_dim);
+        check(p.indexer_comp_kv, hidden, layer.indexer_width);
+        check(p.indexer_comp_gate, hidden, layer.indexer_width);
+        check(p.indexer_comp_ape, layer.indexer_width, layer.ratio);
+        check(p.indexer_comp_norm, layer.indexer_dim);
+    }
+}
+
 int flyweight_v2_deepseek4_runtime_create(
     FlyweightV2Model* model, uint32_t context_limit, FlyweightV2Deepseek4Runtime** out
 ){return guarded([&]{
@@ -17757,6 +18322,7 @@ int flyweight_v2_deepseek4_runtime_create(
         g.output=require("output.weight"); g.token_embd=require("token_embd.weight");
     }
 
+    check_deepseek4_extents(g);
     auto& sc=g.scratch;
     const std::size_t wide=static_cast<std::size_t>(g.heads)*g.head_dim;
     sc.streams.assign(static_cast<std::size_t>(g.hc)*g.n_embd,0.0f);
@@ -18445,7 +19011,10 @@ void ds4_expert_matvec(const FlyweightV2Model& model, std::uint64_t index, std::
 
 // A resolved f32 tensor's data, for the norms and mixers the loop reads whole.
 const float* ds4_f32(const FlyweightV2Model& model, std::uint64_t index) {
-    return reinterpret_cast<const float*>(tensor_data(model, model.tensors[index]));
+    const auto& tensor = model.tensors[index];
+    if (tensor.type != 0)
+        throw std::runtime_error("deepseek4 expects " + tensor.name + " to be f32");
+    return reinterpret_cast<const float*>(tensor_data(model, tensor));
 }
 
 // Close one compressed block: pool the rows it covers, normalize, rotate at the
@@ -21572,6 +22141,7 @@ int flyweight_v2_qwen_runtime_create(FlyweightV2Model*m,const FlyweightV2QwenRun
     else if(lfm2)build_lfm2_plan(*runtime);
     else if(nemotron)build_nemotron_plan(*runtime);
     else build_qwen_plan(*runtime);
+    check_qwen_extents(*runtime);
     if(!runtime->gpu_layer_selection_str.empty()){
         parse_layer_selection_str(runtime->gpu_layer_selection_str, runtime->layers.size());
     }

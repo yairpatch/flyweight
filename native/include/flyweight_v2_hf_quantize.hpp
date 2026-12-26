@@ -384,6 +384,12 @@ inline QuantizedModel quantize(const std::vector<HfTensor>& tensors,
         const auto block = target_block_elements(targets[i]);
         const std::uint64_t stride =
             block > 1 ? kTileElements / block * block : kTileElements;
+        // A tile is filled whole column blocks at a time (see below).
+        const auto column_block = tensors[i].column_block_elements;
+        if (!tensors[i].column_order.empty() &&
+            (!column_block || stride % column_block || elements % column_block))
+            throw std::runtime_error("tensor " + tensors[i].name +
+                                     " has column blocks a tile cannot hold");
         for (std::uint64_t begin = 0; begin < elements; begin += stride)
             tiles.push_back({i, begin, std::min(stride, elements - begin)});
     }
