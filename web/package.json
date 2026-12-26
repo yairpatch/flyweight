@@ -16,7 +16,7 @@
     "highlight.js": "^11.12.0",
     "katex": "^0.18.5",
     "lucide-react": "^1.40.0",
-    "mammoth": "^1.12.2",
+    "mammoth": "^1.12.3",
     "pdfjs-dist": "^6.3.289",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
@@ -36,5 +36,10 @@
     "vite": "^8.2.2",
     "vitest": "^5.0.0"
   },
-  "packageManager": "pnpm@10.28.1"
+  "packageManager": "pnpm@10.28.1",
+  "pnpm": {
+    "overrides": {
+      "katex": "$katex"
+    }
+  }
 }

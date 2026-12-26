@@ -255,7 +255,7 @@ inline bool decode(const std::uint8_t* data, std::uint64_t size,
         std::uint32_t rank = 0;
         if (!reader.word(rank)) return false;
         // GGUF tops out at 4 dimensions and the stacked experts use 3.
-        if (rank > 8) return false;
+        if (rank > 4) return false;
         tensor.shape.resize(rank);
         for (std::uint32_t d = 0; d < rank; ++d)
             if (!reader.word(tensor.shape[d])) return false;

@@ -4,7 +4,10 @@ gets. No weights and no Pillow needed."""
 from __future__ import annotations
 
 import base64
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 from flyweight import vision
 from flyweight.server import _anthropic_request, _chat_messages, _validate_response_input
@@ -49,7 +52,7 @@ class ContentParsingTests(unittest.TestCase):
     def test_remote_url_can_be_denied(self) -> None:
         messages, _ = _chat_messages({"messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}},
-        ]}]}, allow_remote_images=False)
+        ]}]}, remote_images="deny")
         self.assertIn("remote image URLs are disabled", messages[-1]["content"])
 
     def test_bad_data_url_degrades_to_a_note(self) -> None:
@@ -211,11 +214,80 @@ class TokenizerFacadeTests(unittest.TestCase):
 
 class FetchTests(unittest.TestCase):
     def test_data_url_roundtrip(self) -> None:
-        self.assertEqual(vision.fetch_image_url(DATA_URL, allow_remote=False).data, PNG)
+        self.assertEqual(vision.fetch_image_url(DATA_URL, remote="deny").data, PNG)
 
     def test_unknown_scheme(self) -> None:
         with self.assertRaises(ImageError):
-            vision.fetch_image_url("file:///etc/passwd", allow_remote=True)
+            vision.fetch_image_url("file:///etc/passwd", remote="allow")
+
+    def test_only_public_addresses_are_fetched_by_default(self) -> None:
+        for address in ("93.184.215.14", "2606:4700::1111"):
+            self.assertTrue(vision._public_address(address), address)
+        for address in ("127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1",
+                        "0.0.0.0", "224.0.0.1", "::1", "fe80::1%eth0", "fd00::1",
+                        "::ffff:127.0.0.1", "2002:7f00:1::", "64:ff9b::7f00:1"):
+            self.assertFalse(vision._public_address(address), address)
+
+    def serve(self, reply) -> tuple[str, list[str]]:
+        seen: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                seen.append(self.path)
+                status, headers, body = reply(self.path)
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}", seen
+
+    def test_a_private_address_is_fetched_only_when_allowed(self) -> None:
+        url, seen = self.serve(lambda path: (200, {}, PNG))
+        with self.assertRaisesRegex(ImageError, "private addresses"):
+            vision.fetch_image_url(url + "/a.png", remote="public")
+        with self.assertRaisesRegex(ImageError, "disabled"):
+            vision.fetch_image_url(url + "/a.png", remote="deny")
+        self.assertEqual(seen, [])
+        self.assertEqual(vision.fetch_image_url(url + "/a.png", remote="allow").data, PNG)
+
+    def test_every_redirect_is_checked(self) -> None:
+        private, seen = self.serve(lambda path: (200, {}, PNG))
+        port = private.rpartition(":")[2]
+        url, _ = self.serve(lambda path: (
+            (200, {}, PNG) if path == "/a.png"
+            else (302, {"Location": f"http://localhost:{port}/b.png"}, b"")))
+
+        def addresses(host: str, _port: int) -> list[str]:
+            if host != "127.0.0.1":
+                raise ImageError("image URLs on private addresses are not fetched")
+            return [host]
+
+        with patch.object(vision, "_public_addresses", side_effect=addresses):
+            self.assertEqual(vision.fetch_image_url(url + "/a.png", remote="public").data, PNG)
+            with self.assertRaisesRegex(ImageError, "private addresses"):
+                vision.fetch_image_url(url + "/redirect", remote="public")
+        self.assertEqual(seen, [])
+
+
+class PictureSizeTests(unittest.TestCase):
+    def test_a_picture_too_large_to_decode_is_refused(self) -> None:
+        class Picture:
+            width, height = 8192, 8192
+
+        vision.check_image_size(Picture)
+        Picture.height += 1
+        with self.assertRaisesRegex(ImageError, "8192x8193 pixels"):
+            vision.check_image_size(Picture)
 
 
 if __name__ == "__main__":

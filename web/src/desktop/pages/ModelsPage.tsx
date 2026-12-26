@@ -243,7 +243,7 @@ export function ModelsPage() {
               {snapshot.settings.model === x.path ? <span className="d-pill d-pill--accent">Selected</span>
                 : <button className="button button--small" disabled={locked} onClick={() => void call("/api/models/use", { path: x.path })}>Use</button>}
               <button className="d-iconbtn" title="Show in folder" onClick={() => void call("/api/models/reveal", { path: x.path })}><FolderOpen size={15} /></button>
-              <button className="d-iconbtn" title="Delete" onClick={() => { if (confirm(`Delete ${x.name} from this computer?`)) void call("/api/models/delete", { folder: x.folder }); }}><Trash2 size={15} /></button>
+              <button className="d-iconbtn" title="Delete" onClick={() => { if (confirm(`Delete ${x.name} from this computer?`)) void call("/api/models/delete", { path: x.path }); }}><Trash2 size={15} /></button>
             </div>
           ))}
         </div>

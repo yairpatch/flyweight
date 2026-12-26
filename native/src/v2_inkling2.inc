@@ -1319,10 +1319,91 @@ struct Runtime {
             matvec(cpu_m, x + r * in_cols, in_cols, out_cols, out + r * out_cols);
     }
 
+    // The widths the steps below multiply with, and the loop layout they walk.
+    void check_extents() const {
+        const std::uint64_t core = g.core_end - g.core_start;
+        if (g.core_end < g.core_start || !g.layers ||
+            g.core_start + core * g.num_loops > g.layers)
+            throw std::runtime_error("inkling2 loop layout does not fit block_count");
+        if (!g.hidden || !g.head_dim || !g.experts)
+            throw std::runtime_error("inkling2 geometry is incomplete");
+        // The per-token router keeps its weights in a 32-entry buffer.
+        if (!g.experts_used || g.experts_used > g.experts || g.experts_used > 32)
+            throw std::runtime_error("inkling2 routes to " + std::to_string(g.experts_used) +
+                                     " of " + std::to_string(g.experts) + " experts");
+        const ExtentCheck check(*model);
+        const std::uint64_t hidden = g.hidden;
+        for (const char* name : {"token_embd_norm.weight", "output_norm.weight",
+                                 "output_res_query.weight"})
+            check.floats(name, hidden);
+        check.matrix("token_embd.weight", hidden, g.vocab);
+        check.matrix("output.weight", hidden, g.vocab);
+        check.floats("loop_res_query.weight", hidden, 24);
+        check.floats("loop_kv_res_query.weight", hidden, 24);
+        for (std::uint32_t p = 0; p < g.physical; ++p) {
+            const std::string pre = "blk." + std::to_string(p) + ".";
+            const std::uint64_t heads = p < g.heads_by_layer.size() ? g.heads_by_layer[p] : g.heads;
+            const std::uint64_t kvh = p < g.kv_heads_by_layer.size() ? g.kv_heads_by_layer[p] : g.kv_heads;
+            if (!heads || !kvh || heads % kvh)
+                throw std::runtime_error("inkling2 head counts are invalid on layer " +
+                                         std::to_string(p));
+            const std::uint64_t wide = heads * g.head_dim, narrow = kvh * g.head_dim;
+            check.matrix(pre + "attn_q.weight", hidden, wide);
+            check.matrix(pre + "attn_k.weight", hidden, narrow);
+            check.matrix(pre + "attn_v.weight", hidden, narrow);
+            check.matrix(pre + "attn_output.weight", wide, hidden);
+            check.matrix(pre + "attn_gate.weight", hidden, wide);
+            for (const char* name : {"attn_norm.weight", "ffn_norm.weight",
+                                     "attn_q_inp_norm.weight", "attn_k_inp_norm.weight",
+                                     "attn_v_inp_norm.weight", "ffn_res_query.weight"})
+                check.floats(pre + name, hidden);
+            if (const auto* t = check.find(pre + "attn_res_query.weight"))
+                require_floats(*t, hidden, t->shape.size() >= 2 && t->shape[1] >= 3 ? 3 : 1);
+            check.floats(pre + "attn_k_conv.weight", g.conv_taps, narrow);
+            check.floats(pre + "attn_v_conv.weight", g.conv_taps, narrow);
+            check.floats(pre + "attn_post_conv.weight", g.conv_taps, hidden);
+            check.floats(pre + "ffn_post_conv.weight", g.conv_taps, hidden);
+            check.matrix(pre + "attn_k_conv_proj.weight", hidden, g.conv_taps * kvh);
+            check.matrix(pre + "attn_v_conv_proj.weight", hidden, g.conv_taps * kvh);
+            check.floats(pre + "attn_q_clip.weight", g.head_dim, heads);
+            check.floats(pre + "attn_rel_clip.weight", g.rel_len, heads);
+            check.matrix(pre + "attn_sink_proj.weight", hidden, heads);
+            check.matrix(pre + "attn_rel.weight", hidden, heads * g.rel_len);
+            const bool sliding = p < g.swa.size() && g.swa[p] != 0;
+            // Read up to the distance a sequence can reach.
+            check.floats(pre + "attn_rel_bias.weight", g.rel_len,
+                         std::max(1u, std::min(capacity, sliding ? g.sliding_window
+                                                                : g.rel_extent)));
+            check.matrix(pre + "ffn_gate_inp.weight", hidden, g.experts);
+            check.floats(pre + "exp_probs_b.bias", g.experts);
+            check.matrix(pre + "ffn_gate_up_exps.weight", hidden,
+                         checked_extent(2ull * g.ff_exp, g.experts, pre));
+            check.matrix(pre + "ffn_down_exps.weight", g.ff_exp,
+                         checked_extent(hidden, g.experts, pre));
+            check.floats(pre + "ffn_gate_up_exps.scale", g.experts);
+            check.floats(pre + "ffn_down_exps.scale", g.experts);
+            for (const char* name : {"attn", "k", "v", "mlp"}) {
+                const std::string stem = pre + "loop_" + name + "_";
+                const bool looped = p >= g.core_start && p < g.core_end && g.num_loops > 1;
+                if (looped && !(check.find(stem + "down.weight") &&
+                                check.find(stem + "gain.weight") &&
+                                check.find(stem + "forget.weight")))
+                    throw std::runtime_error("inkling2: missing the controller " + stem);
+                check.matrix(stem + "down.weight", 2 * hidden, g.gate_rank);
+                check.matrix(stem + "gain.weight", g.gate_rank, hidden);
+                check.matrix(stem + "forget.weight", g.gate_rank, hidden);
+            }
+        }
+    }
+
     void init(const FlyweightV2Model* m, std::uint32_t context) {
         model = m;
         g = geometry(*m);
         capacity = std::max(1u, context);
+        check_extents();
+        // The per-layer counts may differ; every cache row holds the widest.
+        for (std::size_t p = 0; p < g.kv_heads_by_layer.size() && p < g.physical; ++p)
+            g.kv_heads = std::max(g.kv_heads, g.kv_heads_by_layer[p]);
         embeddings = matrix("token_embd.weight");
         output = matrix("output.weight");
         output_norm = matrix("output_norm.weight");
@@ -3183,7 +3264,16 @@ int flyweight_v2_inkling2_eval(FlyweightV2Inkling2Runtime* runtime,
     return guarded([&] {
         if (!runtime || !tokens || !count)
             throw std::runtime_error("invalid inkling2 eval arguments");
-        const std::size_t need = runtime->impl.g.vocab_unpadded;
+        const auto& impl = runtime->impl;
+        const std::size_t need = impl.g.vocab_unpadded;
+        const std::uint64_t used = impl.position.empty()
+            ? 0 : static_cast<std::uint64_t>(impl.position.back()) + 1;
+        if (used + count > impl.capacity)
+            throw std::runtime_error("inkling2 sequence exceeds the runtime capacity");
+        // Checked for the whole prompt first, so a refused one changes nothing.
+        for (std::uint32_t i = 0; i < count; ++i)
+            if (tokens[i] >= impl.g.vocab)
+                throw std::runtime_error("token id is outside the vocabulary");
         std::vector<float> last;
         if (count > 1 && runtime->impl.gpu.active && runtime->impl.gpu.prefill_ready) {
             constexpr std::uint32_t chunk = flyweight::v2::inkling2::GpuState::kPrefillChunk;

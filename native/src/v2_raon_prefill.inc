@@ -1551,7 +1551,8 @@ static void moe_rows(FlyweightV2RaonRuntime& rt, const raon::LayerWeights& layer
     {
         raon::ProfileScope experts(raon::profile().moe_experts);
         Phase phase("moe: cpu experts");
-        const auto narrow = E * flyweight::v2::bailing::row_bytes(f.gate_experts.type, g.hidden);
+        const auto gate_bytes = E * flyweight::v2::bailing::row_bytes(f.gate_experts.type, g.hidden);
+        const auto up_bytes = E * flyweight::v2::bailing::row_bytes(f.up_experts.type, g.hidden);
         const auto wide = g.hidden * flyweight::v2::bailing::row_bytes(f.down_experts.type, E);
         const auto* gate_base = static_cast<const std::uint8_t*>(f.gate_experts.data);
         const auto* up_base = static_cast<const std::uint8_t*>(f.up_experts.data);
@@ -1562,10 +1563,10 @@ static void moe_rows(FlyweightV2RaonRuntime& rt, const raon::LayerWeights& layer
             const auto n = offsets[e + 1] - offsets[e];
             if (!n) continue;
             const auto first = offsets[e];
-            flyweight::v2::bailing::matmul({gate_base + e * narrow, f.gate_experts.type},
+            flyweight::v2::bailing::matmul({gate_base + e * gate_bytes, f.gate_experts.type},
                                            gathered + first * g.hidden, n, g.hidden, E,
                                            ws.b.data() + first * E);
-            flyweight::v2::bailing::matmul({up_base + e * narrow, f.up_experts.type},
+            flyweight::v2::bailing::matmul({up_base + e * up_bytes, f.up_experts.type},
                                            gathered + first * g.hidden, n, g.hidden, E,
                                            ws.c.data() + first * E);
         }

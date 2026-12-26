@@ -1246,6 +1246,13 @@ inline Tokenizer tokenizer_from_json(const json::Value& document,
     for (std::size_t i = 0; i < added.size(); ++i)
         highest = std::max(highest, added[i]["id"].as_uint());
 
+    // The ids index the tables sized here. The bound is far above any real
+    // vocabulary and keeps a damaged file from sizing them.
+    constexpr std::uint64_t kHighestToken = (1ull << 24) - 1;
+    if (highest > kHighestToken)
+        throw std::runtime_error("tokenizer.json has a token id of " +
+                                 std::to_string(highest) +
+                                 ", which is outside any vocabulary");
     const auto count = std::max<std::uint64_t>(vocabulary_size, highest + 1);
     out.vocabulary.assign(static_cast<std::size_t>(count), std::string());
     out.token_types.assign(static_cast<std::size_t>(count), 1u);
@@ -1376,13 +1383,25 @@ inline void apply_value_head_order(HfTensor& tensor, const ModelConfig& config,
     const std::uint64_t row =
         tensor.shape.size() >= 2 ? tensor.shape[0] * width : width;
     const std::uint64_t head_rows = config.linear_head_dim;
+    // Each branch cuts the tensor into blocks by the config's head counts, so
+    // the blocks have to cover it exactly.
+    const auto covers = [&](std::uint64_t lead, std::uint64_t block) {
+        const std::uint64_t size = entry.size;
+        if (!block || lead > size || (size - lead) % order.size() ||
+            (size - lead) / order.size() != block)
+            throw std::runtime_error(
+                "tensor " + tensor.name +
+                " does not hold the value heads config.json declares");
+    };
 
     if (ends_with(".ssm_a") || ends_with(".ssm_dt.bias") ||
         ends_with(".ssm_alpha.weight") || ends_with(".ssm_beta.weight")) {
+        covers(0, row);
         permute_blocks(tensor, base, entry.offset, order, 0, row);
         return;
     }
     if (ends_with(".attn_gate.weight")) {
+        covers(0, head_rows * row);
         permute_blocks(tensor, base, entry.offset, order, 0, head_rows * row);
         return;
     }
@@ -1391,6 +1410,7 @@ inline void apply_value_head_order(HfTensor& tensor, const ModelConfig& config,
         // the v section that follows them is reordered.
         const std::uint64_t lead =
             2ull * config.linear_key_heads * head_rows * row;
+        covers(lead, head_rows * row);
         permute_blocks(tensor, base, entry.offset, order, lead, head_rows * row);
         return;
     }
@@ -1399,6 +1419,12 @@ inline void apply_value_head_order(HfTensor& tensor, const ModelConfig& config,
         // hands it the head-major delta output, so the reorder lands on its
         // input columns rather than on its rows. head_dim values per block,
         // value_heads blocks per row.
+        if (tensor.shape.size() != 2 || !head_rows ||
+            tensor.shape[0] % order.size() ||
+            tensor.shape[0] / order.size() != head_rows)
+            throw std::runtime_error(
+                "tensor " + tensor.name +
+                " does not hold the value heads config.json declares");
         tensor.column_order = order;
         tensor.column_block_elements = head_rows;
         return;
@@ -1412,6 +1438,7 @@ inline void apply_value_head_order(HfTensor& tensor, const ModelConfig& config,
         const std::uint64_t channel = tensor.shape[0] * width;
         const std::uint64_t lead =
             2ull * config.linear_key_heads * head_rows * channel;
+        covers(lead, head_rows * channel);
         permute_blocks(
             tensor, base, entry.offset, order, lead, head_rows * channel);
         return;

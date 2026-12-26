@@ -41,7 +41,7 @@ from .server import (
 from . import mistral5_chat
 from .images import ImageGenerator
 from .vision import (
-    IMAGE_PAD_TOKEN, IMAGE_PLACEHOLDER, MISTRAL5_IMAGE_MEAN, MISTRAL5_IMAGE_STD, MISTRAL5_IMAGE_TOKENS,
+    IMAGE_PAD_TOKEN, IMAGE_PLACEHOLDER, IMAGE_URL_POLICIES, MISTRAL5_IMAGE_MEAN, MISTRAL5_IMAGE_STD, MISTRAL5_IMAGE_TOKENS,
     ImageError, ImageInput,
     ImagePreprocessor, Mistral5ImagePreprocessor, mistral5_image_tokens,
     PreparedImage, expand_image_pads, image_token_offsets,
@@ -3127,7 +3127,7 @@ class NativeV2InferenceService(InferenceService):
         mmproj_path: Path | str | None = None,
         ple_path: Path | str | None = None,
         image_max_tokens: int = 1024,
-        image_urls: str = "allow",
+        image_urls: str = "public",
         image_model_path: Path | str | None = None,
         image_transformer_path: Path | str | None = None,
         image_max_size: int = 0,
@@ -3167,7 +3167,7 @@ class NativeV2InferenceService(InferenceService):
         dense_requant: str = "off",
         gpu_layers: int | str | Sequence[int] | set[int] | None = None,
         api_key: str | None = None,
-        cors_origin: str = "*",
+        cors_origin: str | None = None,
         strict_model: bool = False,
         max_concurrent_requests: int = 64,
         request_timeout_seconds: float = 30.0,
@@ -3189,6 +3189,8 @@ class NativeV2InferenceService(InferenceService):
             ple=ple_path)
         self._vision_source: V2Model | None = None
         self.image_max_tokens = int(image_max_tokens)
+        if image_urls not in IMAGE_URL_POLICIES:
+            raise ValueError("image_urls must be one of " + ", ".join(IMAGE_URL_POLICIES))
         self.image_urls = image_urls
         # The image model loads before the chat runtime plans its memory, so
         # the expert cache auto-fit sees the VRAM the tower took.
@@ -3523,7 +3525,6 @@ class NativeV2InferenceService(InferenceService):
         self.moe_device = self.expert_mode
         self.mtp_drafts = mtp_drafts
         self.gpu_cache_mib = gpu_cache_mib
-        self.allow_remote_images = image_urls != "deny"
         # The native cooperative engine interleaves concurrent requests itself
         # (per-slot KV, single CUDA thread), so the HTTP layer must not
         # serialize them.
@@ -3998,7 +3999,7 @@ class NativeV2InferenceService(InferenceService):
         return {
             **vision,
             "image_max_tokens": getattr(tokenizer, "image_max_tokens", None),
-            "remote_urls": bool(getattr(self, "allow_remote_images", True)),
+            "remote_urls": self.image_urls != "deny",
         }
 
     def properties(self) -> dict[str, object]:

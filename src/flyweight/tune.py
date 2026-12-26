@@ -335,6 +335,8 @@ class Server:
         self.process = subprocess.Popen(
             engine_command() + argv + ["--host", "127.0.0.1", "--port", str(self.port)],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log,
+            # Not on the command line, which other programs can read.
+            env={**os.environ, "FLYWEIGHT_API_KEY": api_key or ""},
         )
 
     def url(self, path: str) -> str:
@@ -639,6 +641,7 @@ def main(args: Any) -> int:
 
     spec = schema("serve")
     base = base_values(vars(args), options_of(spec))
+    api_key = base.pop("api_key", None) or os.environ.get("FLYWEIGHT_API_KEY")
     model = str(args.model)
     context = int(args.context_window)
 
@@ -665,7 +668,7 @@ def main(args: Any) -> int:
                      decode_tokens=args.decode_tokens, repeats=args.repeats,
                      min_gain=args.min_gain / 100.0, load_timeout=args.load_timeout,
                      skip=set(args.skip or ()), verify=not args.no_verify,
-                     build_argv=argv_for, api_key=base.get("api_key"), report=say)
+                     build_argv=argv_for, api_key=api_key, report=say)
     except KeyboardInterrupt:
         say("stopped")
         return 130

@@ -468,6 +468,8 @@ def test_embedded_rows_are_checked(tmp_path):
             runtime.eval([41, 42, 43], embedded=([1, 3], row))
         with pytest.raises(ValueError, match="one row per position"):
             runtime.eval([41, 42, 43], embedded=([0, 1], np.zeros(5, dtype=np.float32)))
+        with pytest.raises(ValueError, match="wide"):
+            runtime.eval([41, 42, 43], embedded=([0, 1], row[:, :-1].copy()))
 
 
 def _picture(height, width, seed=2):

@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -146,10 +148,70 @@ class HubTests(unittest.TestCase):
         self.assertEqual(job.done, job.total)
         library = models.library(self.root)
         self.assertEqual([(m["name"], m["repo"]) for m in library], [("Small", "org/Small-GGUF")])
-        models.delete_model(self.root, library[0]["folder"])
+        for elsewhere in (str(self.root.parent), str(library[0]["folder"])):
+            with self.assertRaises(ValueError):
+                models.delete_model(self.root, elsewhere)
+        models.delete_model(self.root, library[0]["path"])
         self.assertEqual(models.library(self.root), [])
-        with self.assertRaises(ValueError):
-            models.delete_model(self.root, str(self.root.parent))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_deleting_a_model_leaves_everything_else(self) -> None:
+        folder = self.root / "org__Small-GGUF"
+        (folder / "split").mkdir(parents=True)
+        for name in ("M-Q4_K_M.gguf", "M-Q8_0.gguf", "mmproj-M-F16.gguf", "mine-mmproj.gguf",
+                     "notes.txt", "split/M-Q6_K-00001-of-00002.gguf",
+                     "split/M-Q6_K-00002-of-00002.gguf", "split/M-Q6_K-00001-of-00003.gguf"):
+            (folder / name).write_bytes(b"GGUF")
+        (folder / models.SIDECAR).write_text(json.dumps({
+            "repo": "org/Small-GGUF", "name": "M",
+            "files": [{"path": "M-Q8_0.gguf"}, {"path": "mmproj-M-F16.gguf"}]}))
+
+        def left() -> list[str]:
+            return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*")
+                          if p.is_file() and p.name != models.SIDECAR)
+
+        models.delete_model(self.root, str(folder / "M-Q4_K_M.gguf"))
+        self.assertNotIn("M-Q4_K_M.gguf", left())
+        self.assertEqual(len(left()), 7)
+        models.delete_model(self.root, str(folder / "split" / "M-Q6_K-00001-of-00002.gguf"))
+        self.assertEqual(left(), ["M-Q8_0.gguf", "mine-mmproj.gguf", "mmproj-M-F16.gguf",
+                                  "notes.txt", "split/M-Q6_K-00001-of-00003.gguf"])
+        models.delete_model(self.root, str(folder / "split" / "M-Q6_K-00001-of-00003.gguf"))
+        self.assertFalse((folder / "split").exists())
+        # The projector it was downloaded with goes with the last model.
+        models.delete_model(self.root, str(folder / "M-Q8_0.gguf"))
+        self.assertEqual(left(), ["mine-mmproj.gguf", "notes.txt"])
+        self.assertFalse((folder / models.SIDECAR).exists())
+
+    def test_the_login_token_stays_with_the_first_host(self) -> None:
+        seen: list[tuple[str, str | None]] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                seen.append((self.path, self.headers.get("Authorization")))
+                target = {"/elsewhere": other, "/here": "/end"}.get(self.path)
+                self.send_response(302 if target else 200)
+                if target:
+                    self.send_header("Location", target)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        servers = [ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
+        for server in servers:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        home, away = (f"http://127.0.0.1:{s.server_address[1]}" for s in servers)
+        other = away + "/end"
+        with patch.dict(os.environ, {"HF_ENDPOINT": home, "HF_TOKEN": "t"}):
+            models._get_json("/here")
+            models._get_json("/elsewhere")
+        self.assertEqual(seen, [("/here", "Bearer t"), ("/end", "Bearer t"),
+                                ("/elsewhere", "Bearer t"), ("/end", None)])
 
     def test_pause_then_resume_continues_where_it_stopped(self) -> None:
         self.hub.delay = 0.3
@@ -183,9 +245,13 @@ class HubTests(unittest.TestCase):
         job = queue.add("org/Gated-GGUF", "Gated", [{"path": "G-Q4_K_M.gguf", "size": 4}])
         wait_for(lambda: job.state == "failed")
         self.assertIn("login", job.error)
-        for bad in ("../escape.gguf", "/etc/passwd"):
-            with self.assertRaises(ValueError):
+        for bad in ("../escape.gguf", "/etc/passwd", "C:/x.gguf", "C:x.gguf", "a\\..\\..\\x.gguf",
+                    "\\\\host\\share\\x.gguf", "x.gguf:stream", "a//x.gguf", ""):
+            with self.assertRaises(ValueError, msg=bad):
                 queue.add("org/Small-GGUF", "x", [{"path": bad, "size": 1}])
+        for bad in ("..", "../x", "org/..", "a/b/c", "C:/x", "", "."):
+            with self.assertRaises(ValueError, msg=bad):
+                queue.add(bad, "x", [{"path": "x.gguf", "size": 1}])
 
     def test_cancel_removes_the_partial_file(self) -> None:
         self.hub.delay = 0.3
