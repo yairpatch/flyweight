@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shlex
 import socket
 import subprocess
@@ -366,15 +367,34 @@ def lan_address() -> str | None:
             return None
 
 
-def server_answers(port: int, timeout: float = 1.0) -> bool:
-    """True once anything answers HTTP on the port -- 401 included."""
+def server_answers(port: int, instance: str, timeout: float = 1.0) -> bool:
+    """True once the engine started as `instance` answers on the port, 401
+    included. Another program there does not know the name, and must not be
+    taken for the engine: it would be sent the API key."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout):
-            return True
-    except urllib.error.HTTPError:
-        return True
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as answer:
+            headers = answer.headers
+    except urllib.error.HTTPError as error:
+        headers = error.headers
     except (OSError, ValueError):
         return False
+    return headers.get("X-Flyweight-Instance") == instance
+
+
+def take_api_key(arguments: list[str]) -> tuple[list[str], str]:
+    """The arguments without --api-key, and the key. It goes to the engine in
+    its environment: every program on the computer can read a command line."""
+    kept: list[str] = []
+    key = os.environ.get("FLYWEIGHT_API_KEY", "")
+    words = iter(arguments)
+    for word in words:
+        if word == "--api-key":
+            key = next(words, "")
+        elif word.startswith("--api-key="):
+            key = word.partition("=")[2]
+        else:
+            kept.append(word)
+    return kept, key.strip()
 
 
 # Log text -> what to do about it. First match wins; the patterns are the
@@ -942,20 +962,19 @@ class Controller:
         self.update_settings({"model": path})
         return {"ok": True}
 
-    def delete_model(self, folder: str) -> dict[str, object]:
+    def delete_model(self, path: str) -> dict[str, object]:
         with self.lock:
-            if self.engine is not None and self.settings.model.startswith(folder):
+            if self.engine is not None and self.settings.model == path:
                 return {"ok": False, "error": "Stop the model before deleting it."}
         try:
-            models.delete_model(self.models_dir(), folder)
+            models.delete_model(self.models_dir(), path)
         except (OSError, ValueError) as error:
             return {"ok": False, "error": str(error)}
         self._library = (0.0, [])
         with self.lock:
-            if self.settings.model.startswith(folder):
+            if self.settings.model == path:
                 self.settings.model = ""
-            self.settings.recent_models = [m for m in self.settings.recent_models
-                                           if not m.startswith(folder)]
+            self.settings.recent_models = [m for m in self.settings.recent_models if m != path]
             save_settings(self.settings, self.settings_path)
         return {"ok": True}
 
@@ -1102,17 +1121,18 @@ class Controller:
                 self.log(f"Port {wanted} is busy; using {port} instead.", "note")
             remember_model(self.settings, check.path)
             save_settings(self.settings, self.settings_path)
-            arguments = serve_arguments(self.settings, check, port)
-            self.api_key = str(values.get("api_key") or "").strip()
+            arguments, self.api_key = take_api_key(serve_arguments(self.settings, check, port))
             self.requests = []
-            secret = self.api_key
-            shown = " ".join("****" if secret and a == secret else shlex.quote(a)
-                             for a in arguments)
+            shown = " ".join(shlex.quote(a) for a in arguments)
             self.log("", "")
             self.log(f"$ flyweight {shown}", "note")
             env = gpu_setup.engine_environment()
             if self.frame_origin:
                 env["FLYWEIGHT_UI_FRAME_ANCESTOR"] = self.frame_origin
+            # An empty value also overrides one inherited from this process.
+            env["FLYWEIGHT_API_KEY"] = self.api_key
+            instance = secrets.token_hex(16)
+            env["FLYWEIGHT_INSTANCE_ID"] = instance
             self.engine_log = []
             try:
                 self.engine = Engine(arguments, self, env=env)
@@ -1126,13 +1146,13 @@ class Controller:
             self.started_at = time.time()
             self.ready_at = 0.0
             engine = self.engine
-        threading.Thread(target=self._wait_ready, args=(engine, port), daemon=True).start()
+        threading.Thread(target=self._wait_ready, args=(engine, port, instance), daemon=True).start()
         return {"ok": True}
 
-    def _wait_ready(self, engine: Engine, port: int) -> None:
+    def _wait_ready(self, engine: Engine, port: int, instance: str) -> None:
         deadline = time.monotonic() + READY_TIMEOUT_SECONDS
         while engine.running() and time.monotonic() < deadline:
-            if server_answers(port):
+            if server_answers(port, instance):
                 with self.lock:
                     if self.engine is engine:
                         engine.was_ready = True
@@ -1266,6 +1286,7 @@ class Controller:
                 positional: dict[str, str] | None = None) -> dict[str, object]:
         if command not in engine_options.COMMANDS + ("inspect",) or command == "serve":
             return {"ok": False, "error": f"unknown command {command}"}
+        env = gpu_setup.engine_environment()
         try:
             if command == "transcript-audit":
                 argv = engine_options.build_argv(command, values, _schema(command), positional)
@@ -1281,10 +1302,11 @@ class Controller:
                     if self.engine is not None:
                         self.log("Stopping the model so the settings search has the GPU.", "note")
                         self.stop(wait=True)
-                argv = command_arguments(command, values, check)
+                argv, key = take_api_key(command_arguments(command, values, check))
+                env["FLYWEIGHT_API_KEY"] = key
                 title = ("Settings search" if command == "tune" else command.capitalize()) + \
                     f" · {Path(check.path).name}"
-            job = self.jobs.run(command, argv, title, gpu_setup.engine_environment())
+            job = self.jobs.run(command, argv, title, env)
         except (ValueError, RuntimeError, OSError) as error:
             return {"ok": False, "error": str(error)}
         self.log(f"$ flyweight {' '.join(shlex.quote(a) for a in argv)}", "note")
@@ -1671,7 +1693,7 @@ def make_server(controller: Controller, token: str, picker=None, port: int = 0):
             if verb == "use":
                 return controller.use_model(str(body.get("path", "")))
             if verb == "delete":
-                return controller.delete_model(str(body.get("folder", "")))
+                return controller.delete_model(str(body.get("path", "")))
             if verb == "reveal":
                 target = str(body.get("path") or "")
                 if not target:  # the downloads folder itself, created on first use
@@ -1879,7 +1901,6 @@ def _open_app_window(url: str) -> bool:  # pragma: no cover - needs a display
 def run_window(mode: str | None = None) -> int:  # pragma: no cover - needs a display
     """Serve the page and show it: pywebview, else a browser app window,
     else an ordinary browser tab kept alive by the page's polling."""
-    import secrets
 
     mode = mode or os.environ.get("FLYWEIGHT_DESKTOP_WINDOW", "")
     controller = Controller()

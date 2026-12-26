@@ -157,6 +157,36 @@ class PortTests(unittest.TestCase):
             self.assertTrue(desktop.port_is_free(chosen))
 
 
+    def test_only_the_engine_that_was_started_counts_as_ready(self) -> None:
+        import threading
+
+        from flyweight.server import FlyweightHTTPServer, InferenceService, create_handler
+        from tests.test_server import StubGenerator
+
+        server = FlyweightHTTPServer(("127.0.0.1", 0), create_handler(
+            InferenceService("m", StubGenerator(), api_key="k")))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            self.assertFalse(desktop.server_answers(server.server_port, "mine"))
+            with patch.dict(os.environ, {"FLYWEIGHT_INSTANCE_ID": "mine"}):
+                self.assertTrue(desktop.server_answers(server.server_port, "mine"))
+                self.assertFalse(desktop.server_answers(server.server_port, "other"))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_the_key_leaves_the_command_line(self) -> None:
+        with patch.dict(os.environ):
+            os.environ.pop("FLYWEIGHT_API_KEY", None)
+            for given, kept, key in ((["serve", "m"], ["serve", "m"], ""),
+                                     (["a", "--api-key", "k", "b"], ["a", "b"], "k"),
+                                     (["a", "--api-key=k"], ["a"], "k")):
+                self.assertEqual(desktop.take_api_key(given), (kept, key))
+            os.environ["FLYWEIGHT_API_KEY"] = "from-env"
+            self.assertEqual(desktop.take_api_key(["a"]), (["a"], "from-env"))
+            self.assertEqual(desktop.take_api_key(["--api-key", "k"]), ([], "k"))
+
+
 class SettingsTests(unittest.TestCase):
     def test_round_trip_and_a_damaged_file_falls_back_to_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -516,13 +546,15 @@ class LocalApiTests(unittest.TestCase):
         self.controller.update_settings({"model": str(self.model), "backend": "cpu"})
         self.controller.frame_origin = "http://127.0.0.1:1234"
         with patch.object(desktop, "Engine") as engine, \
-                patch.object(desktop.Controller, "_wait_ready"):
+                patch.object(desktop.Controller, "_wait_ready") as waited:
             _, result = self.call("/api/start", {})
         self.assertTrue(result["ok"])  # type: ignore[index]
         arguments = engine.call_args.args[0]
         self.assertEqual(arguments[:2], ["serve", str(self.model)])
-        self.assertEqual(engine.call_args.kwargs["env"],
-                         {"FLYWEIGHT_UI_FRAME_ANCESTOR": "http://127.0.0.1:1234"})
+        env = engine.call_args.kwargs["env"]
+        self.assertEqual(env["FLYWEIGHT_UI_FRAME_ANCESTOR"], "http://127.0.0.1:1234")
+        self.assertEqual(env["FLYWEIGHT_API_KEY"], "")
+        self.assertEqual(waited.call_args.args[2], env["FLYWEIGHT_INSTANCE_ID"])
         self.assertEqual(self.controller.status, "loading")
         self.assertEqual(self.controller.settings.recent_models, [str(self.model)])
         engine.return_value.stopping = False

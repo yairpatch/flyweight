@@ -4,6 +4,7 @@ import ast
 import contextlib
 import dataclasses
 import hmac
+import ipaddress
 import json
 import os
 import queue
@@ -99,6 +100,10 @@ class Tokenizer(Protocol):
 # 16 MiB still rejected chats carrying a handful of base64 screenshots. The
 # body is read into memory, so the bound stays finite.
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
+# What `previous_response_id` can still reach: the newest responses, by count
+# and by the memory their conversations hold.
+MAX_STORED_RESPONSES = 128
+MAX_STORED_RESPONSE_BYTES = 256 * 1024 * 1024
 UI_DIRECTORY = Path(__file__).with_name("ui")
 # The UI is a Vite build (see web/): index.html plus hashed files under
 # assets/. Only these extensions are served, so a stray file in the package
@@ -917,6 +922,11 @@ def _metrics_payload(metrics: _Metrics) -> dict[str, Any]:
 class InferenceService:
     """Protocol adapter for a persistent native model generator."""
 
+    # Which http(s) URLs an image part may name for the server to fetch:
+    # "public" addresses, any ("allow") or none ("deny"). Data URLs are always
+    # accepted. On the class, so that every engine's service has it.
+    image_urls: str = "public"
+
     def __init__(
         self,
         model_name: str,
@@ -925,7 +935,7 @@ class InferenceService:
         max_new_tokens: int = 64,
         context_window: int = 4096,
         api_key: str | None = None,
-        cors_origin: str = "*",
+        cors_origin: str | None = None,
         strict_model: bool = False,
         max_concurrent_requests: int = 64,
         request_timeout_seconds: float = 30.0,
@@ -995,9 +1005,6 @@ class InferenceService:
         # Pinning cannot follow a counter the client INSERTS or moves between
         # requests, only one it rewrites in place.
         self.strip_total_tokens = False
-        # Whether an image part may name an http(s) URL for the server to
-        # fetch; data URLs are always accepted.
-        self.allow_remote_images = True
         accepted_efforts = (EFFORT_OFF, *REASONING_EFFORTS)
         if reasoning_effort is not None and reasoning_effort not in accepted_efforts:
             raise ValueError(
@@ -1056,6 +1063,7 @@ class InferenceService:
         self._request_count_lock = threading.Lock()
         self._active_requests = 0
         self._response_lock = threading.Lock()
+        self._response_sizes: dict[str, int] = {}
         self._response_records: OrderedDict[
             str, tuple[dict[str, Any], list[dict[str, str]]]
         ] = OrderedDict()
@@ -2116,7 +2124,7 @@ class InferenceService:
     def count_response_input(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         messages = _response_messages(
             payload,
-            allow_remote_images=self.allow_remote_images,
+            remote_images=self.image_urls,
             architecture=getattr(self.generator.tokenizer, "architecture", None),
         )
         tools = _response_tools(payload)
@@ -2140,7 +2148,7 @@ class InferenceService:
             architecture=getattr(self.generator.tokenizer, "architecture", None),
             freeze_total_tokens=self.freeze_total_tokens,
             strip_total_tokens=self.strip_total_tokens,
-            allow_remote_images=self.allow_remote_images,
+            remote_images=self.image_urls,
         )
         enable_thinking, reasoning_effort = self._reasoning_request(options)
         tokens = self.generator.tokenizer.encode_messages(
@@ -2536,7 +2544,7 @@ class InferenceService:
             architecture=getattr(self.generator.tokenizer, "architecture", None),
             freeze_total_tokens=self.freeze_total_tokens,
             strip_total_tokens=self.strip_total_tokens,
-            allow_remote_images=self.allow_remote_images,
+            remote_images=self.image_urls,
         )
         tools = tuple(_selected_tools(options)) if tools_enabled else ()
         request = self._prepare_generation(
@@ -2815,6 +2823,7 @@ class InferenceService:
 
     def delete_response(self, response_id: str) -> dict[str, Any]:
         with self._response_lock:
+            self._response_sizes.pop(response_id, None)
             if self._response_records.pop(response_id, None) is None:
                 raise APIError(
                     404, f"response '{response_id}' was not found", "not_found_error"
@@ -2826,7 +2835,7 @@ class InferenceService:
     ) -> list[dict[str, str]]:
         current = _response_messages(
             payload,
-            allow_remote_images=self.allow_remote_images,
+            remote_images=self.image_urls,
             architecture=getattr(self.generator.tokenizer, "architecture", None),
         )
         previous_id = payload.get("previous_response_id")
@@ -2882,8 +2891,13 @@ class InferenceService:
         with self._response_lock:
             self._response_records[response["id"]] = (response, history)
             self._response_records.move_to_end(response["id"])
-            while len(self._response_records) > 128:
-                self._response_records.popitem(last=False)
+            self._response_sizes[response["id"]] = _held_bytes((response, history))
+            while len(self._response_records) > 1 and (
+                len(self._response_records) > MAX_STORED_RESPONSES
+                or sum(self._response_sizes.values()) > MAX_STORED_RESPONSE_BYTES
+            ):
+                oldest, _ = self._response_records.popitem(last=False)
+                self._response_sizes.pop(oldest, None)
 
     def _prepare_text(self, payload: Mapping[str, Any]) -> _TextRequest:
         self._validate_model(payload.get("model"))
@@ -2915,7 +2929,7 @@ class InferenceService:
     def _prepare_chat(self, payload: Mapping[str, Any]) -> _GenerationRequest:
         messages, tools_enabled = _chat_messages(
             payload, architecture=getattr(self.generator.tokenizer, "architecture", None),
-            allow_remote_images=self.allow_remote_images,
+            remote_images=self.image_urls,
         )
         tools = tuple(_selected_tools(payload)) if tools_enabled else ()
         request = self._prepare_generation(
@@ -3441,9 +3455,96 @@ class InferenceService:
 _PEER_GONE = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
 
 
+# Desktop shells and editor webviews. A web page cannot claim one of these as
+# its origin, unlike "null", which any sandboxed frame has.
+_APP_ORIGIN_SCHEMES = frozenset(("app", "tauri", "vscode-webview", "vscode-file"))
+
+# Names no public DNS server answers for, so a page on the internet cannot
+# point one at this machine.
+_PRIVATE_NAME_SUFFIXES = (".localhost", ".local", ".internal")
+
+
+def _header_host(value: str) -> str:
+    """The name in a Host header or an origin's authority, without the port."""
+    try:
+        return (urlsplit(f"//{value.strip()}").hostname or "").rstrip(".").lower()
+    except ValueError:
+        return ""
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host.partition("%")[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _origin_allowed(origin: str, host_header: str, configured: str | None) -> bool:
+    """Whether a page served from `origin` may use this server.
+
+    Without --cors-origin that is the server's own UI, pages on this computer
+    and desktop apps; the flag adds one origin, or every origin with "*".
+    """
+    if configured == "*":
+        return True
+    if configured and origin.lower() == configured.rstrip("/").lower():
+        return True
+    try:
+        parts = urlsplit(origin)
+        host = (parts.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if parts.scheme in _APP_ORIGIN_SCHEMES:
+        return True
+    if parts.scheme not in ("http", "https") or not host:
+        return False
+    return _is_loopback(host) or parts.netloc.lower() == host_header.strip().lower()
+
+
+def _host_allowed(host_header: str, bound: str, configured: str | None) -> bool:
+    """Whether a server on a loopback address should answer to this name.
+
+    A browser believes whatever address a site's DNS gives it, so a page can
+    reach a loopback server under the site's own name. Real callers name the
+    machine itself.
+    """
+    if configured == "*" or not host_header:
+        return True
+    host = _header_host(host_header)
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host.partition("%")[0])
+        return True
+    except ValueError:
+        pass
+    known = {"localhost", bound.lower(), socket.gethostname().lower()}
+    if configured:
+        known.add(_header_host(urlsplit(configured).netloc))
+    return host in known or host.endswith(_PRIVATE_NAME_SUFFIXES)
+
+
+def _held_bytes(value: Any) -> int:
+    """Roughly the memory a stored response keeps alive."""
+    if isinstance(value, str):
+        return 56 + len(value)
+    if isinstance(value, (bytes, bytearray)):
+        return 40 + len(value)
+    if isinstance(value, Mapping):
+        return 64 + sum(_held_bytes(key) + _held_bytes(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return 64 + sum(_held_bytes(item) for item in value)
+    data = getattr(value, "data", None)  # an ImageInput in the history
+    return 64 + (len(data) if isinstance(data, (bytes, bytearray)) else 0)
+
+
 class FlyweightHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows the option means something else: another program could then
+    # listen on the same port and take this server's requests.
+    allow_reuse_address = os.name != "nt"
     request_queue_size = 128
 
     def __init__(
@@ -3460,6 +3561,12 @@ class FlyweightHTTPServer(ThreadingHTTPServer):
         self._live_connections: set[socket.socket] = set()
         self._live_connections_lock = threading.Lock()
         super().__init__(server_address, request_handler, bind_and_activate)
+
+    def server_bind(self) -> None:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
 
     @staticmethod
     def _request_socket(
@@ -3753,15 +3860,32 @@ def create_handler(
 
         def setup(self) -> None:
             super().setup()
-            # Waiting for a request is not the same as servicing one; see
-            # parse_request, which switches to the shorter request timeout as
-            # soon as a request line arrives.
-            self.connection.settimeout(service.keepalive_timeout_seconds)
+            # A new connection has the request timeout to send its first
+            # request. Only one that has been served may then idle for the
+            # much longer keep-alive time (see handle_one_request): otherwise
+            # connections that never say anything could use up every slot.
+            self.connection.settimeout(service.request_timeout_seconds)
 
         def parse_request(self) -> bool:
+            self._fw_body_unread = False
             parsed = super().parse_request()
             self.connection.settimeout(service.request_timeout_seconds)
+            if parsed:
+                self._fw_body_unread = (
+                    "Transfer-Encoding" in self.headers
+                    or self.headers.get("Content-Length", "0").strip() != "0"
+                )
             return parsed
+
+        def end_headers(self) -> None:
+            # Answering without having read the body leaves it on the
+            # connection, where it would be taken for the next request.
+            if getattr(self, "_fw_body_unread", False) and not self.close_connection:
+                self.send_header("Connection", "close")
+            instance = os.environ.get("FLYWEIGHT_INSTANCE_ID")
+            if instance:
+                self.send_header("X-Flyweight-Instance", instance)
+            super().end_headers()
 
         def handle_one_request(self) -> None:
             try:
@@ -3782,7 +3906,40 @@ def create_handler(
             with contextlib.suppress(OSError):
                 self.connection.settimeout(service.keepalive_timeout_seconds)
 
+        def _check_origin(self) -> None:
+            """Refuse web pages this server was not opened to.
+
+            A browser sends requests to local addresses on behalf of any page
+            the user has open, so binding to loopback alone keeps nobody out.
+            Programs send no Origin and are not affected.
+            """
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host", "")
+            if origin is not None and not _origin_allowed(origin, host, service.cors_origin):
+                raise APIError(
+                    403,
+                    f"web pages from {origin} may not use this server; "
+                    f"--cors-origin {origin} allows them",
+                    error_type="permission_error",
+                )
+            bound = str(self.server.server_address[0])  # type: ignore[index]
+            if (
+                service.api_key is None and _is_loopback(bound)
+                and not _host_allowed(host, bound, service.cors_origin)
+            ):
+                name = _header_host(host) or host
+                raise APIError(
+                    403,
+                    f"this server does not answer to the name {name}; "
+                    f"--cors-origin http://{name} or an --api-key allows it",
+                    error_type="permission_error",
+                )
+
         def do_OPTIONS(self) -> None:
+            self._guarded(self._do_options)
+
+        def _do_options(self) -> None:
+            self._check_origin()
             self.send_response(204)
             self._send_cors_headers()
             self.send_header(
@@ -4042,12 +4199,15 @@ def create_handler(
                 self._log_summary(path)
 
         def _authenticate(self) -> None:
+            self._check_origin()
             if service.api_key is None:
                 return
-            authorization = self.headers.get("Authorization", "")
-            api_key = self.headers.get("x-api-key", "")
-            expected = service.api_key
-            valid_bearer = hmac.compare_digest(authorization, f"Bearer {expected}")
+            # Bytes, because compare_digest refuses text outside ASCII.
+            # http.server decodes headers as latin-1.
+            authorization = self.headers.get("Authorization", "").encode("latin-1", "replace")
+            api_key = self.headers.get("x-api-key", "").encode("latin-1", "replace")
+            expected = service.api_key.encode("utf-8")
+            valid_bearer = hmac.compare_digest(authorization, b"Bearer " + expected)
             valid_api_key = hmac.compare_digest(api_key, expected)
             if not (valid_bearer or valid_api_key):
                 raise APIError(
@@ -4197,14 +4357,19 @@ def create_handler(
         def _request_body_length(self) -> int:
             """The declared body length, rejected (with the connection closed)
             when it is malformed or over the limit."""
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError as error:
+            if "Transfer-Encoding" in self.headers:
                 self._abandon_request_body()
-                raise APIError(400, "invalid Content-Length header") from error
-            if length < 0:
+                raise APIError(
+                    411, "chunked request bodies are not supported; send a Content-Length"
+                )
+            declared = {
+                value.strip() for value in self.headers.get_all("Content-Length", ["0"])
+            }
+            text = declared.pop()
+            if declared or not (text.isascii() and text.isdigit() and len(text) < 19):
                 self._abandon_request_body()
                 raise APIError(400, "invalid Content-Length header")
+            length = int(text)
             if length > MAX_REQUEST_BYTES:
                 self._abandon_request_body()
                 raise APIError(
@@ -4213,6 +4378,14 @@ def create_handler(
                     f" the limit is {MAX_REQUEST_BYTES // 2**20} MiB)",
                 )
             return length
+
+        def _read_body(self, length: int) -> bytes:
+            data = self.rfile.read(length)
+            if len(data) < length:
+                self._abandon_request_body()
+                raise APIError(400, "the request body ended early")
+            self._fw_body_unread = False
+            return data
 
         def _read_multipart_images(self) -> Mapping[str, Any]:
             """OpenAI's images/edits form: `image` parts (one or more) become the
@@ -4226,7 +4399,7 @@ def create_handler(
             import email.policy
             header = f"Content-Type: {self.headers.get('Content-Type', '')}\r\nMIME-Version: 1.0\r\n\r\n"
             message = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
-                header.encode("ascii") + self.rfile.read(length))
+                header.encode("ascii", "replace") + self._read_body(length))
             if not message.is_multipart():
                 raise APIError(400, "images/edits expects a multipart/form-data body")
             payload: dict[str, Any] = {}
@@ -4268,7 +4441,7 @@ def create_handler(
             if length <= 0:
                 raise APIError(400, "request body must not be empty")
             try:
-                payload = json.loads(self.rfile.read(length))
+                payload = json.loads(self._read_body(length))
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
                 raise APIError(400, "request body must be valid JSON") from error
             if not isinstance(payload, dict):
@@ -4279,7 +4452,7 @@ def create_handler(
             """Consume an optional probe body before keeping the connection alive."""
             length = self._request_body_length()
             if length:
-                self.rfile.read(length)
+                self._read_body(length)
 
         def _send_sse(
             self,
@@ -4594,7 +4767,16 @@ def create_handler(
                 self.wfile.flush()
 
         def _send_cors_headers(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", service.cors_origin)
+            origin = self.headers.get("Origin")
+            allowed: str | None
+            if service.cors_origin == "*" or origin is None:
+                allowed = service.cors_origin
+            elif _origin_allowed(origin, self.headers.get("Host", ""), service.cors_origin):
+                allowed = origin
+            else:
+                allowed = None
+            if allowed is not None:
+                self.send_header("Access-Control-Allow-Origin", allowed)
             self.send_header("Vary", "Origin")
 
         def _send_error(self, error: APIError) -> None:
@@ -4759,7 +4941,7 @@ def _template_tool_calls(
 
 def _chat_messages(
     payload: Mapping[str, Any], *, architecture: str | None = None,
-    allow_remote_images: bool = True,
+    remote_images: str = "public",
 ) -> tuple[list[dict[str, Any]], bool]:
     value = payload.get("messages")
     if not isinstance(value, list) or not value:
@@ -4787,7 +4969,7 @@ def _chat_messages(
             # empty) tool_response block so the turn structure is preserved.
             # Image parts are kept: agents return screenshots this way.
             tool_content, tool_images = _content_with_images(
-                message.get("content"), index, allow_remote=allow_remote_images
+                message.get("content"), index, remote=remote_images
             )
             messages.append(
                 _tool_turn(
@@ -4801,7 +4983,7 @@ def _chat_messages(
         images: list[ImageInput] = []
         if role == "user":
             content, images = _content_with_images(
-                message.get("content"), index, allow_remote=allow_remote_images
+                message.get("content"), index, remote=remote_images
             )
         else:
             content = _optional_text_content(message.get("content"), index)
@@ -5047,7 +5229,7 @@ def _strip_total_tokens(value: Any) -> Any:
 def _anthropic_request(
     payload: Mapping[str, Any], *, architecture: str | None = None,
     freeze_total_tokens: bool = False, strip_total_tokens: bool = False,
-    allow_remote_images: bool = True,
+    remote_images: str = "public",
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     """Parse an Anthropic messages request straight into prompt messages.
 
@@ -5214,7 +5396,7 @@ def _anthropic_request(
             elif block_type == "image" and role == "user":
                 try:
                     images.append(image_from_anthropic_block(
-                        block, allow_remote=allow_remote_images))
+                        block, remote=remote_images))
                 except ImageError:
                     # Same degradation as any other unrenderable block.
                     text_parts.append(_unsupported_block_text(block_type))
@@ -5239,7 +5421,7 @@ def _anthropic_request(
                 # tower like one in user text rather than being dropped.
                 result_text, result_images = _anthropic_tool_result_content(
                     block.get("content"), f"messages[{index}].content",
-                    allow_remote=allow_remote_images,
+                    remote=remote_images,
                 )
                 tool_results.append(
                     _tool_turn(
@@ -5399,7 +5581,7 @@ def _anthropic_prompt_text(value: Any, parameter: str) -> str:
 
 
 def _anthropic_tool_result_content(
-    value: Any, parameter: str, *, allow_remote: bool
+    value: Any, parameter: str, *, remote: str
 ) -> tuple[str, list[ImageInput]]:
     """A tool_result's content as prompt text plus the images it carries.
 
@@ -5414,7 +5596,7 @@ def _anthropic_tool_result_content(
     for block in value:
         if isinstance(block, dict) and block.get("type") == "image":
             try:
-                images.append(image_from_anthropic_block(block, allow_remote=allow_remote))
+                images.append(image_from_anthropic_block(block, remote=remote))
             except ImageError as error:
                 parts.append(_omitted_image_text(error))
             else:
@@ -7291,7 +7473,7 @@ def _response_output(
 
 
 def _validate_response_input(
-    value: Any, *, allow_remote_images: bool = True,
+    value: Any, *, remote_images: str = "public",
     architecture: str | None = None,
 ) -> list[dict[str, Any]]:
     if not isinstance(value, list) or not value:
@@ -7314,7 +7496,7 @@ def _validate_response_input(
             if isinstance(output, list):
                 # The content-list form: input_text and input_image items.
                 output, output_images = _content_with_images(
-                    output, index, allow_remote=allow_remote_images,
+                    output, index, remote=remote_images,
                     parameter="input",
                 )
             elif not isinstance(output, str):
@@ -7353,7 +7535,7 @@ def _validate_response_input(
             raise APIError(400, f"input[{index}] is invalid", parameter="input")
         if role == "user":
             content, images = _content_with_images(
-                item.get("content"), index, allow_remote=allow_remote_images,
+                item.get("content"), index, remote=remote_images,
                 parameter="input",
             )
             if not content:
@@ -7371,7 +7553,7 @@ def _validate_response_input(
 
 
 def _response_messages(
-    payload: Mapping[str, Any], *, allow_remote_images: bool = True,
+    payload: Mapping[str, Any], *, remote_images: str = "public",
     architecture: str | None = None,
 ) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
@@ -7388,7 +7570,7 @@ def _response_messages(
     elif isinstance(input_value, list):
         messages.extend(_validate_response_input(
             input_value,
-            allow_remote_images=allow_remote_images,
+            remote_images=remote_images,
             architecture=architecture,
         ))
     else:
@@ -7433,7 +7615,7 @@ IMAGE_PART_TYPES = frozenset(("image_url", "input_image"))
 
 
 def _content_with_images(
-    value: Any, message_index: int, *, allow_remote: bool, parameter: str = "messages"
+    value: Any, message_index: int, *, remote: str, parameter: str = "messages"
 ) -> tuple[str, list[ImageInput]]:
     """A user turn's text with each image part replaced by the model's
     placeholder, plus the images in order of appearance.
@@ -7473,7 +7655,7 @@ def _content_with_images(
             # than a 400: it is in the client's history now and would come
             # back with every retry.
             try:
-                images.append(image_from_openai_part(part, allow_remote=allow_remote))
+                images.append(image_from_openai_part(part, remote=remote))
             except ImageError as error:
                 parts.append(_omitted_image_text(error))
             else:

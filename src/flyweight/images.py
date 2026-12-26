@@ -25,7 +25,9 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .server import APIError
 from .v2 import V2Diffusion, V2Error, V2Model
-from .vision import ImageError, expand_image_pads, fetch_image_url, image_token_offsets
+from .vision import (
+    ImageError, check_image_size, expand_image_pads, fetch_image_url, image_token_offsets,
+)
 
 # The Qwen3 chat template with add_generation_prompt=True and thinking left
 # enabled, which is how Z-Image's reference pipeline conditions the DiT.
@@ -291,8 +293,9 @@ class ImageGenerator:
             if not value.startswith(("data:", "http://", "https://")):
                 value = "data:image/*;base64," + value
             try:
-                data = fetch_image_url(value, allow_remote=False).data
+                data = fetch_image_url(value, remote="deny").data
                 with Image.open(io.BytesIO(data)) as opened:
+                    check_image_size(opened)
                     picture = opened.convert("RGBA")
             except ImageError as error:
                 raise APIError(400, str(error), parameter="images") from None

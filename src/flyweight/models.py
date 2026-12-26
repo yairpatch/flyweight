@@ -69,6 +69,7 @@ _NOT_CHAT = re.compile(r"(image|dit|vae|clip|mmproj)", re.IGNORECASE)
 # is an add-on for --mtp-model, not a model of its own.
 _DRAFT_ONLY = re.compile(r"^mtp-", re.IGNORECASE)
 _SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_REPO = re.compile(r"\w[\w.-]*(?:/\w[\w.-]*)?")
 _QUANT = re.compile(r"(?:^|[-_.])((?:UD-)?(?:IQ\d_[A-Z0-9]+|Q\d_K(?:_[SMLX]{1,2})?|Q\d_\d|"
                     r"Q\d_K_XL|BF16|F16|F32|MXFP4(?:_MOE)?|NVFP4))(?=[-_.]|$)", re.IGNORECASE)
 
@@ -230,13 +231,32 @@ class HubError(RuntimeError):
     pass
 
 
+class _KeepTokenAtHome(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but show the login token to the first host only.
+
+    Hugging Face sends downloads on to storage servers that need no token.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        following = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if following is not None:
+            before, after = (urllib.parse.urlsplit(u) for u in (req.full_url, newurl))
+            if (before.scheme, before.netloc) != (after.scheme, after.netloc):
+                following.remove_header("Authorization")
+        return following
+
+
+def _open(request: urllib.request.Request, timeout: float):  # type: ignore[no-untyped-def]
+    return urllib.request.build_opener(_KeepTokenAtHome).open(request, timeout=timeout)
+
+
 def _get_json(path: str, timeout: float = 20) -> object:
     request = urllib.request.Request(endpoint() + path, headers={"User-Agent": USER_AGENT})
     token = os.environ.get("HF_TOKEN")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open(request, timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         if error.code in (401, 403):
@@ -443,7 +463,30 @@ def resolve_entry(entry: dict[str, object], m: Machine) -> dict[str, object]:
 
 
 def repo_folder(models_dir: Path, repo: str) -> Path:
+    if not _REPO.fullmatch(repo):
+        raise ValueError(f"refusing the repository name {repo!r}")
     return models_dir / repo.replace("/", "__")
+
+
+def _safe_path(path: str) -> bool:
+    """Whether a file name from a repository stays inside its folder, by the
+    rules of Windows as well as this system's: a drive letter or a colon
+    leads elsewhere there."""
+    parts = re.split(r"[/\\]", path)
+    return all(part not in ("", ".", "..") for part in parts) and ":" not in path \
+        and "\0" not in path
+
+
+def _shards(gguf: Path) -> list[Path]:
+    """The files that make up a model, given its first one."""
+    split = _SPLIT.search(gguf.name)
+    if not split:
+        return [gguf]
+    stem, count = gguf.name[:split.start()], split.group(2)
+    return sorted(
+        other for other in gguf.parent.iterdir()
+        if (match := _SPLIT.search(other.name)) and match.group(2) == count
+        and other.name[:match.start()] == stem)
 
 
 def library(models_dir: Path) -> list[dict[str, object]]:
@@ -464,9 +507,8 @@ def library(models_dir: Path) -> list[dict[str, object]]:
             split = _SPLIT.search(gguf.name)
             if "mmproj" in name or (split and split.group(1) != "00001"):
                 continue
-            shards = sorted(gguf.parent.glob(_SPLIT.sub("", gguf.name) + "-*-of-*.gguf")) \
-                if split else [gguf]
             try:
+                shards = _shards(gguf)
                 size = sum(s.stat().st_size for s in shards)
                 modified = gguf.stat().st_mtime
             except OSError:
@@ -478,12 +520,43 @@ def library(models_dir: Path) -> list[dict[str, object]]:
     return found
 
 
-def delete_model(models_dir: Path, folder: str) -> None:
-    """Remove a downloaded model's folder -- only ever inside models_dir."""
-    target = Path(folder).resolve()
-    if target.parent != models_dir.resolve():
+def delete_model(models_dir: Path, path: str) -> None:
+    """Remove one downloaded model: its files, and nothing else in the folder.
+
+    A folder holds every quantization taken from a repository, and whatever
+    else its owner keeps there. The image projector the models share goes with
+    the last of them.
+    """
+    root = models_dir.resolve()
+    listed = next((m for m in library(models_dir) if m["path"] == path), None)
+    if listed is None or not Path(path).resolve().is_relative_to(root):
         raise ValueError("only models Flyweight downloaded can be deleted here")
-    shutil.rmtree(target)
+    folder = Path(str(listed["folder"]))
+    files = _shards(Path(path))
+    for file in files:
+        file.unlink()
+    left = [p for p in folder.rglob("*") if p.name.lower().endswith((".gguf", ".gguf.part"))]
+    if all("mmproj" in p.name.lower() for p in left):
+        for name in _downloaded_files(folder):
+            if "mmproj" in name.lower() and _safe_path(name):
+                (folder / name).unlink(missing_ok=True)
+        (folder / SIDECAR).unlink(missing_ok=True)
+    for parent in (files[0].parent, *files[0].parent.parents):
+        if parent.resolve() == root or not parent.resolve().is_relative_to(root):
+            break
+        try:
+            parent.rmdir()  # only ever succeeds on an empty folder
+        except OSError:
+            break
+
+
+def _downloaded_files(folder: Path) -> list[str]:
+    """What the last download into this folder fetched."""
+    try:
+        files = json.loads((folder / SIDECAR).read_text(encoding="utf-8")).get("files") or []
+        return [str(f["path"]) for f in files]
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return []
 
 
 def system_environment() -> dict[str, str]:
@@ -551,9 +624,11 @@ class Downloads:
 
     def add(self, repo: str, name: str, files: list[dict[str, object]]) -> Job:
         clean = []
+        folder = repo_folder(self.models_dir(), repo)
         for f in files:
             path = str(f.get("path", ""))
-            if not path or ".." in Path(path).parts or path.startswith(("/", "\\")):
+            if not _safe_path(path) or \
+                    not (folder / path).resolve().is_relative_to(folder.resolve()):
                 raise ValueError(f"refusing the file name {path!r}")
             clean.append({"path": path, "size": int(f.get("size") or 0),  # type: ignore[call-overload]
                           "sha256": str(f.get("sha256") or "")})
@@ -677,7 +752,7 @@ class Downloads:
             if token:
                 request.add_header("Authorization", f"Bearer {token}")
             try:
-                response = urllib.request.urlopen(request, timeout=60)
+                response = _open(request, 60)
             except urllib.error.HTTPError as error:
                 if error.code == 416 and size and have == size:
                     response = None

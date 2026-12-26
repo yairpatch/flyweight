@@ -340,7 +340,8 @@ class Deepseek4Engine:
     def _acquire(self, task: _Task) -> bool:
         """Give the task a slot, reusing one whose sequence its prompt extends."""
         with self._lock:
-            free = [slot for slot in self._pool if slot not in self._held()]
+            held = self._held()
+            free = [slot for slot in self._pool if id(slot) not in held]
         if not free:
             return False
         reusable = [slot for slot in free if slot.extends(task.prompt)]
@@ -630,7 +631,8 @@ class NativeDeepseek4InferenceService(InferenceService):
         cache_type_v: str = "f16",
         gpu_cache_mib: int = 0,
         api_key: str | None = None,
-        cors_origin: str = "*",
+        cors_origin: str | None = None,
+        image_urls: str = "public",
         strict_model: bool = False,
         max_concurrent_requests: int = 64,
         request_timeout_seconds: float = 30.0,
@@ -639,6 +641,7 @@ class NativeDeepseek4InferenceService(InferenceService):
         **unsupported: object,
     ):
         _reject_unsupported(unsupported)
+        self.image_urls = image_urls
         generation_defaults, generation_defaults_source = _generation_config_for_model(
             model_path
         )

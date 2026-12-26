@@ -26,6 +26,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from queue import Queue
 from unittest.mock import patch
 
 import numpy as np
@@ -33,6 +34,8 @@ import numpy as np
 from flyweight.deepseek4_server import (
     Deepseek4Engine,
     NativeDeepseek4InferenceService,
+    _Slot,
+    _Task,
     sample_token,
 )
 from flyweight.sampling import SamplingConfig
@@ -256,6 +259,21 @@ class EngineTests(unittest.TestCase):
             events = drain(queue)
             self.assertEqual(events[-1][0], "done")
             self.assertEqual(sum(1 for kind, _ in events if kind == "token"), 4)
+
+    def test_a_slot_in_use_is_not_given_out_again(self):
+        engine = Deepseek4Engine.__new__(Deepseek4Engine)
+        engine._lock = threading.Lock()
+        engine._pool = [_Slot(None), _Slot(None)]
+        engine._tasks, engine._serial = {}, 0
+        engine.hits = engine.misses = engine.reused_tokens = 0
+        taken = []
+        for number in range(3):
+            task = _Task(number, [1, 2], 4, (), SamplingConfig(), Queue())
+            engine._tasks[number] = task
+            with patch.object(_Slot, "reset", lambda slot: None):
+                taken.append(engine._acquire(task))
+        self.assertEqual(taken, [True, True, False])
+        self.assertIsNot(engine._tasks[0].slot, engine._tasks[1].slot)
 
     def test_one_slot_serves_both_requests_in_turn(self):
         engine = self.engine(slots=1)

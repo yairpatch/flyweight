@@ -630,9 +630,10 @@ def _add_runtime_options(
              "leaves the tower out)",
     )
     add(
-        placement, "--image-urls", choices=("allow", "deny"), default="allow",
-        help="whether image parts may name http(s) URLs for the server to "
-             "fetch; data: URLs are always accepted",
+        placement, "--image-urls", choices=("public", "allow", "deny"), default="public",
+        help="which http(s) URLs an image part may name for the server to "
+             "fetch: those on public addresses, any (your own network "
+             "included), or none; data: URLs are always accepted",
     )
     add(
         placement, "--image-model", type=Path, metavar="DIR",
@@ -916,13 +917,15 @@ checkpoint's generation_config.json says.\
              "(default: taken from the checkpoint)",
     )
     endpoint.add_argument(
-        "--api-key", default=os.environ.get("FLYWEIGHT_API_KEY"), metavar="KEY",
+        "--api-key", metavar="KEY",
         help="require this bearer token on every request; defaults to "
              "FLYWEIGHT_API_KEY, and no key means no authentication",
     )
     endpoint.add_argument(
-        "--cors-origin", default="*", metavar="ORIGIN",
-        help="value for Access-Control-Allow-Origin",
+        "--cors-origin", metavar="ORIGIN",
+        help="let web pages from this origin use the server, such as "
+             "https://app.example, or every page with '*'; without it, only "
+             "the built-in UI, pages on this computer and desktop apps",
     )
     endpoint.add_argument(
         "--strict-model", action="store_true",
@@ -1984,6 +1987,17 @@ def _architecture(model_path: Path, ple: Path | None = None) -> str | None:
         return None
 
 
+def _api_key(args: argparse.Namespace) -> str | None:
+    """--api-key, else FLYWEIGHT_API_KEY. An empty flag is refused, not read as
+    "no key": it is what `--api-key "$KEY"` gives when KEY was never set."""
+    key = getattr(args, "api_key", None)
+    if key is None:
+        return os.environ.get("FLYWEIGHT_API_KEY") or None
+    if not key.strip():
+        raise ValueError("--api-key is empty")
+    return key
+
+
 def _deepseek4_service(args: argparse.Namespace, command: str):
     """Build the DeepSeek-V4 service, refusing options it cannot honour.
 
@@ -2039,8 +2053,9 @@ def _deepseek4_service(args: argparse.Namespace, command: str):
         context_window=args.context_window,
         max_new_tokens=args.max_new_tokens,
         parallel_sequences=args.parallel_sequences,
-        api_key=getattr(args, "api_key", None),
-        cors_origin=getattr(args, "cors_origin", "*"),
+        api_key=_api_key(args),
+        cors_origin=getattr(args, "cors_origin", None),
+        image_urls=getattr(args, "image_urls", "public"),
         strict_model=getattr(args, "strict_model", False),
         max_concurrent_requests=getattr(args, "max_concurrent_requests", 64),
         request_timeout_seconds=getattr(args, "request_timeout_seconds", 30.0),
@@ -2065,7 +2080,7 @@ def _generate(args: argparse.Namespace) -> int:
             mmproj_path=getattr(args, "mmproj", None),
             ple_path=getattr(args, "ple", None),
             image_max_tokens=getattr(args, "image_max_tokens", 1024),
-            image_urls=getattr(args, "image_urls", "allow"),
+            image_urls=getattr(args, "image_urls", "public"),
             context_window=args.context_window,
             context_explicit=getattr(args, "context_explicit", False),
             max_new_tokens=args.max_new_tokens,
@@ -2146,7 +2161,7 @@ def _serve(args: argparse.Namespace) -> int:
         mmproj_path=getattr(args, "mmproj", None),
         ple_path=getattr(args, "ple", None),
         image_max_tokens=getattr(args, "image_max_tokens", 1024),
-        image_urls=getattr(args, "image_urls", "allow"),
+        image_urls=getattr(args, "image_urls", "public"),
         image_model_path=getattr(args, "image_model", None),
         image_transformer_path=getattr(args, "image_transformer", None),
         image_max_size=getattr(args, "image_max_size", 0),
@@ -2182,7 +2197,7 @@ def _serve(args: argparse.Namespace) -> int:
         expert_residency=args.expert_residency,
         dense_requant=args.dense_requant,
         gpu_layers=args.gpu_layers,
-        api_key=args.api_key,
+        api_key=_api_key(args),
         cors_origin=args.cors_origin,
         strict_model=args.strict_model,
         max_concurrent_requests=args.max_concurrent_requests,

@@ -15,9 +15,14 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import dataclasses
 import hashlib
+import http.client
 import io
+import ipaddress
+import socket
+import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from typing import Any, Mapping, Sequence
@@ -30,7 +35,13 @@ IMAGE_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
 IMAGE_PAD_TOKEN = "<|image_pad|>"
 
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
+# A small file can decode to a very large picture. This is 192 MiB of RGB.
+MAX_IMAGE_PIXELS = 64 * 1024 * 1024
 FETCH_TIMEOUT_SECONDS = 20.0
+
+# Which http(s) image URLs the server fetches: those on public addresses, any,
+# or none.
+IMAGE_URL_POLICIES = ("public", "allow", "deny")
 
 
 class ImageError(ValueError):
@@ -61,21 +72,118 @@ def _decode_data_url(url: str) -> bytes:
         raise ImageError(f"data URL is not valid base64: {error}") from None
 
 
-def fetch_image_url(url: str, *, allow_remote: bool) -> ImageInput:
-    """Bytes behind an ``image_url``: a data URL, or http(s) when allowed."""
+def _public_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address.partition("%")[0])
+    if isinstance(ip, ipaddress.IPv6Address):
+        # Forms that carry an IPv4 address, and lead to it.
+        inner = ip.ipv4_mapped or ip.sixtofour
+        if inner is None and ip in ipaddress.ip_network("64:ff9b::/96"):
+            inner = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if inner is not None:
+            return _public_address(str(inner))
+    return ip.is_global and not ip.is_multicast
+
+
+def _public_addresses(host: str, port: int) -> list[str]:
+    found = [str(info[4][0]) for info in
+             socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    if not found or not all(_public_address(address) for address in found):
+        raise ImageError(
+            f"image URLs on private addresses are not fetched ({host}); send the image "
+            "as a data URL, or start the server with --image-urls allow"
+        )
+    return found
+
+
+def _connect_public(address: tuple[str, int], timeout: Any = None,
+                    source_address: Any = None) -> socket.socket:
+    """``socket.create_connection`` to an address that was itself checked, so
+    a second DNS answer cannot replace the first."""
+    host, port = address
+    error: OSError | None = None
+    for candidate in _public_addresses(host, port):
+        try:
+            return socket.create_connection((candidate, port), timeout, source_address)
+        except OSError as failed:
+            error = failed
+    raise error if error is not None else OSError(f"cannot connect to {host}")
+
+
+class _PublicHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect_public
+
+
+class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect_public
+
+
+def _through_proxy(request: Any) -> bool:
+    """Whether a proxy makes the connection. Its own address is the
+    administrator's choice, so the target's is checked instead."""
+    if not (request.has_proxy() or getattr(request, "_tunnel_host", None)):
+        return False
+    target = urllib.parse.urlsplit(request.full_url)
+    # Behind a proxy, outside names may not resolve here at all.
+    with contextlib.suppress(socket.gaierror):
+        _public_addresses(target.hostname or "", target.port or 443)
+    return True
+
+
+class _PublicHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: Any) -> Any:
+        connection: Any = (http.client.HTTPConnection if _through_proxy(req)
+                           else _PublicHTTPConnection)
+        return self.do_open(connection, req)
+
+
+class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: Any) -> Any:
+        connection: Any = (http.client.HTTPSConnection if _through_proxy(req)
+                           else _PublicHTTPSConnection)
+        return self.do_open(connection, req)
+
+
+def _image_opener(policy: str) -> urllib.request.OpenerDirector:
+    # Redirects go back through the opener, so every hop is checked.
+    handlers: tuple[Any, ...] = (
+        () if policy == "allow" else (_PublicHTTPHandler, _PublicHTTPSHandler))
+    opener = urllib.request.build_opener(*handlers)
+    # build_opener also handles ftp:, which a redirect may name.
+    opener.handle_open.pop("ftp", None)  # type: ignore[attr-defined]
+    return opener
+
+
+def check_image_size(picture: Any) -> None:
+    """Refuse an opened picture that would take too much memory to decode."""
+    if picture.width * picture.height > MAX_IMAGE_PIXELS:
+        raise ImageError(
+            f"image is {picture.width}x{picture.height} pixels; the limit is "
+            f"{MAX_IMAGE_PIXELS // 10**6} megapixels"
+        )
+
+
+def fetch_image_url(url: str, *, remote: str) -> ImageInput:
+    """Bytes behind an ``image_url``: a data URL, or http(s) as `remote` (one of
+    ``IMAGE_URL_POLICIES``) allows."""
     if not isinstance(url, str) or not url:
         raise ImageError("image_url must be a non-empty string")
     if url.startswith("data:"):
         return ImageInput.of(_decode_data_url(url))
     if url.startswith(("http://", "https://")):
-        if not allow_remote:
+        if remote not in ("public", "allow"):
             raise ImageError(
                 "remote image URLs are disabled on this server; send the image as a data URL"
             )
         request = urllib.request.Request(url, headers={"User-Agent": "flyweight"})
         try:
-            with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_SECONDS) as response:
+            with _image_opener(remote).open(request, timeout=FETCH_TIMEOUT_SECONDS) as response:
                 data = response.read(MAX_IMAGE_BYTES + 1)
+        except ImageError:
+            raise
         except Exception as error:  # noqa: BLE001 - reported to the client
             raise ImageError(f"could not fetch image URL: {error}") from None
         if len(data) > MAX_IMAGE_BYTES:
@@ -84,16 +192,16 @@ def fetch_image_url(url: str, *, allow_remote: bool) -> ImageInput:
     raise ImageError("image_url must be a data: URL or an http(s) URL")
 
 
-def image_from_openai_part(part: Mapping[str, Any], *, allow_remote: bool) -> ImageInput:
+def image_from_openai_part(part: Mapping[str, Any], *, remote: str) -> ImageInput:
     """An OpenAI ``image_url`` part (or Responses ``input_image``)."""
     value = part.get("image_url")
     url = value.get("url") if isinstance(value, Mapping) else value
     if not isinstance(url, str):
         raise ImageError("image_url must name a URL")
-    return fetch_image_url(url, allow_remote=allow_remote)
+    return fetch_image_url(url, remote=remote)
 
 
-def image_from_anthropic_block(block: Mapping[str, Any], *, allow_remote: bool) -> ImageInput:
+def image_from_anthropic_block(block: Mapping[str, Any], *, remote: str) -> ImageInput:
     """An Anthropic ``image`` block: base64 source or URL source."""
     source = block.get("source")
     if not isinstance(source, Mapping):
@@ -111,7 +219,7 @@ def image_from_anthropic_block(block: Mapping[str, Any], *, allow_remote: bool) 
         url = source.get("url")
         if not isinstance(url, str):
             raise ImageError("image URL source must name a URL")
-        return fetch_image_url(url, allow_remote=allow_remote)
+        return fetch_image_url(url, remote=remote)
     raise ImageError(f"unsupported image source type {kind!r}")
 
 
@@ -167,7 +275,10 @@ class ImagePreprocessor:
             ) from None
         try:
             with Image.open(io.BytesIO(image.data)) as opened:
+                check_image_size(opened)
                 picture = opened.convert("RGB")
+        except ImageError:
+            raise
         except Exception:  # noqa: BLE001 - reported to the client
             raise ImageError(
                 "could not decode image: not a supported image format"
@@ -384,6 +495,7 @@ class Mistral5ImagePreprocessor:
             ) from None
         try:
             with Image.open(io.BytesIO(image.data)) as opened:
+                check_image_size(opened)
                 opened.load()
                 if opened.mode == "RGB":
                     picture = opened.copy()
@@ -393,6 +505,8 @@ class Mistral5ImagePreprocessor:
                     picture = Image.new("RGBA", rgba.size, "WHITE")
                     picture.paste(rgba, (0, 0), rgba)
                     picture = picture.convert("RGB")
+        except ImageError:
+            raise
         except Exception:  # noqa: BLE001 - reported to the client
             raise ImageError(
                 "could not decode image: not a supported image format"
