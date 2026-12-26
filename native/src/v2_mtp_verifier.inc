@@ -393,12 +393,18 @@ void qwen_forward_rows(
     // core runs over sub-spans of core_rows with sub-span-sized scratch, then
     // the expert phase and the combine run once over the whole chunk, so a
     // chunk larger than the core scratch still routes and streams its experts
-    // once. Replaces the two-half schedule for those chunks.
+    // once. Replaces the two-half schedule for those chunks. A chunk with a
+    // checkpoint inside it is cut there the same way, however short it is.
     const int core_rows=static_cast<int>(
         runtime.prefill_lend_active&&runtime.prefill_lend_wide
             ?runtime.wide_chunk_core_rows:runtime.prefill_core_rows);
-    const bool sub_spans=runtime.qwen4exp&&core_rows>0&&total_rows>core_rows&&
+    const bool sub_spans=runtime.qwen4exp&&core_rows>0&&
+        (total_rows>core_rows||!runtime.chunk_checkpoints.empty())&&
         expert_phase==flyweight::v2::ExpertExecutionPhase::prefill;
+    // The caller marks these checkpoints valid once the chunk is done, and
+    // only the sub-spans write them.
+    if(!runtime.chunk_checkpoints.empty()&&!sub_spans)
+        throw std::logic_error("native Qwen prompt checkpoint has no sub-span to end");
     const bool pipelined=pipeline_enabled&&pipeline_half>0&&experts>0&&
         expert_phase==flyweight::v2::ExpertExecutionPhase::prefill&&
         !expert_policy.is_streamed_gpu();

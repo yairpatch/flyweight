@@ -24444,9 +24444,11 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 // 1.49/1.23, 2000 2.08/1.33, 4050 3.24/1.51; as turns of one
                 // conversation, 1200 1.84/1.27, 2800 3.38/1.30. Decode then
                 // starts on a colder cache, ~0.4 ms a token slower over 300
-                // tokens, so 600 is a tie and 1200 the smallest size that won
-                // every pair. Wide sends every expert over the bus: a slow
-                // link (the same laptop has come up at 7 GB/s) keeps 8192.
+                // tokens, so 1200 is the smallest size that won every pair.
+                // (The hybrid's 600 was still cut at its checkpoints then; it
+                // takes 0.9 s now.) Wide sends every expert over the bus: a
+                // slow link (the same laptop has come up at 7 GB/s) keeps
+                // 8192.
                 constexpr float kWideEarlyLinkGbs=20.0f;
                 constexpr std::uint32_t kWideEarlyRows=1200;
                 if(!std::getenv("FLYWEIGHT_PREFILL_WIDE_MIN_ROWS")&&
@@ -35781,6 +35783,21 @@ static void qwen_prompt_checkpoints(FlyweightV2QwenRuntime* runtime,
     }
 }
 
+// Whether a chunk of `rows` takes its checkpoints inside itself. The forward
+// can end a core sub-span at any row, but only in a workspace laid out for
+// sub-spans, and under the lend a chunk of base_rows_capacity rows or fewer
+// runs in the small base workspace, which is not.
+static bool qwen_checkpoints_inside_chunk(
+        const FlyweightV2QwenRuntime& runtime, std::uint64_t rows) {
+    static const bool enabled=[]{
+        const char*setting=std::getenv("FLYWEIGHT_CHUNK_CHECKPOINTS");
+        return !setting||setting[0]!='0';
+    }();
+    return enabled&&runtime.qwen4exp&&runtime.prefill_core_rows>0&&
+        (rows>runtime.prefill_core_rows||!runtime.prefill_lend||
+         rows>runtime.base_rows_capacity);
+}
+
 // One bounded prefill unit: a single rows-chunk (clamped to the next checkpoint
 // target) while enough prompt remains, then the single-token tail (bounded per
 // unit so a unit's latency stays small even when chunking is disabled). Sets
@@ -35818,17 +35835,12 @@ static int qwen_prefill_unit(FlyweightV2QwenRuntime* runtime, const uint32_t* pr
         // 14.7K-token prompt cut in four at its checkpoints sent 112 GB of
         // them against 25 GB as one chunk. FLYWEIGHT_CHUNK_CHECKPOINTS=0
         // restores the cut.
-        static const bool chunk_checkpoints_enabled=[]{
-            const char*setting=std::getenv("FLYWEIGHT_CHUNK_CHECKPOINTS");
-            return !setting||setting[0]!='0';
-        }();
         struct ChunkCheckpointScope{
             FlyweightV2QwenRuntime&runtime;
             ~ChunkCheckpointScope(){runtime.chunk_checkpoints.clear();}
         } chunk_checkpoint_scope{*runtime};
         runtime->chunk_checkpoints.clear();
-        const bool inside_chunk=chunk_checkpoints_enabled&&runtime->qwen4exp&&
-            runtime->prefill_core_rows>0&&rows>runtime->prefill_core_rows;
+        const bool inside_chunk=qwen_checkpoints_inside_chunk(*runtime,rows);
         for(std::size_t next=plan.next_target;next<plan.targets.size();++next){
             const uint64_t target=plan.targets[next];
             if(target<=index||target-index>=rows)break;
