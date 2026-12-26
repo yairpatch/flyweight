@@ -23111,7 +23111,12 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             // 17% slower than doing nothing -- it is bandwidth-bound at
             // 89 ms/token where the codebook path was compute-bound at 60.
             // Q2_K is 1.02x, Q3_K 1.34x, and both have AVX-512 row kernels.
-            std::uint32_t q8_format=11;  // Q3_K
+            // Never by default on the CPU backend. There is no VRAM shortage to
+            // answer there, but a machine without a GPU probes as 0 bytes free, so
+            // every block counted as spilled and an F32 or NVFP4 model was silently
+            // cut to 3 bits -- while the same command on a machine with a GPU kept
+            // the weights it was given.
+            std::uint32_t q8_format=flyweight_backend_is_cpu()?0:11;  // Q3_K
             if(const char*env=std::getenv("FLYWEIGHT_HOST_FFN_FORMAT")){
                 if(std::strcmp(env,"q2_k")==0)q8_format=10;
                 else if(std::strcmp(env,"q3_k")==0)q8_format=11;

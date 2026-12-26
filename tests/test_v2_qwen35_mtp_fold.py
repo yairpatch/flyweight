@@ -42,7 +42,9 @@ class Qwen35MtpFoldTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._directory.cleanup()
 
-    def _generate(self, extra_env: dict[str, str]) -> tuple[list[int], dict]:
+    def _generate(
+        self, extra_env: dict[str, str], gpu_layers: int | None = None
+    ) -> tuple[list[int], dict]:
         # F32 keeps the two runs comparing the same arithmetic, and disabling
         # the adaptive gate makes every decode step a draft-and-verify round
         # instead of spending the whole short generation on calibration.
@@ -55,7 +57,7 @@ class Qwen35MtpFoldTest(unittest.TestCase):
             V2Model.select_backend("cpu")
             with V2Model(str(self.path)) as model:
                 with model.native_qwen_runtime(
-                    context_limit=256, mtp_drafts=4
+                    context_limit=256, mtp_drafts=4, gpu_layers=gpu_layers
                 ) as runtime:
                     runtime.prepare()
                     tokens: list[int] = []
@@ -69,6 +71,16 @@ class Qwen35MtpFoldTest(unittest.TestCase):
         self.assertGreater(int(replay_info["mtp_rejected_tokens"]), 0)
         self.assertGreater(int(fold_info["mtp_rejected_tokens"]), 0)
         self.assertEqual(folded, replayed)
+
+    def test_cpu_backend_keeps_the_stored_feed_forward(self) -> None:
+        # A machine without a GPU probes as 0 bytes of VRAM, which put every
+        # dense block on the host path and re-encoded it to Q3_K: different
+        # tokens from the same command on a machine that has a GPU. Both
+        # placements are forced here so the test does not depend on which of
+        # the two it runs on.
+        kept, _ = self._generate({}, gpu_layers=99)
+        spilled, _ = self._generate({}, gpu_layers=0)
+        self.assertEqual(spilled, kept)
 
     @unittest.skipIf(
         os.name == "nt",
