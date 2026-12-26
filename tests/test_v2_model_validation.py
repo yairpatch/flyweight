@@ -258,3 +258,32 @@ def test_a_checkpoint_directory_that_contradicts_itself_is_refused(
     )
     assert done.returncode == 0, done.stderr[-500:]
     assert message in done.stdout
+
+
+def test_the_halves_of_an_expert_may_have_different_types(tmp_path: Path) -> None:
+    import numpy as np
+
+    from flyweight import v2
+
+    source = tmp_path / "valid.gguf"
+    _build("raon", source)
+    edited = EditableGguf(source)
+    stacks = [t for t in edited.tensors.values() if t.name.endswith("ffn_up_exps.weight")]
+    assert stacks
+    for stack in stacks:
+        count = int(np.prod(stack.shape))
+        stack.data = np.frombuffer(stack.data, "<f4", count).astype("<f2").tobytes()
+        stack.type = 1
+
+    def logits(path: Path) -> list[np.ndarray]:
+        with v2.V2Model(path) as model:
+            runtime = v2.RaonRuntime(model, capacity=32)
+            try:
+                prompt = np.array(runtime.eval([5, 6, 7, 8, 9, 10, 11, 12]))
+                return [prompt, np.array(runtime.eval([13]))]
+            finally:
+                runtime.close()
+
+    expected = logits(source)
+    for got, want in zip(logits(edited.write(tmp_path / "mixed.gguf")), expected):
+        assert np.abs(got - want).max() < 1e-2 * np.abs(want).max()

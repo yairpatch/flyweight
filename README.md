@@ -325,19 +325,27 @@ MoE checkpoint above 32K context.
 ### Public deployment
 
 ~~~bash
-flyweight serve model.gguf --host 0.0.0.0 --api-key "$KEY" \
+FLYWEIGHT_API_KEY="$KEY" flyweight serve model.gguf --host 0.0.0.0 \
   --concurrency 8 --max-connections 64 --cors-origin https://app.example
 ~~~
 
-- `--api-key` (or `FLYWEIGHT_API_KEY`) requires `Authorization: Bearer` or
+- `FLYWEIGHT_API_KEY` (or `--api-key`, which other users of the machine can
+  see in the process list) requires `Authorization: Bearer` or
   `x-api-key` on every route except the UI's static files. No key means no
   authentication.
+- `--cors-origin` names the web page that may call the server from a browser.
+  Without it, that is the server's own UI and pages opened on the same
+  computer; any other page gets HTTP 403. `*` allows every page. Clients that
+  are not browsers are unaffected.
+- `--image-urls` sets which `http(s)` image URLs the server fetches for a
+  request: those on public addresses (`public`, the default), any, your own
+  network included (`allow`), or none (`deny`).
 - `--concurrency` (default 64) bounds requests admitted to inference; the
   rest get HTTP 429 with `Retry-After`. `--max-connections` (default 128)
   bounds HTTP threads, `--request-timeout-seconds` (default 30) the time a
   client may take to send its body.
 - `--strict-model` rejects requests naming a model other than `--model-name`.
-- Request bodies are capped at 16 MiB.
+- Request bodies are capped at 64 MiB.
 
 ### The server log
 
@@ -488,8 +496,9 @@ flyweight serve Qwen3.5-35B-A3B-Q6_K.gguf --mmproj mmproj-Qwen3.5-35B-A3B-BF16.g
 ~~~
 
 OpenAI `image_url`, Responses `input_image` and Anthropic `image` parts are
-accepted, as `data:` or `http(s)` URLs (`--image-urls deny` refuses the
-latter). Each image is resized to at most `--image-max-tokens` (default 1024,
+accepted, as `data:` or `http(s)` URLs (by default only those on public
+addresses; `--image-urls allow` adds your own network and `deny` refuses them
+all). Each image is resized to at most `--image-max-tokens` (default 1024,
 one token per 32x32 block), counted as prompt tokens, and never re-encoded
 when it sits inside a reused prefix. Without a tower an image part degrades
 to a visible `[image omitted]` note rather than failing the request.
