@@ -421,9 +421,13 @@ inline float row_dot(const std::uint8_t* row, std::uint32_t type,
 // silently mis-decoded, not rejected. The f16/bf16 rows (type 1/30) have
 // explicit branches added alongside this change; the rest mirror the dispatch
 // the entry points actually implement.
+// IQ types with an AVX-512 one-row dot of their own (qwen_iq_dot_avx512).
+inline bool simd_dot_iq512_type(std::uint32_t type) {
+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22;
+}
 inline bool simd_dot_avx512_type(std::uint32_t type) {
     return type == 1 || type == 8 || type == 10 || type == 11 || type == 12 ||
-           type == 13 || type == 14 || type == 17 || type == 30 || type == 40;
+           type == 13 || type == 14 || simd_dot_iq512_type(type) || type == 30 || type == 40;
 }
 inline bool simd_dot_avx2_type(std::uint32_t type) {
     return type == 1 || type == 8 || type == 10 || type == 11 || type == 12 ||
@@ -686,6 +690,8 @@ struct RowKernel {
     float operator()(const std::uint8_t* base, const float* input,
                      std::size_t inputs, std::size_t row) const {
 #ifndef FLYWEIGHT_BAILING_NO_SIMD
+        if (path == Path::Avx512 && simd_dot_iq512_type(type))
+            return qwen_iq_dot_avx512(base, type, input, static_cast<int>(inputs), row);
         if (path == Path::Avx512)
             return qwen_quant_dot_avx512(base, type, input,
                                          static_cast<int>(inputs), row);
@@ -1513,9 +1519,10 @@ inline void matmul(
         matvec(weights, input, inputs, outputs, output);
         return;
     }
-    const auto stride = row_bytes(weights.type, inputs);
     const auto* base = reinterpret_cast<const std::uint8_t*>(weights.data);
     const auto type = weights.type;
+    // What a single token's product uses, for the tokens left over below.
+    const auto kernel = row_kernel(type, inputs);
 
     enum class Path { Scalar, Avx2, Avx512 };
     [[maybe_unused]] Path path = Path::Scalar;
@@ -1540,7 +1547,6 @@ inline void matmul(
 #endif
     for (std::int64_t row = 0; row < static_cast<std::int64_t>(outputs); ++row) {
         const auto index = static_cast<std::size_t>(row);
-        const std::uint8_t* weight_row = base + index * stride;
         std::size_t token = 0;
 #ifndef FLYWEIGHT_BAILING_NO_SIMD
         // The register-blocked kernels decode a weight row ONCE and apply it to
@@ -1572,16 +1578,7 @@ inline void matmul(
 #endif
         for (; token < tokens; ++token) {
             const float* x = input + token * inputs;
-            float value;
-#ifndef FLYWEIGHT_BAILING_NO_SIMD
-            if (path == Path::Avx512)
-                value = qwen_quant_dot_avx512(base, type, x, static_cast<int>(inputs), index);
-            else if (path == Path::Avx2)
-                value = qwen_quant_dot_avx2(base, type, x, static_cast<int>(inputs), index);
-            else
-#endif
-                value = row_dot(weight_row, type, x, inputs);
-            output[token * outputs + index] = value;
+            output[token * outputs + index] = kernel(base, x, inputs, index);
         }
     }
 }

@@ -225,6 +225,133 @@ void iq2xs_dot_rows(
     }
 }
 
+// --- One-row dots for the IQ codebook types -----------------------------------
+//
+// 64 weights at a time: eight 8-byte grid patterns joined into one register,
+// one 64-bit mask for their signs, a scale per 16. The patterns are plain
+// loads, which beat a gather here and do not depend on its microcode. Four
+// sums keep the FMAs off one dependency chain, which is what bounds the AVX2
+// kernels. f32 throughout, as those are.
+
+inline __m512i iq_join_patterns(const std::uint64_t (&grid)[8]) {
+    const auto pair = [&](int at) {
+        return _mm_insert_epi64(_mm_cvtsi64_si128(static_cast<long long>(grid[at])),
+                                static_cast<long long>(grid[at + 1]), 1);
+    };
+    const __m256i low = _mm256_inserti128_si256(_mm256_castsi128_si256(pair(0)), pair(2), 1);
+    const __m256i high = _mm256_inserti128_si256(_mm256_castsi128_si256(pair(4)), pair(6), 1);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(low), high, 1);
+}
+
+// kIq2xxsSigns for eight selectors, one to a byte: the eighth sign is the
+// parity of the other seven.
+inline std::uint64_t iq_parity_signs(std::uint64_t selectors) {
+    std::uint64_t parity = selectors ^ (selectors >> 4);
+    parity ^= parity >> 2;
+    parity ^= parity >> 1;
+    return selectors | ((parity & 0x0101010101010101ull) << 7);
+}
+
+// The four 7-bit selectors at the bottom of a word, one to a byte.
+inline std::uint64_t iq_spread_selectors(std::uint32_t word) {
+    return (word & 0x7fu) | ((word & 0x3f80u) << 1) | ((word & 0x1fc000u) << 2) |
+           ((word & 0xfe00000u) << 3);
+}
+
+template <std::uint32_t kType>
+float iq_dot(const std::uint8_t* row, const float* input, int elements) {
+    constexpr std::uint32_t kBytes = kType == 16 ? kIq2xxsBlockBytes
+        : kType == 17 ? kIq2xsBlockBytes : kType == 18 ? kIq3xxsBlockBytes
+        : kType == 21 ? kIq3sBlockBytes : kIq2sBlockBytes;
+    __m512 sums[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(),
+                      _mm512_setzero_ps(), _mm512_setzero_ps()};
+    for (int block = 0; block < elements / 256; ++block, row += kBytes, input += 256) {
+        const float d = half_value(row);
+        for (int part = 0; part < 4; ++part) {
+            std::uint64_t grid[8], signs = 0;
+            float scales[4];
+            if constexpr (kType == 16) {
+                const auto* at = row + 2 + part * 16;
+                std::uint32_t first = 0, second = 0;
+                std::memcpy(&first, at + 4, 4);
+                std::memcpy(&second, at + 12, 4);
+                for (int k = 0; k < 4; ++k) {
+                    std::memcpy(&grid[k], kIq2xxsGrid[at[k]], 8);
+                    std::memcpy(&grid[k + 4], kIq2xxsGrid[at[k + 8]], 8);
+                }
+                signs = iq_parity_signs(iq_spread_selectors(first) |
+                                        (iq_spread_selectors(second) << 32));
+                scales[0] = scales[1] = (0.5f + static_cast<float>(first >> 28)) * 0.25f;
+                scales[2] = scales[3] = (0.5f + static_cast<float>(second >> 28)) * 0.25f;
+            } else if constexpr (kType == 18) {
+                const auto* at = row + 2 + part * 16;
+                std::uint32_t first = 0, second = 0;
+                std::memcpy(&first, row + 66 + part * 8, 4);
+                std::memcpy(&second, row + 70 + part * 8, 4);
+                for (int k = 0; k < 8; ++k)
+                    grid[k] = kIq3xxsGrid[at[2 * k]] |
+                              (static_cast<std::uint64_t>(kIq3xxsGrid[at[2 * k + 1]]) << 32);
+                signs = iq_parity_signs(iq_spread_selectors(first) |
+                                        (iq_spread_selectors(second) << 32));
+                scales[0] = scales[1] = (0.5f + static_cast<float>(first >> 28)) * 0.5f;
+                scales[2] = scales[3] = (0.5f + static_cast<float>(second >> 28)) * 0.5f;
+            } else if constexpr (kType == 21) {
+                const auto* at = row + 2 + part * 16;
+                std::uint16_t high = 0;
+                std::memcpy(&high, row + 66 + part * 2, 2);
+                std::memcpy(&signs, row + 74 + part * 8, 8);
+                const auto entry = [&](int k) {
+                    return static_cast<std::uint64_t>(kIq3sGrid[at[k] | (((high >> k) & 1u) << 8)]);
+                };
+                for (int k = 0; k < 8; ++k) grid[k] = entry(2 * k) | (entry(2 * k + 1) << 32);
+                const unsigned scale = row[106 + part];
+                scales[0] = scales[1] = static_cast<float>(1 + 2 * (scale & 15u));
+                scales[2] = scales[3] = static_cast<float>(1 + 2 * (scale >> 4));
+            } else {
+                const std::uint8_t* scale = nullptr;
+                if constexpr (kType == 17) {
+                    const auto* at = row + 2 + part * 16;
+                    std::uint64_t entries[2];
+                    std::memcpy(entries, at, 16);
+                    for (int k = 0; k < 8; ++k)
+                        grid[k] = kIq2xsGrid[(entries[k >> 2] >> (16 * (k & 3))) & 511u];
+                    const __m128i selectors = _mm_srli_epi16(
+                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(at)), 9);
+                    signs = iq_parity_signs(static_cast<std::uint64_t>(
+                        _mm_cvtsi128_si64(_mm_packus_epi16(selectors, selectors))));
+                    scale = row + 66 + part * 2;
+                } else {
+                    const auto* at = row + 2 + part * 8;
+                    std::uint16_t high = 0;
+                    std::memcpy(&high, row + 66 + part * 2, 2);
+                    std::memcpy(&signs, row + 34 + part * 8, 8);
+                    for (int k = 0; k < 8; ++k)
+                        grid[k] = kIq2sGrid[at[k] | (((high >> (2 * k)) & 3u) << 8)];
+                    scale = row + 74 + part * 2;
+                }
+                for (int k = 0; k < 4; ++k)
+                    scales[k] = (0.5f + static_cast<float>(
+                        (scale[k >> 1] >> (4 * (k & 1))) & 15)) * 0.25f;
+            }
+            const __m512i magnitudes = iq_join_patterns(grid);
+            const __m512i weights = _mm512_mask_sub_epi8(
+                magnitudes, signs, _mm512_setzero_si512(), magnitudes);
+            const auto accumulate = [&](int k, __m128i lane) {
+                const __m512 scaled = _mm512_mul_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lane)), _mm512_set1_ps(d * scales[k]));
+                sums[k] = _mm512_fmadd_ps(
+                    scaled, _mm512_loadu_ps(input + part * 64 + k * 16), sums[k]);
+            };
+            accumulate(0, _mm512_castsi512_si128(weights));
+            accumulate(1, _mm512_extracti32x4_epi32(weights, 1));
+            accumulate(2, _mm512_extracti32x4_epi32(weights, 2));
+            accumulate(3, _mm512_extracti32x4_epi32(weights, 3));
+        }
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(
+        _mm512_add_ps(sums[0], sums[1]), _mm512_add_ps(sums[2], sums[3])));
+}
+
 float iq2xs_dot(const std::uint8_t* row_data, const float* input, int elements) {
     const std::uint8_t* rows[1] = {row_data};
     float output = 0.0f;
@@ -1406,6 +1533,23 @@ void qwen_quant_dot_two_rows_avx512(
         // walked with Q8_0's stride.
         *first_output = 0.0f;
         *second_output = 0.0f;
+    }
+}
+
+float qwen_iq_dot_avx512(
+    const std::uint8_t* packed, std::uint32_t type, const float* input,
+    int elements, std::uint64_t row
+) {
+    const auto at = [&](std::uint32_t block_bytes) {
+        return packed + row * static_cast<std::uint64_t>(elements / 256) * block_bytes;
+    };
+    switch (type) {
+        case 16: return iq_dot<16>(at(kIq2xxsBlockBytes), input, elements);
+        case 17: return iq_dot<17>(at(kIq2xsBlockBytes), input, elements);
+        case 18: return iq_dot<18>(at(kIq3xxsBlockBytes), input, elements);
+        case 21: return iq_dot<21>(at(kIq3sBlockBytes), input, elements);
+        case 22: return iq_dot<22>(at(kIq2sBlockBytes), input, elements);
+        default: return 0.0f;   // see qwen_quant_dot_avx512
     }
 }
 

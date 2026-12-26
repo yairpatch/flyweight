@@ -82,6 +82,11 @@ void qwen_q4_0x8_q8_gemm_vnni512(
     float* const* outputs
 );
 
+// One row of IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S or IQ2_S (types 16, 17, 18, 21
+// and 22) against f32 activations; `elements` is a multiple of 256.
+float qwen_iq_dot_avx512(
+    const std::uint8_t* packed, std::uint32_t type, const float* input,
+    int elements, std::uint64_t row);
 float qwen_quant_dot_avx512(
     const std::uint8_t* packed,
     std::uint32_t type,
