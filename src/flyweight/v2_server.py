@@ -2942,7 +2942,9 @@ class BailingEngine:
                     if embedded is None:
                         self.runtime.eval_into(head, slot=slot)
                     else:
-                        self.runtime.eval_into(head, slot=slot, embedded=embedded)
+                        # Only Mistral 5 has a tower, so only it gets here.
+                        cast("Mistral5Runtime", self.runtime).eval_into(
+                            head, slot=slot, embedded=embedded)
                     self._slot_tokens[slot].extend(keys[cached : cached + len(head)])
                     if len(head) >= self._SNAPSHOT_PREFILL_THRESHOLD:
                         self._remember_live_sequence(slot)
@@ -2976,7 +2978,8 @@ class BailingEngine:
             if spots[-1] < start or spots[0] >= end:
                 continue
             pixels = np.frombuffer(picture.pixels, dtype="<f4")
-            encoded = self.runtime.encode_image(pixels, picture.height, picture.width)
+            encoded = cast("Mistral5Runtime", self.runtime).encode_image(
+                pixels, picture.height, picture.width)
             for row, spot in enumerate(spots):
                 if start <= spot < end:
                     positions.append(spot - start)
@@ -3079,7 +3082,7 @@ class Inkling2Generator(ChatGenerator):
         return self.engine.cache_stats()
 
 
-def _report_placement(runtime: V2QwenRuntime) -> None:
+def _report_placement(runtime: V2QwenRuntime | RaonRuntime) -> None:
     # A report, never a reason to fail a load that already succeeded.
     from .placement import format_placement
     try:

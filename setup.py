@@ -50,8 +50,9 @@ class CMakeBuildPy(build_py):
         # build_py may have copied a locally built library from the source
         # tree. Remove every platform variant before compiling so a reused
         # build directory can never produce a mixed-OS wheel.
-        for suffix in (".so", ".dylib", ".dll"):
-            candidate = output_dir / f"{native_build.LIBRARY_STEM}{suffix}"
+        for name in (*(f"{native_build.LIBRARY_STEM}{suffix}"
+                       for suffix in (".so", ".dylib", ".dll")), native_build.OPENMP_DLL):
+            candidate = output_dir / name
             if candidate.exists():
                 candidate.unlink()
         try:

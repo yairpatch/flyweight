@@ -1,0 +1,4 @@
+# The committed web builds: CI rebuilds them on Linux and compares bytes, so a
+# build made on Windows has to be stored with the same line endings.
+src/flyweight/ui/** text=auto eol=lf
+src/flyweight/desktop_ui/** text=auto eol=lf

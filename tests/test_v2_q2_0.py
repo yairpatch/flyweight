@@ -16,6 +16,10 @@ decode (row dot) alike.
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -75,6 +79,29 @@ def _generate(path: Path, **options) -> list[int]:
                 PROMPT, CONTINUATION,
                 lambda t: (out.append(t) or len(out) < CONTINUATION))
     return out
+
+
+def _generate_with_float_kernels(path: Path, *, gpu: bool = False) -> list[int]:
+    """The same generation with the int8 forms of IQ2_S and Q2_0 switched off.
+
+    Those round the activations to 8 bits, so by default they do not follow
+    another encoding of the same weights to the token. The switches are read
+    once per process, hence the subprocess."""
+    script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from flyweight.v2 import V2Model\n"
+        "from tests import test_v2_q2_0 as suite\n"
+        "V2Model.select_backend('cpu')\n"
+        "run = suite._generate_on_gpu if sys.argv[2] == 'gpu' else suite._generate\n"
+        "print(json.dumps(run(Path(sys.argv[1]))))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(path), "gpu" if gpu else "cpu"],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+        env=dict(os.environ, FLYWEIGHT_IQ2_Q8="0", FLYWEIGHT_IQ2_Q8_DECODE="0"))
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
 
 
 class Q20Tests(unittest.TestCase):
@@ -188,17 +215,24 @@ class Q20Tests(unittest.TestCase):
         with V2Model(str(self.iq2s_path)) as model:
             got = expert_matvec(model, name, 1, x, weights.shape[0])
         np.testing.assert_allclose(got, weights @ x, rtol=1e-4, atol=1e-4)
-        self.assertEqual(_generate(self.iq2s_path), _generate(self.iq2s_twin_path))
+        self.assertEqual(_generate_with_float_kernels(self.iq2s_path),
+                         _generate(self.iq2s_twin_path))
+        # The kernels that ship by default run too, and repeat themselves.
+        tokens = _generate(self.iq2s_path)
+        self.assertEqual(len(tokens), CONTINUATION)
+        self.assertEqual(tokens, _generate(self.iq2s_path))
 
     @unittest.skipUnless(_gpu_present(), "no CUDA device available")
     def test_q2_0_experts_on_the_gpu_match_the_cpu(self) -> None:
         # The grouped q20 family (decode) and q20_matmul_rows (streamed
         # prefill) against the CPU expert path on the same bytes.
-        self.assertEqual(_generate_on_gpu(self.experts_path), _generate(self.experts_path))
+        self.assertEqual(_generate_with_float_kernels(self.experts_path, gpu=True),
+                         _generate_with_float_kernels(self.experts_path))
 
     @unittest.skipUnless(_gpu_present(), "no CUDA device available")
     def test_iq2_s_experts_on_the_gpu_match_the_cpu(self) -> None:
-        self.assertEqual(_generate_on_gpu(self.iq2s_path), _generate(self.iq2s_path))
+        self.assertEqual(_generate_with_float_kernels(self.iq2s_path, gpu=True),
+                         _generate_with_float_kernels(self.iq2s_path))
 
     def test_an_iq4_nl_shared_expert_runs(self) -> None:
         # Dense IQ4_NL stays in its own type: the Q8 matvec covers a row that

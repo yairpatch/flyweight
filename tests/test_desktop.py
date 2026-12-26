@@ -119,7 +119,7 @@ class ServeArgumentTests(unittest.TestCase):
                     "parallel_sequences": 2, "verbose": True}
         for dest, value in expected.items():
             self.assertEqual(getattr(parsed, dest), value, dest)
-        self.assertEqual(str(parsed.mmproj), "/ckpt/mmproj.gguf")
+        self.assertEqual(Path(parsed.mmproj), Path("/ckpt/mmproj.gguf"))
 
     def test_safetensors_always_gets_a_quant_and_the_projector_can_be_declined(self) -> None:
         folder = desktop.ModelCheck(True, "safetensors", "/ckpt")

@@ -32,12 +32,13 @@ jobs:
       # manylinux_2_28 is AlmaLinux 8: its system GCC is 8, and the image ships
       # newer compilers as gcc-toolset packages. The runtime is C++20 and needs
       # 13 or newer, so take the highest toolset present rather than pinning a
-      # version the image may drop.
+      # version the image may drop. Not 15 yet: three contract tests fail under
+      # it (turboquant, bailing_kda, bailing_kernels).
       - name: Select a C++20 toolchain
         run: |
           set -euo pipefail
           toolset=""
-          for version in 15 14 13; do
+          for version in 14 13; do
             if [ -f "/opt/rh/gcc-toolset-${version}/enable" ]; then
               toolset="${version}"
               break
@@ -79,6 +80,7 @@ jobs:
           # nothing CUDA is vendored here -- which is the point.
           auditwheel repair dist/*.whl --plat manylinux_2_28_x86_64 -w wheelhouse
           ls -l wheelhouse
+          /opt/python/cp311-cp311/bin/python tools/check_wheel.py wheelhouse/*.whl
 
       - uses: actions/upload-artifact@v4
         with:
@@ -88,7 +90,8 @@ jobs:
 
   windows:
     name: Wheel (win_amd64)
-    runs-on: windows-latest
+    # Visual Studio 2022, as in CI; see the matrix there.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -98,6 +101,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip build cmake ninja
           python -m build --wheel
+      - name: Check the wheel
+        shell: bash
+        run: python tools/check_wheel.py dist/*.whl
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-win-amd64
@@ -138,9 +144,41 @@ jobs:
             exit 1
           fi
 
+  verify-windows:
+    name: Install the built wheel on a bare Windows
+    needs: [windows]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-win-amd64
+          path: wheelhouse
+      # The runner has Visual Studio on it, and with it every DLL a broken wheel
+      # would miss. Server Core has neither that nor the redistributable, which
+      # makes it the PC most people install on.
+      - name: Install and report
+        shell: pwsh
+        run: |
+          @'
+          $ErrorActionPreference = "Stop"
+          foreach ($name in "msvcp140.dll", "vcomp140.dll", "libomp140.x86_64.dll") {
+            if (Test-Path "C:\Windows\System32\$name") { throw "$name is installed; this proves nothing" }
+          }
+          python -m pip install --disable-pip-version-check (Get-Item C:\wheelhouse\*.whl).FullName
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          flyweight doctor
+          exit $LASTEXITCODE
+          '@ | Set-Content wheelhouse\verify.ps1
+          # Installed on the image, but not running.
+          Set-Service docker -StartupType Manual
+          Start-Service docker
+          docker run --rm -v "${PWD}\wheelhouse:C:\wheelhouse" python:3.13-windowsservercore-ltsc2022 `
+            powershell -NoProfile -ExecutionPolicy Bypass -File C:\wheelhouse\verify.ps1
+          exit $LASTEXITCODE
+
   github-release:
     name: GitHub release
-    needs: [verify]
+    needs: [verify, verify-windows]
     # Tags only, like publish. Independent of it on purpose: a PyPI-side
     # problem (trusted publisher not yet configured, name squatted) should
     # not also cost the release page and its wheels.
@@ -183,7 +221,7 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    needs: [verify]
+    needs: [verify, verify-windows]
     # Tags publish. A manual run stops at the artifacts above unless it was
     # started with `publish` ticked, which is deliberately not the default:
     # PyPI refuses a second upload of a version, so a stray run costs a bump.

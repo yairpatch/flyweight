@@ -43,7 +43,7 @@ the extra targets rather than compiling the runtime a second time.
 
 ## Running the tests
 
-CI runs exactly this, on `ubuntu-latest` and `windows-latest` against Python
+CI runs exactly this, on Ubuntu 24.04 and Windows Server 2022 against Python
 3.11 and 3.13. Run it locally before opening a PR:
 
 ```bash
@@ -101,7 +101,7 @@ environment variable defaulting to the old behaviour, and say so in the PR.
 ## Pull requests
 
 `main` is protected: it takes no direct pushes, and every change lands through
-a pull request with the four CI jobs green and one approving review.
+a pull request with the CI jobs green and one approving review.
 
 A few things specific to this repo:
 
