@@ -8,6 +8,42 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#if defined(FLYWEIGHT_FIBER_SWITCH)
+// Leaves the running stack in *save and continues on `next`. Only what the
+// System V ABI asks a callee to preserve is kept, on the stack being left; to
+// the compiler this is an ordinary call. The floating-point control words are
+// not switched: all fibers of a block share their thread's, and no kernel
+// changes them.
+extern "C" void flyweight_fiber_switch(void** save, void* next);
+
+asm(R"(
+    .pushsection .text
+    .p2align 4
+    .globl flyweight_fiber_switch
+    .hidden flyweight_fiber_switch
+    .type flyweight_fiber_switch, @function
+flyweight_fiber_switch:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, (%rdi)
+    movq %rsi, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    popq %rcx
+    jmpq *%rcx
+    .size flyweight_fiber_switch, .-flyweight_fiber_switch
+    .popsection
+)");
+#endif
+
 namespace flyweight::cpu {
 
 thread_local Dim3 t_thread_index{};
@@ -114,6 +150,17 @@ void BlockScheduler::run(unsigned int threads, unsigned int shared_bytes,
         }
 #else
         if (fiber.stack.size() != kFiberStackBytes) fiber.stack.resize(kFiberStackBytes);
+#if defined(FLYWEIGHT_FIBER_SWITCH)
+        // What flyweight_fiber_switch pops: six registers, then the address it
+        // jumps to. The slot above stands in for the trampoline's return
+        // address, which leaves the stack aligned as at any function entry.
+        const auto top = (reinterpret_cast<std::uintptr_t>(fiber.stack.data()) +
+                          fiber.stack.size()) & ~std::uintptr_t{15};
+        auto* const frame = reinterpret_cast<std::uintptr_t*>(top) - 8;
+        std::fill_n(frame, 8, std::uintptr_t{0});
+        frame[6] = reinterpret_cast<std::uintptr_t>(&fiber_trampoline);
+        fiber.stack_pointer = frame;
+#else
         if (getcontext(&fiber.context) != 0)
             throw std::runtime_error("cannot capture fiber context");
         fiber.context.uc_stack.ss_sp = fiber.stack.data();
@@ -122,12 +169,9 @@ void BlockScheduler::run(unsigned int threads, unsigned int shared_bytes,
         makecontext(&fiber.context,
                     reinterpret_cast<void (*)()>(&fiber_trampoline), 0);
 #endif
-        current_ = thread;
-#if defined(_WIN32)
-        SwitchToFiber(fiber.handle);
-#else
-        swapcontext(&scheduler_context_, &fiber.context);
 #endif
+        current_ = thread;
+        resume(fiber);
     }
 
     // Every fiber has now either finished or parked on a barrier. Resume the
@@ -141,11 +185,7 @@ void BlockScheduler::run(unsigned int threads, unsigned int shared_bytes,
             fiber.waiting = Waiting::none;
             current_ = thread;
             resumed = true;
-#if defined(_WIN32)
-            SwitchToFiber(fiber.handle);
-#else
-            swapcontext(&scheduler_context_, &fiber.context);
-#endif
+            resume(fiber);
         }
         if (!resumed) {
             // Live fibers with nothing releasable means the kernel's barriers
@@ -168,17 +208,36 @@ void BlockScheduler::prepare_direct(unsigned int threads,
     t_scheduler = this;
 }
 
+// From run() into a fiber, until that fiber suspends or ends.
+void BlockScheduler::resume(Fiber& fiber) {
+#if defined(_WIN32)
+    SwitchToFiber(fiber.handle);
+#elif defined(FLYWEIGHT_FIBER_SWITCH)
+    flyweight_fiber_switch(&scheduler_stack_pointer_, fiber.stack_pointer);
+#else
+    swapcontext(&scheduler_context_, &fiber.context);
+#endif
+}
+
+// From the running fiber back into run().
+void BlockScheduler::suspend(Fiber& fiber) {
+#if defined(_WIN32)
+    (void)fiber;
+    SwitchToFiber(scheduler_handle_);
+#elif defined(FLYWEIGHT_FIBER_SWITCH)
+    flyweight_fiber_switch(&fiber.stack_pointer, scheduler_stack_pointer_);
+#else
+    swapcontext(&fiber.context, &scheduler_context_);
+#endif
+}
+
 void BlockScheduler::park(Waiting reason) {
     Fiber& fiber = fibers_[current_];
     fiber.waiting = reason;
     fiber.releasable = false;
 
     const Dim3 saved_thread = t_thread_index;
-#if defined(_WIN32)
-    SwitchToFiber(scheduler_handle_);
-#else
-    swapcontext(&fiber.context, &scheduler_context_);
-#endif
+    suspend(fiber);
     // Resumed on the same OS thread, but other fibers have run since and left
     // their own indices in the thread-locals.
     t_thread_index = saved_thread;
@@ -243,8 +302,8 @@ void BlockScheduler::retire(unsigned int thread) {
 }
 
 void BlockScheduler::return_to_scheduler() {
-#if defined(_WIN32)
-    SwitchToFiber(scheduler_handle_);
+#if defined(_WIN32) || defined(FLYWEIGHT_FIBER_SWITCH)
+    suspend(fibers_[current_]);
 #endif
 }
 
@@ -291,10 +350,12 @@ void fiber_trampoline() {
         // Parks here until run() hands this fiber the next launch's entry.
         scheduler->return_to_scheduler();
     }
+#else
+    // The other fibers are rebuilt on every launch, so there is nothing to
+    // reuse and no loop to run. This leaves a register-switched fiber for good;
+    // a ucontext one falls through and returns to uc_link, the scheduler.
+    scheduler->return_to_scheduler();
 #endif
-    // POSIX returns to uc_link, which is the scheduler context. Its contexts
-    // are rebuilt by makecontext on every launch, so there is nothing to reuse
-    // and no loop to run.
 }
 
 }  // namespace

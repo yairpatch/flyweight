@@ -446,6 +446,20 @@ if(BUILD_TESTING)
 endif()
 
 add_executable(
+    flyweight_cpu_fiber_contract
+    tests/cpu_fiber_contract.cpp
+    src/cpu_shim.cpp
+)
+target_compile_features(flyweight_cpu_fiber_contract PRIVATE cxx_std_20)
+target_include_directories(flyweight_cpu_fiber_contract PRIVATE include src)
+if(BUILD_TESTING)
+    add_test(
+        NAME flyweight_cpu_fiber_contract
+        COMMAND flyweight_cpu_fiber_contract
+    )
+endif()
+
+add_executable(
     flyweight_hf_quantize_tiling_contract
     tests/hf_quantize_tiling_contract.cpp
     src/qwen_kquant_pack.cpp
@@ -704,6 +718,14 @@ if(NOT MSVC)
     set_source_files_properties(
         src/qwen_kquant_pack_avx2.cpp
         PROPERTIES COMPILE_OPTIONS "-mavx2;-ffp-contract=off"
+    )
+endif()
+# The shim's fiber switch leaves one stack for another without telling a
+# hardware shadow stack. Compilers that mark every object as safe for one by
+# default would mark this too; without the mark the loader knows it is not.
+if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set_source_files_properties(
+        src/cpu_shim.cpp PROPERTIES COMPILE_OPTIONS "-fcf-protection=none"
     )
 endif()
 set_source_files_properties(
