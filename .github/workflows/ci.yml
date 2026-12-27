@@ -64,6 +64,7 @@ jobs:
           git -C .. diff --exit-code --stat -- src/flyweight/ui src/flyweight/desktop_ui
 
   test:
+    name: test (${{ matrix.suite.os }}, ${{ matrix.python-version }}, ${{ matrix.suite.name }})
     strategy:
       fail-fast: false
       matrix:
@@ -71,9 +72,20 @@ jobs:
         # Visual Studio 2026 in November: three contract tests fail under the
         # first, and the second takes 90 minutes over v2_runtime.cpp, which
         # Visual Studio 2022 compiles in under one. Move these on purpose.
-        os: [ubuntu-24.04, windows-2022]
+        #
+        # Linux is several times slower than Windows here (the emulated CUDA
+        # kernels switch fibers through swapcontext, a system call each), so
+        # its suite is spread over jobs. `native` jobs run the contract tests
+        # and build the wheel; `shard` is the part of the Python tests a job
+        # runs, and the shards of a system must add up to the whole suite.
+        suite:
+          - {os: ubuntu-24.04, name: native, native: true}
+          - {os: ubuntu-24.04, name: python 1/3, shard: 1/3}
+          - {os: ubuntu-24.04, name: python 2/3, shard: 2/3}
+          - {os: ubuntu-24.04, name: python 3/3, shard: 3/3}
+          - {os: windows-2022, name: all, native: true, shard: 1/1}
         python-version: ["3.11", "3.13"]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.suite.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -102,16 +114,18 @@ jobs:
       # library's compile flags do not change, so this links the extra targets
       # rather than compiling the runtime a second time.
       - name: Build development targets
+        if: matrix.suite.native
         run: python -m flyweight.native_build
       - name: Native contract tests
+        if: matrix.suite.native
         run: ctest --test-dir build/native --output-on-failure -C Release
       # The pytest run picks up vitest where the web dependencies are present.
       - uses: actions/setup-node@v4
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.suite.shard
         with:
           node-version: "22"
       - name: Web test dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.suite.shard
         run: |
           cd web
           corepack enable
@@ -120,10 +134,12 @@ jobs:
         # CI runs everything, including the tests marked slow, in parallel:
         # they are the parity checks worth having a machine wait for. A failed
         # contract test does not make these any less worth knowing.
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: pytest -q -n auto --run-slow
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.suite.shard }}
+        run: pytest -q -n auto --run-slow --shard ${{ matrix.suite.shard }} --durations 25
       - name: Build platform wheel
+        if: matrix.suite.native
         run: python -m build --wheel
       - name: Check the wheel
+        if: matrix.suite.native
         shell: bash
         run: python tools/check_wheel.py dist/*.whl
