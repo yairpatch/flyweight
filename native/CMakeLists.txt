@@ -446,6 +446,20 @@ if(BUILD_TESTING)
 endif()
 
 add_executable(
+    flyweight_cpu_fiber_contract
+    tests/cpu_fiber_contract.cpp
+    src/cpu_shim.cpp
+)
+target_compile_features(flyweight_cpu_fiber_contract PRIVATE cxx_std_20)
+target_include_directories(flyweight_cpu_fiber_contract PRIVATE include src)
+if(BUILD_TESTING)
+    add_test(
+        NAME flyweight_cpu_fiber_contract
+        COMMAND flyweight_cpu_fiber_contract
+    )
+endif()
+
+add_executable(
     flyweight_hf_quantize_tiling_contract
     tests/hf_quantize_tiling_contract.cpp
     src/qwen_kquant_pack.cpp
@@ -592,10 +606,10 @@ if(BUILD_TESTING)
         COMMAND flyweight_iq_kernel_contract
     )
     # The two corpus-emulating tests run every case one fiber per CUDA thread,
-    # which is roughly a thousand times slower than the GPU and puts this one at
-    # ten to sixteen minutes on a CI Linux runner. ctest's default 1500 s is
-    # within a factor of two of that on the faster of the two platforms, which
-    # is not a margin -- say the budget instead of discovering it.
+    # which is far slower than the GPU. The longest takes half a minute on a CI
+    # Linux runner and two on Windows, but took up to sixteen while Linux
+    # switched fibers with swapcontext, as other processors still do. ctest's
+    # default 1500 s is no margin over that.
     set_tests_properties(flyweight_iq_kernel_contract PROPERTIES TIMEOUT 3600)
 endif()
 
@@ -630,10 +644,10 @@ if(BUILD_TESTING)
         COMMAND flyweight_nvfp4_q8_contract
     )
     # The two corpus-emulating tests run every case one fiber per CUDA thread,
-    # which is roughly a thousand times slower than the GPU and puts this one at
-    # ten to sixteen minutes on a CI Linux runner. ctest's default 1500 s is
-    # within a factor of two of that on the faster of the two platforms, which
-    # is not a margin -- say the budget instead of discovering it.
+    # which is far slower than the GPU. The longest takes half a minute on a CI
+    # Linux runner and two on Windows, but took up to sixteen while Linux
+    # switched fibers with swapcontext, as other processors still do. ctest's
+    # default 1500 s is no margin over that.
     set_tests_properties(flyweight_nvfp4_q8_contract PROPERTIES TIMEOUT 3600)
 endif()
 
@@ -704,6 +718,14 @@ if(NOT MSVC)
     set_source_files_properties(
         src/qwen_kquant_pack_avx2.cpp
         PROPERTIES COMPILE_OPTIONS "-mavx2;-ffp-contract=off"
+    )
+endif()
+# The shim's fiber switch leaves one stack for another without telling a
+# hardware shadow stack. Compilers that mark every object as safe for one by
+# default would mark this too; without the mark the loader knows it is not.
+if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set_source_files_properties(
+        src/cpu_shim.cpp PROPERTIES COMPILE_OPTIONS "-fcf-protection=none"
     )
 endif()
 set_source_files_properties(
