@@ -606,10 +606,10 @@ if(BUILD_TESTING)
         COMMAND flyweight_iq_kernel_contract
     )
     # The two corpus-emulating tests run every case one fiber per CUDA thread,
-    # which is roughly a thousand times slower than the GPU and puts this one at
-    # ten to sixteen minutes on a CI Linux runner. ctest's default 1500 s is
-    # within a factor of two of that on the faster of the two platforms, which
-    # is not a margin -- say the budget instead of discovering it.
+    # which is far slower than the GPU. The longest takes half a minute on a CI
+    # Linux runner and two on Windows, but took up to sixteen while Linux
+    # switched fibers with swapcontext, as other processors still do. ctest's
+    # default 1500 s is no margin over that.
     set_tests_properties(flyweight_iq_kernel_contract PROPERTIES TIMEOUT 3600)
 endif()
 
@@ -644,10 +644,10 @@ if(BUILD_TESTING)
         COMMAND flyweight_nvfp4_q8_contract
     )
     # The two corpus-emulating tests run every case one fiber per CUDA thread,
-    # which is roughly a thousand times slower than the GPU and puts this one at
-    # ten to sixteen minutes on a CI Linux runner. ctest's default 1500 s is
-    # within a factor of two of that on the faster of the two platforms, which
-    # is not a margin -- say the budget instead of discovering it.
+    # which is far slower than the GPU. The longest takes half a minute on a CI
+    # Linux runner and two on Windows, but took up to sixteen while Linux
+    # switched fibers with swapcontext, as other processors still do. ctest's
+    # default 1500 s is no margin over that.
     set_tests_properties(flyweight_nvfp4_q8_contract PROPERTIES TIMEOUT 3600)
 endif()
 

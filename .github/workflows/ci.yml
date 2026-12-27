@@ -73,11 +73,9 @@ jobs:
         # first, and the second takes 90 minutes over v2_runtime.cpp, which
         # Visual Studio 2022 compiles in under one. Move these on purpose.
         #
-        # Linux is several times slower than Windows here (the emulated CUDA
-        # kernels switch fibers through swapcontext, a system call each), so
-        # its suite is spread over jobs. `native` jobs run the contract tests
-        # and build the wheel; `shard` is the part of the Python tests a job
-        # runs, and the shards of a system must add up to the whole suite.
+        # The Linux suite is spread over jobs. `native` jobs run the contract
+        # tests and build the wheel; `shard` is the part of the Python tests a
+        # job runs, and the shards of a system must add up to the whole suite.
         suite:
           - {os: ubuntu-24.04, name: native, native: true}
           - {os: ubuntu-24.04, name: python 1/3, shard: 1/3}
