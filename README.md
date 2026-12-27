@@ -67,6 +67,14 @@ The installer is not code-signed yet, so Windows may show *"Windows protected
 your PC"*: click **More info**, then **Run anyway**. Uninstall from
 *Settings → Apps* like any other program.
 
+When a new version is out, **Update to …** appears at the bottom of the app's
+menu. It downloads in the background and is checked against the SHA-256 GitHub
+lists for it; then **Restart to update** closes the app, installs the new
+version and opens it again. Chats, settings and models stay. Versions before
+0.56.0 do not have this: download the app once more from the table above. An
+AppImage needs to be in a folder you can write to; otherwise the button opens
+the release page.
+
 ### With pip (developers and servers)
 
 Wheels are on PyPI as `flyweight-llm` for Linux x86-64 (manylinux 2.28) and
@@ -240,8 +248,9 @@ The app also handles the usual first-run problems:
 - **Sets up the GPU.** An NVIDIA card with only the driver installed gets
   NVRTC and the CUDA headers in one click; a missing driver is pointed out
   with a link to it.
-- **Remembers** your settings and recent models, says when a new version is
-  out, and stops the model when the window closes.
+- **Remembers** your settings and recent models, updates itself when you say
+  so (a pip install is shown the command to run instead), and stops the model
+  when the window closes.
 
 The interface is a local React app (`web/src/desktop/`, built into
 `src/flyweight/desktop_ui/` by `pnpm build`) in its own window. With `pip install

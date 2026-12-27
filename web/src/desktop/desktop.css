@@ -29,6 +29,7 @@
 .d-nav__foot { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
 .d-version { color: var(--text-3); font-size: 11.5px; padding: 0 8px; }
 .d-update { display: flex; align-items: center; gap: 7px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent); font-weight: 600; font-size: 12.5px; }
+.d-update:disabled { opacity: .75; cursor: default; }
 @keyframes d-pulse { 50% { box-shadow: 0 0 0 5px var(--accent-soft); } }
 
 /* Run bar ------------------------------------------------------------------- */

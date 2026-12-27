@@ -1,5 +1,6 @@
 import { AlertTriangle, Check, Copy, Cpu, Download, ExternalLink, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { useDesk } from "../state";
+import { UpdateCard } from "../components/Update";
 
 const NAMES: Record<string, string> = {
   python: "Python", jinja2: "Jinja2", package: "Package", command: "Command", "native runtime": "Native runtime",
@@ -51,6 +52,7 @@ export function SystemPage() {
           <div><h2><ShieldCheck size={20} /> System</h2><p className="d-muted">Whether this computer can run models, and how to fix what is missing.</p></div>
           <button className="button" disabled={d.running} onClick={() => void call("/api/doctor")}><RefreshCw size={14} />{d.running ? "Checking…" : d.ran ? "Run again" : "Run check"}</button>
         </div>
+        <UpdateCard />
         <h3 className="d-section">Graphics</h3>
         <GpuCard />
         <h3 className="d-section">Check</h3>

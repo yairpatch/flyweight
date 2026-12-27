@@ -13,6 +13,7 @@ import { ToolsPage } from "./pages/ToolsPage";
 import { ModelsPage } from "./pages/ModelsPage";
 import { ActivityPage } from "./pages/ActivityPage";
 import { SystemPage } from "./pages/SystemPage";
+import { UpdateNavButton } from "./components/Update";
 
 const NAV: Array<{ page: Page; label: string; icon: typeof MessageSquare }> = [
   { page: "chat", label: "Chat", icon: MessageSquare },
@@ -207,11 +208,7 @@ export function App() {
           </button>
         ))}
         <div className="d-nav__foot">
-          {snapshot?.update && (
-            <button className="d-update" onClick={() => void useDesk.getState().call("/api/open", { url: snapshot.update!.url })}>
-              <Download size={14} />Update to {snapshot.update.version}
-            </button>
-          )}
+          <UpdateNavButton />
           <div className="d-version">Flyweight {snapshot?.version ?? ""}</div>
         </div>
       </nav>
