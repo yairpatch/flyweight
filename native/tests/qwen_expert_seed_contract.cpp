@@ -2,7 +2,6 @@
 
 #include <cassert>
 #include <cstdint>
-#include <limits>
 
 int main() {
     using namespace flyweight::v2::expert_seed;
@@ -22,11 +21,16 @@ int main() {
     assert(auto_experts_per_layer(800, 80, 1, true) == 10);
     assert(auto_experts_per_layer(8, 0, 1, true) == 0);
 
-    assert(score(3, 2) == 26);
-    assert(score(0, 9) == 9);
-    assert(score(std::numeric_limits<std::uint32_t>::max(),
-                 std::numeric_limits<std::uint32_t>::max()) >
-           std::numeric_limits<std::uint32_t>::max());
+    assert(share(3.0, 4.0) == 0.75);
+    // No replies yet, or a prompt with no routes: nothing to rank by.
+    assert(share(0.0, 0.0) == 0.0);
+    assert(score(0.0, 0.0, 0.0) == 0.0);
+    // An expert half the reply tokens used outranks one that half the prompt
+    // did, its last tokens included.
+    assert(score(0.5, 0.0, 0.0) > score(0.0, 0.5, 0.5));
+    // Without replies to go by, the prompt's end outranks its body.
+    assert(score(0.0, 0.5, 0.0) > score(0.0, 0.0, 0.5));
+    assert(score(0.0, 0.0, 0.5) > 0.0);
 
     assert(!should_seed(31ull * 80 * 8, 80, 8, 7));
     assert(should_seed(32ull * 80 * 8, 80, 8, 0));
