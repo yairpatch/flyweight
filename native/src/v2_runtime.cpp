@@ -931,6 +931,10 @@ struct QwenSequence {
     std::vector<std::uint32_t> prompt_expert_frequency;
     std::vector<std::uint32_t> prompt_expert_history;
     std::uint64_t prompt_expert_observations = 0;
+    // The routes of the prompt's last expert_seed::kTailTokens tokens: a ring
+    // a layer, in the order they were recorded, and each ring's total.
+    std::vector<std::uint32_t> prompt_expert_tail;
+    std::vector<std::uint64_t> prompt_expert_tail_count;
 };
 
 // A reuse checkpoint spilled to host RAM alongside a QwenHostPrompt.
@@ -1547,6 +1551,11 @@ struct FlyweightV2QwenRuntime {
     // for that layer, or -1 for layers whose routed experts remain on the CPU.
     std::vector<std::int32_t> whole_expert_layer_slots;
     std::vector<QwenExpertHistory> expert_history;
+    // Uses of each expert by replies alone, of any sequence, halved every
+    // expert_seed::kReplyHalfLifeTokens; see qwen_seed_prefill_experts.
+    std::vector<float> reply_expert_uses;
+    std::uint64_t reply_expert_since_halving = 0;
+    std::uint64_t reply_expert_halving_routes = 0;
     std::vector<std::uint16_t> expert_transitions;
     std::uint64_t next_layer_prefetch_predictions = 0;
     std::uint64_t next_layer_prefetch_hits = 0;
@@ -2514,6 +2523,22 @@ QwenExpertHistory& record_expert_access(
             if (frequency != std::numeric_limits<std::uint32_t>::max())
                 ++frequency;
             ++sequence.prompt_expert_observations;
+            const auto ring = static_cast<std::size_t>(
+                flyweight::v2::expert_seed::kTailTokens) *
+                runtime.model->config.expert_used_count;
+            if (sequence.prompt_expert_tail_count.size() == runtime.layers.size() && ring)
+                sequence.prompt_expert_tail[layer * ring +
+                    sequence.prompt_expert_tail_count[layer]++ % ring] = expert;
+        }
+    }
+    if (runtime.cache_admission_enabled) {
+        if (runtime.reply_expert_uses.size() != runtime.expert_history.size())
+            runtime.reply_expert_uses.assign(runtime.expert_history.size(), 0.0f);
+        runtime.reply_expert_uses[index] += 1.0f;
+        if (++runtime.reply_expert_since_halving >= runtime.reply_expert_halving_routes &&
+            runtime.reply_expert_halving_routes) {
+            for (auto& uses : runtime.reply_expert_uses) uses *= 0.5f;
+            runtime.reply_expert_since_halving = 0;
         }
     }
     // Every route decision -- hit or miss, on every expert path -- passes through
@@ -3115,6 +3140,8 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     runtime.expert_slots.clear();
     runtime.whole_expert_layer_slots.clear();
     runtime.expert_history.clear();
+    runtime.reply_expert_uses.clear();
+    runtime.reply_expert_since_halving = 0;
     runtime.expert_residency.clear();
     runtime.mova_history.clear();
     runtime.mova_workspace_bytes = runtime.mova_host_bytes = 0;
@@ -24444,13 +24471,14 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 // 1.49/1.23, 2000 2.08/1.33, 4050 3.24/1.51; as turns of one
                 // conversation, 1200 1.84/1.27, 2800 3.38/1.30. Decode then
                 // starts on a colder cache, ~0.4 ms a token slower over 300
-                // tokens, so 1200 is the smallest size that won every pair.
-                // (The hybrid's 600 was still cut at its checkpoints then; it
-                // takes 0.9 s now.) Wide sends every expert over the bus: a
-                // slow link (the same laptop has come up at 7 GB/s) keeps
-                // 8192.
+                // tokens. In an agent session, whose turns read files unlike
+                // the last ones, the hybrid falls behind sooner: 1159 tokens
+                // 2.18/1.34 on NVFP4 and 3.32/1.98 on Q6_K, 951 tokens
+                // 1.91/2.12 and 2.94/2.43. Wide sends every expert over the
+                // bus: a slow link (the same laptop has come up at 7 GB/s)
+                // keeps 8192.
                 constexpr float kWideEarlyLinkGbs=20.0f;
-                constexpr std::uint32_t kWideEarlyRows=1200;
+                constexpr std::uint32_t kWideEarlyRows=1000;
                 if(!std::getenv("FLYWEIGHT_PREFILL_WIDE_MIN_ROWS")&&
                    runtime->prefill_stream_pcie_gbs>=kWideEarlyLinkGbs)
                     runtime->wide_chunk_min_rows=
@@ -35625,6 +35653,17 @@ static int qwen_prompt_begin(FlyweightV2QwenRuntime* runtime,
         [](const QwenExpertHistory& history) { return history.frequency; }
     );
     prompt_sequence.prompt_expert_observations = 0;
+    prompt_sequence.prompt_expert_tail.assign(
+        static_cast<std::size_t>(runtime->layers.size()) *
+            flyweight::v2::expert_seed::kTailTokens *
+            runtime->model->config.expert_used_count, 0);
+    prompt_sequence.prompt_expert_tail_count.assign(runtime->layers.size(), 0);
+    runtime->reply_expert_halving_routes=
+        flyweight::v2::expert_seed::kReplyHalfLifeTokens*
+        runtime->model->config.expert_used_count*
+        static_cast<std::uint64_t>(std::count_if(
+            runtime->layers.begin(),runtime->layers.end(),
+            [&](const QwenLayerPlan& layer){return qwen_layer_expert_count(*runtime,layer)!=0;}));
     runtime->cache_admission_enabled=false;
     // Mid-prefill checkpoint targets, spread EVENLY across this prompt (like
     // llama.cpp's spread context checkpoints) so a mid-conversation divergence
@@ -35970,6 +36009,40 @@ static void qwen_seed_prefill_value_experts(FlyweightV2QwenRuntime& runtime) {
     runtime.prefill_cache_seed_selected_experts += seeded;
 }
 
+// The seed's staged experts go up through the two halves of the host staging
+// buffer: the prompt's CPU team fills one while the other uploads. One thread
+// copying and waiting in turn moved 10 GB/s over a 28 GB/s link.
+struct QwenSeedCopy{
+    std::uint8_t* destination;
+    const std::uint8_t* source;
+    std::uint64_t bytes;
+};
+
+// A plain function, not a lambda: MSVC rejects an OpenMP clause that names a
+// lambda's enclosing local.
+static void qwen_seed_copy(const std::vector<QwenSeedCopy>& copies,int threads){
+    const bool non_temporal=(flyweight_cpu_features()&2u)!=0;
+    const auto count=static_cast<std::int64_t>(copies.size());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic,1) num_threads(threads)
+#endif
+    for(std::int64_t index=0;index<count;++index){
+        const auto& copy=copies[static_cast<std::size_t>(index)];
+        if(non_temporal&&
+           (reinterpret_cast<std::uintptr_t>(copy.destination)&63u)==0&&
+           (copy.bytes&63u)==0)
+            qwen_stream_copy_avx512(copy.destination,copy.source,copy.bytes);
+        else std::memcpy(copy.destination,copy.source,copy.bytes);
+    }
+    (void)threads;
+}
+
+struct QwenSeedEvents{
+    std::uint64_t event[2]={0,0};
+    bool recorded[2]={false,false};
+    ~QwenSeedEvents(){for(const auto item:event)if(item)flyweight_gpu_event_destroy(item);}
+};
+
 static void qwen_seed_prefill_experts(
         FlyweightV2QwenRuntime& runtime,
         std::uint64_t requested_generation_tokens) {
@@ -36040,7 +36113,12 @@ static void qwen_seed_prefill_experts(
     // Rank every layer first, then consume candidates round-robin by rank.
     // This prevents a time/byte bound from letting early layers monopolize
     // the placement phase.
+    namespace seed=flyweight::v2::expert_seed;
+    const auto tail_ring=static_cast<std::size_t>(seed::kTailTokens)*
+        runtime.model->config.expert_used_count;
     std::vector<std::vector<std::uint32_t>> ranked(runtime.layers.size());
+    std::vector<double> scores(experts);
+    std::vector<std::uint32_t> tail(experts);
     for(std::uint32_t layer=0;layer<runtime.layers.size();++layer){
         const auto layer_experts=qwen_layer_expert_count(runtime,runtime.layers[layer]);
         if(!layer_experts) continue;
@@ -36048,38 +36126,52 @@ static void qwen_seed_prefill_experts(
         const auto slot_begin=runtime.expert_slots.size()*slice/cache_layers;
         const auto slot_end=runtime.expert_slots.size()*(slice+1)/cache_layers;
         const auto layer_budget=std::min(per_layer,slot_end-slot_begin);
+        std::fill(tail.begin(),tail.end(),0u);
+        std::size_t tail_routes=0;
+        if(layer<sequence.prompt_expert_tail_count.size()){
+            tail_routes=static_cast<std::size_t>(std::min<std::uint64_t>(
+                sequence.prompt_expert_tail_count[layer],tail_ring));
+            for(std::size_t route=0;route<tail_routes;++route)
+                ++tail[sequence.prompt_expert_tail[layer*tail_ring+route]];
+        }
+        const auto prompt_uses=[&](std::uint32_t expert)->double{
+            const auto index=static_cast<std::size_t>(layer)*experts+expert;
+            return index<sequence.prompt_expert_frequency.size()
+                ? sequence.prompt_expert_frequency[index]:0;
+        };
+        const auto reply_uses=[&](std::uint32_t expert)->double{
+            const auto index=static_cast<std::size_t>(layer)*experts+expert;
+            return index<runtime.reply_expert_uses.size()
+                ? runtime.reply_expert_uses[index]:0.0f;
+        };
+        double prompt_total=0.0,reply_total=0.0;
+        for(std::uint32_t expert=0;expert<layer_experts;++expert){
+            prompt_total+=prompt_uses(expert);
+            reply_total+=reply_uses(expert);
+        }
         auto& candidates=ranked[layer];
         candidates.reserve(layer_experts);
-        for(std::uint32_t expert=0;expert<layer_experts;++expert){
+        const auto history_of=[&](std::uint32_t expert)->std::uint32_t{
             const auto index=static_cast<std::size_t>(layer)*experts+expert;
-            const auto prompt_frequency=useful_prompt&&
-                index<sequence.prompt_expert_frequency.size()
-                    ? sequence.prompt_expert_frequency[index]:0;
-            const auto history_frequency=
-                index<sequence.prompt_expert_history.size()
-                    ? sequence.prompt_expert_history[index]:0;
-            if(prompt_frequency||history_frequency)
-                candidates.push_back(expert);
+            return index<sequence.prompt_expert_history.size()
+                ? sequence.prompt_expert_history[index]:0;
+        };
+        for(std::uint32_t expert=0;expert<layer_experts;++expert){
+            scores[expert]=seed::score(
+                seed::share(reply_uses(expert),reply_total),
+                seed::share(tail[expert],static_cast<double>(tail_routes)),
+                seed::share(prompt_uses(expert),prompt_total));
+            if(scores[expert]>0.0||history_of(expert))candidates.push_back(expert);
         }
         std::sort(candidates.begin(),candidates.end(),[&](std::uint32_t left,std::uint32_t right){
-            const auto left_index=static_cast<std::size_t>(layer)*experts+left;
-            const auto right_index=static_cast<std::size_t>(layer)*experts+right;
-            const auto left_prompt=useful_prompt&&
-                left_index<sequence.prompt_expert_frequency.size()
-                ? sequence.prompt_expert_frequency[left_index]:0;
-            const auto right_prompt=useful_prompt&&
-                right_index<sequence.prompt_expert_frequency.size()
-                ? sequence.prompt_expert_frequency[right_index]:0;
-            const auto left_history=left_index<sequence.prompt_expert_history.size()
-                ? sequence.prompt_expert_history[left_index]:0;
-            const auto right_history=right_index<sequence.prompt_expert_history.size()
-                ? sequence.prompt_expert_history[right_index]:0;
-            const auto& a=runtime.expert_history[left_index];
-            const auto& b=runtime.expert_history[right_index];
-            const auto a_score=flyweight::v2::expert_seed::score(left_prompt,left_history);
-            const auto b_score=flyweight::v2::expert_seed::score(right_prompt,right_history);
-            return a_score!=b_score?a_score>b_score:
-                (a.last_used!=b.last_used?a.last_used>b.last_used:left<right);
+            if(scores[left]!=scores[right])return scores[left]>scores[right];
+            const auto left_history=history_of(left),right_history=history_of(right);
+            if(left_history!=right_history)return left_history>right_history;
+            const auto left_used=runtime.expert_history[
+                static_cast<std::size_t>(layer)*experts+left].last_used;
+            const auto right_used=runtime.expert_history[
+                static_cast<std::size_t>(layer)*experts+right].last_used;
+            return left_used!=right_used?left_used>right_used:left<right;
         });
         if(candidates.size()>layer_budget)candidates.resize(layer_budget);
     }
@@ -36103,6 +36195,11 @@ static void qwen_seed_prefill_experts(
     std::uint64_t seeded=0,selected=0,uploaded_bytes=0;
     struct PendingUpload{std::uint64_t device,host_offset,bytes;};
     std::vector<PendingUpload> pending;
+    std::vector<QwenSeedCopy> copies;
+    QwenSeedEvents events;
+    const auto half_bytes=runtime.host_staging_bytes/2/64*64;
+    const int copy_threads=qwen_cpu_thread_count(runtime);
+    int half=0;
     std::uint64_t cursor=0;
     // FLYWEIGHT_PREFILL_CACHE_SEED_MIB overrides the automatic seed's upload
     // budget; FLYWEIGHT_PREFILL_CACHE_SEED_DIRECT=0 stages every expert.
@@ -36116,15 +36213,23 @@ static void qwen_seed_prefill_experts(
         const char*value=std::getenv("FLYWEIGHT_PREFILL_CACHE_SEED_DIRECT");
         return !value||value[0]!='0';
     }();
-    bool direct_uploads=false;
+    bool uploads=false;
     auto flush=[&](){
+        if(pending.empty())return;
+        // The half's last upload has to land before it is written again.
+        if(events.recorded[half]&&flyweight_gpu_event_sync(events.event[half])!=0)
+            throw std::runtime_error("native Qwen prefill cache seed synchronization failed");
+        qwen_seed_copy(copies,copy_threads);
         for(const auto& upload:pending)
             if(flyweight_gpu_upload(upload.device,staging+upload.host_offset,
                                   upload.bytes,runtime.stream)!=0)
                 throw std::runtime_error("native Qwen prefill cache seed upload failed");
-        if(!pending.empty()&&flyweight_gpu_stream_sync(runtime.stream)!=0)
+        if((!events.event[half]&&flyweight_gpu_event_create(&events.event[half])!=0)||
+           flyweight_gpu_event_record(events.event[half],runtime.stream)!=0)
             throw std::runtime_error("native Qwen prefill cache seed synchronization failed");
-        pending.clear();cursor=0;
+        events.recorded[half]=true;
+        pending.clear();copies.clear();
+        half=1-half;cursor=0;
     };
     for(const auto selection:selections){
         // Bytes, not elapsed time: the stop point decides which experts get
@@ -36157,11 +36262,11 @@ static void qwen_seed_prefill_experts(
         // budget, so placement stays independent of registration's progress.
         const bool direct=direct_enabled&&plan.expert_dma;
         if(!direct){
-            if(bundle_bytes>runtime.host_staging_bytes)
+            if(bundle_bytes>half_bytes)
                 throw std::runtime_error("native Qwen prefill cache seed expert exceeds staging capacity");
-            if(cursor+bundle_bytes>runtime.host_staging_bytes)flush();
+            if(cursor+bundle_bytes>half_bytes)flush();
         }
-        const auto bundle_start=cursor;
+        const auto bundle_start=static_cast<std::uint64_t>(half)*half_bytes+cursor;
         auto device=runtime.expert_cache+slot_index*runtime.expert_slot_bytes;
         for(int role=0;role<roles;++role){
             const auto& tensor=runtime.model->tensors[plan.expert_tensors[role]];
@@ -36173,11 +36278,13 @@ static void qwen_seed_prefill_experts(
                     throw std::runtime_error("native Qwen prefill cache seed upload failed");
                 device+=bytes;
             }else{
-                std::memcpy(staging+cursor,source,bytes);
+                copies.push_back({staging+static_cast<std::uint64_t>(half)*half_bytes+cursor,
+                                  source,bytes});
                 cursor+=bytes;
             }
         }
-        direct_uploads=direct_uploads||direct;
+        cursor=(cursor+63)/64*64;
+        uploads=true;
         auto& slot=runtime.expert_slots[slot_index];
         if(slot.valid)runtime.expert_residency.erase(slot.key);
         slot.key=key;slot.valid=true;slot.pinned=true;
@@ -36190,9 +36297,8 @@ static void qwen_seed_prefill_experts(
         ++selected;
         uploaded_bytes+=bundle_bytes;
     }
-    const bool staged_uploads=!pending.empty();
     flush();
-    if(direct_uploads&&!staged_uploads&&flyweight_gpu_stream_sync(runtime.stream)!=0)
+    if(uploads&&flyweight_gpu_stream_sync(runtime.stream)!=0)
         throw std::runtime_error("native Qwen prefill cache seed synchronization failed");
     runtime.prefill_cache_seeded_experts+=seeded;
     runtime.prefill_cache_seed_selected_experts+=selected;

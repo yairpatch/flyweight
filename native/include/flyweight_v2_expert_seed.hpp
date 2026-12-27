@@ -21,7 +21,16 @@ constexpr std::uint64_t kAutoLongRequestTokenThreshold = 256;
 // longer than a second; that trade is deliberate, reproducibility over a hard
 // latency cap.
 constexpr std::uint64_t kAutoMaxUploadBytes = 4ull * 1024 * 1024 * 1024;
-constexpr std::uint32_t kPromptWeight = 8;
+// What the seed expects the reply to use, as shares: how much of a layer's
+// routing in each group went to the expert. Earlier replies are the best guide
+// to the next one, and a prompt is mostly file contents that route elsewhere;
+// its last tokens hold the question. On recorded sessions of Qwen4-35B-A3B, 48
+// experts a layer chosen by the prompt served 34-46% of the reply's routes
+// and by these weights 51-72%.
+constexpr double kTailWeight = 0.3;
+constexpr double kPromptWeight = 0.2;
+constexpr std::uint32_t kTailTokens = 16;
+constexpr std::uint64_t kReplyHalfLifeTokens = 1000;
 constexpr std::uint32_t kMinimumPromptTokens = 32;
 constexpr std::uint32_t kUsefulHistoryFrequency = 8;
 
@@ -41,11 +50,13 @@ constexpr std::size_t auto_experts_per_layer(
     return std::min(requested, capacity);
 }
 
-constexpr std::uint64_t score(
-        std::uint32_t prompt_frequency, std::uint32_t history_frequency) {
-    const auto prompt = static_cast<std::uint64_t>(prompt_frequency) *
-        kPromptWeight;
-    return prompt + history_frequency;
+constexpr double share(double uses, double layer_uses) {
+    return layer_uses > 0.0 ? uses / layer_uses : 0.0;
+}
+
+constexpr double score(
+        double reply_share, double tail_share, double prompt_share) {
+    return reply_share + kTailWeight * tail_share + kPromptWeight * prompt_share;
 }
 
 constexpr bool has_useful_prompt(
