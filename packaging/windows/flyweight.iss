@@ -66,8 +66,42 @@ Name: "{autodesktop}\Flyweight"; Filename: "{app}\Flyweight.exe"; Tasks: desktop
 
 [Run]
 Filename: "{app}\Flyweight.exe"; Description: "Launch Flyweight"; Flags: nowait postinstall skipifsilent
+; An update started from the app: open it again.
+Filename: "{app}\Flyweight.exe"; Flags: nowait; Check: IsAppUpdate
 
 [UninstallDelete]
 ; The GPU support Flyweight downloaded (in %LOCALAPPDATA%\Flyweight). Settings
 ; in %APPDATA%\flyweight and the user's models are left alone.
 Type: filesandordirs; Name: "{localappdata}\Flyweight"
+
+[Code]
+// The app's update button (app_update.py) runs this installer with /SILENT and
+// /UPDATEPID=<its process id>, then closes. Its files are free once it has.
+const
+  SYNCHRONIZE = $00100000;
+
+function OpenProcess(Access: DWORD; Inherit: BOOL; Pid: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: DWORD): DWORD;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsAppUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATEPID|}') <> '';
+end;
+
+function InitializeSetup: Boolean;
+var
+  App: THandle;
+begin
+  Result := True;
+  if not IsAppUpdate then Exit;
+  App := OpenProcess(SYNCHRONIZE, False, StrToIntDef(ExpandConstant('{param:UPDATEPID|0}'), 0));
+  if App <> 0 then
+  begin
+    WaitForSingleObject(App, 60000);
+    CloseHandle(App);
+  end;
+end;

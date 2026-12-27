@@ -38,12 +38,10 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Protocol
 
-from . import engine_options, gpu_setup, models, sysmon
+from . import app_update, engine_options, gpu_setup, models, sysmon
 
 APP_NAME = "Flyweight"
 DEFAULT_PORT = 8000
-RELEASES_PAGE = "https://github.com/yairpatch/flyweight/releases/latest"
-RELEASES_API = "https://api.github.com/repos/yairpatch/flyweight/releases/latest"
 READY_TIMEOUT_SECONDS = 60 * 60  # a 200 GB MoE off a spinning disk is slow
 _SPLIT_PART = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
@@ -874,7 +872,7 @@ class Controller:
         self.first_run = not (settings_path or config_dir() / "desktop.json").exists()
         self.gpu: dict[str, object] | None = None    # gpu_setup.status(), cached
         self.gpu_installer = gpu_setup.Installer()
-        self.update: dict[str, str] | None = None
+        self.updater = app_update.Updater()
         self.machine: models.Machine | None = None
         self.catalog: list[dict[str, object]] = []
         self.catalog_loading = False
@@ -1009,24 +1007,12 @@ class Controller:
         self.gpu_installer.start(int(gpu.get("major") or 12), done)  # type: ignore[call-overload]
         return {"ok": True}
 
-    def check_for_update(self) -> None:
-        """Note a newer release, so the page can offer it. Silent on failure."""
-        current = _version()
-        if not re.fullmatch(r"\d+(\.\d+)*", current):
-            return
-        try:
-            request = urllib.request.Request(RELEASES_API, headers={
-                "Accept": "application/vnd.github+json", "User-Agent": "flyweight-desktop"})
-            with urllib.request.urlopen(request, timeout=10) as response:
-                release = json.load(response)
-        except (OSError, ValueError):
-            return
-        tag = str(release.get("tag_name", "")).lstrip("v")
-        if not re.fullmatch(r"\d+(\.\d+)*", tag):
-            return
-        if tuple(map(int, tag.split("."))) > tuple(map(int, current.split("."))):
-            with self.lock:
-                self.update = {"version": tag, "url": str(release.get("html_url") or RELEASES_PAGE)}
+    def install_update(self) -> dict[str, object]:
+        """Hand over to the new version; the app quits if that worked."""
+        result = self.updater.install()
+        if result["ok"]:
+            self.quit_requested.set()
+        return result
 
     # -- log ---------------------------------------------------------------
 
@@ -1231,7 +1217,7 @@ class Controller:
                 "modelInfo": (self.inspected.get(check.path) or (0, None))[1] if check.ok else None,
                 "gpu": self.gpu,
                 "gpuSetup": self.gpu_installer.snapshot(),
-                "update": self.update,
+                "update": self.updater.snapshot(),
                 "driverUrl": gpu_setup.DRIVER_DOWNLOAD_URL,
                 "notice": self._take_notice(),
                 "models": {
@@ -1775,12 +1761,16 @@ def make_server(controller: Controller, token: str, picker=None, port: int = 0):
                 self._json(200, {"ok": True, "path": chosen})
             elif path == "/api/open":
                 url = str(body.get("url", ""))
-                allowed = {gpu_setup.DRIVER_DOWNLOAD_URL, RELEASES_PAGE}
-                if controller.update:
-                    allowed.add(controller.update["url"])
+                allowed = {gpu_setup.DRIVER_DOWNLOAD_URL, app_update.RELEASES_PAGE}
+                if controller.updater.url:
+                    allowed.add(controller.updater.url)
                 if url in allowed or re.fullmatch(r"http://(127\.0\.0\.1|[0-9.]+):\d+/", url):
                     open_url(url)
                 self._json(200, {"ok": True})
+            elif path == "/api/update/download":
+                self._json(200, controller.updater.download())
+            elif path == "/api/update/install":
+                self._json(200, controller.install_update())
             elif path == "/api/shortcut":
                 try:
                     written = install_shortcut()
@@ -1888,8 +1878,10 @@ def open_url(url: str) -> None:
     webbrowser.open(url)
 
 
-def _open_app_window(url: str) -> bool:  # pragma: no cover - needs a display
-    """Show the page in a browser app window and wait for it to close."""
+def _open_app_window(url: str, quit_requested: threading.Event,
+                     ) -> bool:  # pragma: no cover - needs a display
+    """Show the page in a browser app window and wait for it to close, or
+    close it when the app is asked to quit."""
     for browser in _app_browsers():
         profile = config_dir() / "window"
         profile.mkdir(parents=True, exist_ok=True)
@@ -1906,7 +1898,16 @@ def _open_app_window(url: str) -> bool:  # pragma: no cover - needs a display
         except OSError:
             continue
         started = time.monotonic()
-        code = process.wait()
+        while process.poll() is None:
+            if quit_requested.wait(0.3):
+                # The page closes its own window, which lets the browser save
+                # what it holds. This is for one that did not.
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                return True
+        code = process.returncode
         if code == 0 or time.monotonic() - started > 5:
             return True
     return False
@@ -1949,7 +1950,7 @@ def run_window(mode: str | None = None) -> int:  # pragma: no cover - needs a di
         controller.log("Added Flyweight to your applications menu.", "note")
     threading.Thread(target=controller.refresh_gpu, daemon=True).start()
     threading.Thread(target=controller.refresh_catalog, daemon=True).start()
-    threading.Thread(target=controller.check_for_update, daemon=True).start()
+    threading.Thread(target=controller.updater.check, args=(_version(),), daemon=True).start()
     if controller.first_run:
         controller.run_doctor()
 
@@ -1960,11 +1961,17 @@ def run_window(mode: str | None = None) -> int:  # pragma: no cover - needs a di
             window = webview.create_window(f"{APP_NAME}", url, width=1200, height=820,
                                            min_size=(860, 600), background_color="#0f1115")
             webview_window.append(window)
+
+            def close_on_quit() -> None:
+                controller.quit_requested.wait()
+                window.destroy()
+
+            threading.Thread(target=close_on_quit, daemon=True).start()
             # Not private: the chat keeps its conversations in the page's storage.
             storage = config_dir() / "webview"
             storage.mkdir(parents=True, exist_ok=True)
             webview.start(private_mode=False, storage_path=str(storage))
-        elif mode != "browser" and _open_app_window(url):
+        elif mode != "browser" and _open_app_window(url, controller.quit_requested):
             pass
         else:
             open_url(url)
@@ -1983,6 +1990,8 @@ def run_window(mode: str | None = None) -> int:  # pragma: no cover - needs a di
     finally:
         controller.shutdown()
         server.shutdown()
+        server.server_close()
+        controller.updater.relaunch()
     return 0
 
 

@@ -179,7 +179,7 @@ export interface Snapshot {
   modelInfo: ModelInfo | null;
   gpu: GpuStatus | null;
   gpuSetup: { running: boolean; message: string; fraction: number; error: string };
-  update: { version: string; url: string } | null;
+  update: Update | null;
   driverUrl: string;
   notice: string;
   models: {
@@ -191,6 +191,16 @@ export interface Snapshot {
     library: LibraryModel[];
     dir: string;
   };
+}
+
+export interface Update {
+  version: string;
+  url: string;
+  kind: "installer" | "appimage" | "pip" | "page";
+  state: "available" | "downloading" | "ready" | "restarting";
+  fraction: number;
+  error: string;
+  command: string;
 }
 
 export interface OptionSpec {

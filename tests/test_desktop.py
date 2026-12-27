@@ -581,6 +581,31 @@ class LocalApiTests(unittest.TestCase):
         _, state = self.call("/api/state?since=0")
         self.assertTrue(any("OUT_OF_MEMORY" in line["text"] for line in state["logs"]))  # type: ignore[index]
 
+    def test_an_update_is_downloaded_and_installed_from_the_page(self) -> None:
+        import hashlib
+        import io
+
+        from flyweight import app_update
+
+        _, state = self.call("/api/state")
+        self.assertIsNone(state["update"])  # type: ignore[index]
+        self.assertFalse(self.call("/api/update/install", {})[1]["ok"])  # type: ignore[index]
+        name, body = app_update.ASSETS["installer"], b"new version"
+        self.controller.updater.folder = self.root / "updates"
+        self.controller.updater.offer({"tag_name": "v99.0.0", "assets": [{
+            "name": name, "size": len(body), "digest": "sha256:" + hashlib.sha256(body).hexdigest(),
+            "browser_download_url": app_update.DOWNLOADS + name}]}, "1.0.0", "installer")
+        with patch.object(app_update.urllib.request, "urlopen", return_value=io.BytesIO(body)):
+            self.assertTrue(self.call("/api/update/download", {})[1]["ok"])  # type: ignore[index]
+            deadline = time.monotonic() + 10
+            while (update := self.call("/api/state")[1]["update"])["state"] != "ready":  # type: ignore[index]
+                self.assertLess(time.monotonic(), deadline, update)
+                time.sleep(0.02)
+        self.assertEqual(update["version"], "99.0.0")
+        with patch.object(app_update.subprocess, "Popen"):
+            self.assertTrue(self.call("/api/update/install", {})[1]["ok"])  # type: ignore[index]
+        self.assertTrue(self.controller.quit_requested.is_set())
+
     def test_gpu_setup_is_offered_only_when_needed(self) -> None:
         self.controller.gpu = {"state": "ready"}
         _, result = self.call("/api/gpu/setup", {})
