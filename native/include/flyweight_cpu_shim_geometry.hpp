@@ -25,10 +25,11 @@
 //
 // Execution model
 // ---------------
-// One block at a time per OS thread; the block's threads are ucontext fibers
-// (Windows: native fibers) scheduled round-robin on that thread. Fibers are
-// what make __syncthreads() expressible at all -- a barrier has to suspend a
-// thread mid-kernel and resume it later, which a plain function call cannot do.
+// One block at a time per OS thread; the block's threads are fibers scheduled
+// round-robin on that thread: native ones on Windows, a register switch of our
+// own on x86-64 Linux, ucontext elsewhere. Fibers are what make __syncthreads()
+// expressible at all -- a barrier has to suspend a thread mid-kernel and resume
+// it later, which a plain function call cannot do.
 //
 // Two consequences worth stating, because the rest of the file depends on them:
 //
@@ -61,6 +62,10 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#elif defined(__x86_64__) && defined(__LP64__) && defined(__ELF__)
+// swapcontext makes a system call to save the signal mask on every switch, and
+// a barrier switches twice per thread. See flyweight_fiber_switch.
+#  define FLYWEIGHT_FIBER_SWITCH 1
 #else
 #  include <ucontext.h>
 #endif
@@ -146,12 +151,17 @@ private:
         Waiting waiting = Waiting::none;
 #if defined(_WIN32)
         void* handle = nullptr;
+#elif defined(FLYWEIGHT_FIBER_SWITCH)
+        void* stack_pointer = nullptr;
+        std::vector<char> stack;
 #else
         ucontext_t context{};
         std::vector<char> stack;
 #endif
     };
 
+    void resume(Fiber& fiber);
+    void suspend(Fiber& fiber);
     void park(Waiting reason);
     void release_block_waiters();
     void release_warp_waiters(unsigned int warp);
@@ -168,6 +178,8 @@ private:
     unsigned int current_ = 0;
 #if defined(_WIN32)
     void* scheduler_handle_ = nullptr;
+#elif defined(FLYWEIGHT_FIBER_SWITCH)
+    void* scheduler_stack_pointer_ = nullptr;
 #else
     ucontext_t scheduler_context_{};
 #endif
