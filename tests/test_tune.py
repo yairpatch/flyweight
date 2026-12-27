@@ -188,12 +188,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        time.sleep(0.05 if fast else 0.1)
+        time.sleep(0.05 if fast else 0.3)
         for _ in range(request["max_tokens"]):
             chunk = {"choices": [{"delta": {"content": "x"}}]}
             self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
             self.wfile.flush()
-            time.sleep(0.002)
+            time.sleep(0.01)
         usage = {"choices": [], "usage": {"prompt_tokens": prompt,
                                           "completion_tokens": request["max_tokens"]}}
         self.wfile.write(b"data: " + json.dumps(usage).encode() + b"\n\ndata: [DONE]\n\n")
@@ -227,9 +227,9 @@ class RealServerTests(unittest.TestCase):
                     patch.object(tune, "_has_bf16_dense", return_value=False):
                 report = tune.run(
                     "m.gguf", {}, context=4096, goal="prefill", time_limit=120,
-                    # q8_0 halves the stand-in's prefill. A bar well under that and
-                    # well over timer jitter (15 ms on Windows, on a 100 ms sleep)
-                    # keeps settings that change nothing from winning.
+                    # Each setting is measured once, so the stand-in's times and this
+                    # bar have to outlast a busy machine: a run held up by 100 ms,
+                    # in the prompt or in the reply, must not change the winner.
                     prompt_tokens=200, decode_tokens=8, repeats=1, min_gain=0.3,
                     load_timeout=30, skip={"threads", "routed-moe", "hybrid-prefill",
                                            "prefill-cache-seed", "expert-paging"},
