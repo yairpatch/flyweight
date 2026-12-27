@@ -20,6 +20,7 @@ library is required.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -1661,6 +1662,17 @@ def make_server(controller: Controller, token: str, picker=None, port: int = 0):
             self._json(403, {"error": "forbidden"})
             return False
 
+        def _skip_body(self) -> None:
+            """Read what a refused request still sends.
+
+            Hanging up on it resets the connection, and Windows then drops the
+            refusal before the client has read it.
+            """
+            with contextlib.suppress(OSError, ValueError):
+                self.connection.settimeout(2)
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(min(max(length, 0), 1 << 20))
+
         def _models(self, verb: str, body: dict) -> object:
             """The Get-a-model page's verbs."""
             if verb == "refresh":
@@ -1718,8 +1730,10 @@ def make_server(controller: Controller, token: str, picker=None, port: int = 0):
         def do_POST(self) -> None:
             if not self._host_ok():
                 self._send(421, b"", "text/plain")
+                self._skip_body()
                 return
             if not self._authorized():
+                self._skip_body()
                 return
             length = min(int(self.headers.get("Content-Length") or 0), 1 << 20)
             try:

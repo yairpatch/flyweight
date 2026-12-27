@@ -465,6 +465,22 @@ class LocalApiTests(unittest.TestCase):
         assert isinstance(state, dict)
         self.assertEqual(state["status"], "idle")
 
+    def test_a_refusal_survives_a_body_that_comes_late(self) -> None:
+        # A client may send its body after the headers. If the app has hung up
+        # by then, the body resets the connection, and the reply is lost.
+        for host, status in ((f"127.0.0.1:{self.port}", b"403"), ("evil.example:80", b"421")):
+            with self.subTest(status=status), \
+                    socket.create_connection(("127.0.0.1", self.port), timeout=10) as client:
+                client.sendall(b"POST /api/start HTTP/1.0\r\nHost: " + host.encode()
+                               + b"\r\nContent-Length: 2\r\n\r\n")
+                time.sleep(0.2)
+                client.sendall(b"{}")
+                time.sleep(0.2)
+                reply = b""
+                while chunk := client.recv(4096):
+                    reply += chunk
+                self.assertEqual(reply.split()[1], status)
+
     def test_settings_are_validated_saved_and_reflected(self) -> None:
         status, state = self.call("/api/settings", {
             "model": str(self.model), "open_chat": "no", "recent_models": ["/injected"]})
