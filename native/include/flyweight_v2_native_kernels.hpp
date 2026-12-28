@@ -377,6 +377,42 @@ void f32_matmul_tiled64(
     }
 }
 
+// The same product for the two to eight tokens of a speculative verify pass,
+// with one read of the matrix for all of them: qwen_f32_matmul_rows reads it
+// again for every token (a router's 2 MB, 6 -> 16 us from 2 to 8 tokens on an
+// RTX 5070 Ti Laptop; 5 -> 6.5 here). GPU only: the CPU backend keeps the
+// kernel it mirrors. input_size % 4 == 0, both operands 16-byte aligned; one
+// block per output, 128 threads.
+#if defined(__CUDA_ARCH__)
+extern "C" __global__
+void f32_matmul_few(
+    const float* matrix, const float* input, float* output,
+    const int input_size, const int output_size, const int rows
+) {
+    const int out = blockIdx.x;
+    if (out >= output_size) return;
+    const float4* weights = (const float4*)(matrix + (long long)out * input_size);
+    float partial[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) partial[r] = 0.0f;
+    for (int step = threadIdx.x; step < input_size >> 2; step += blockDim.x) {
+        const float4 w = weights[step];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r >= rows) continue;
+            const float4 v = ((const float4*)(input + (long long)r * input_size))[step];
+            partial[r] += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r >= rows) continue;
+        const float value = block_reduce_sum(partial[r]);
+        if (threadIdx.x == 0) output[(long long)r * output_size + out] = value;
+    }
+}
+#endif
+
 extern "C" __global__
 void qwen_q8_matmul_rows(
     const unsigned char* packed, const float* input, float* output,

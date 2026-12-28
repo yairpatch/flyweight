@@ -288,11 +288,13 @@ class Q80DenseGemmTests(Q8KernelHarness, unittest.TestCase):
                 ctypes.c_int32(tokens), stride]
         array = (ctypes.c_void_p * len(args))(*[ctypes.addressof(value) for value in args])
         if name == "q80_q8_gemm":
-            grid = ((outputs + 127) // 128, (tokens + 127) // 128, self.GEMM_SHARED)
+            grid = ((outputs + 127) // 128, (tokens + 127) // 128, 256, self.GEMM_SHARED)
+        elif name == "q80_q8_gemm_few":
+            grid = ((outputs + 63) // 64, 1, 128, 0)
         else:
-            grid = ((outputs + 3) // 4, (tokens + 7) // 8, 0)
+            grid = ((outputs + 3) // 4, (tokens + 7) // 8, 256, 0)
         self.assertEqual(self._lib.flyweight_gpu_launch_named(
-            name.encode(), grid[0], grid[1], 256, grid[2], 0, array), 0, name)
+            name.encode(), *grid, 0, array), 0, name)
         got = self._download(out, tokens * outputs).reshape(tokens, outputs)
         scale = np.abs(expected).max()
         self.assertTrue(np.isfinite(got).all(), f"{name}: an output was never written")
@@ -311,10 +313,68 @@ class Q80DenseGemmTests(Q8KernelHarness, unittest.TestCase):
             with self.subTest(columns=columns, outputs=outputs, tokens=tokens):
                 self._run("q80_q8_gemm", columns, outputs, tokens, seed)
 
+    def test_few_tokens_match_the_exact_product(self) -> None:
+        if not self._lib.flyweight_gpu_kernel_available(b"q80_q8_gemm_few"):
+            self.skipTest("q80_q8_gemm_few needs sm_80")
+        # Every batch a verify pass can bring, partial row tiles included.
+        for tokens in range(1, 9):
+            for columns, outputs in ((256, 100), (512, 2048), (2048, 320), (4096, 70)):
+                with self.subTest(columns=columns, outputs=outputs, tokens=tokens):
+                    self._run("q80_q8_gemm_few", columns, outputs, tokens, tokens)
+
+    def test_few_token_routers_match_the_exact_product(self) -> None:
+        if not self._lib.flyweight_gpu_kernel_available(b"f32_matmul_few"):
+            self.skipTest("f32_matmul_few is a GPU kernel")
+        columns, outputs = 2048, 256
+        rng = np.random.default_rng(9)
+        matrix = rng.normal(size=(outputs, columns)).astype(np.float32)
+        weights = self._alloc(matrix.nbytes)
+        self.assertEqual(self._lib.flyweight_gpu_upload_sync(
+            weights, matrix.ctypes.data_as(ctypes.c_void_p), matrix.nbytes), 0)
+        for tokens in range(1, 9):
+            with self.subTest(tokens=tokens):
+                vectors = rng.normal(size=(tokens, columns)).astype(np.float32)
+                source = self._alloc(vectors.nbytes)
+                self.assertEqual(self._lib.flyweight_gpu_upload_sync(
+                    source, vectors.ctypes.data_as(ctypes.c_void_p), vectors.nbytes), 0)
+                out = self._alloc(8 * outputs * 4)
+                self._lib.flyweight_gpu_memset(out, 0xff, 8 * outputs * 4, 0)
+                self._launch("f32_matmul_few", outputs, 128, [
+                    ctypes.c_uint64(weights), ctypes.c_uint64(source), ctypes.c_uint64(out),
+                    ctypes.c_int32(columns), ctypes.c_int32(outputs), ctypes.c_int32(tokens)])
+                got = self._download(out, 8 * outputs).reshape(8, outputs)
+                expected = vectors.astype(np.float64) @ matrix.astype(np.float64).T
+                self.assertLess(np.abs(got[:tokens] - expected).max() / np.abs(expected).max(), 1e-5)
+                self.assertTrue(np.isnan(got[tokens:]).all(), "wrote past the batch")
+                for pointer in (source, out):
+                    self._lib.flyweight_gpu_free(pointer)
+        self._lib.flyweight_gpu_free(weights)
+
     def test_skinny_matches_the_exact_product(self) -> None:
         for columns, outputs, tokens, seed in ((8192, 4, 77, 4), (2048, 6, 9, 5), (288, 1, 16, 6)):
             with self.subTest(columns=columns, outputs=outputs, tokens=tokens):
                 self._run("q80_q8_skinny", columns, outputs, tokens, seed)
+
+
+@unittest.skipUnless(_cuda_available(), "CUDA is unavailable")
+class BackendSwitchTests(unittest.TestCase):
+    def test_gpu_kernels_do_not_outlive_a_switch_to_the_cpu(self) -> None:
+        # A process that ran on the GPU keeps its module loaded. On the CPU
+        # backend a GPU-only kernel found there would be launched on the host.
+        lib = _library()
+        self.addCleanup(V2Model.select_backend, "auto")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tiny.gguf"
+            build_dense_qwen35_gguf(path, DenseQwenSpec(layers=2))
+            for backend, gpu_only in (("auto", 1), ("cpu", 0), ("auto", 1)):
+                with self.subTest(backend=backend):
+                    V2Model.select_backend(backend)
+                    with V2Model(path) as model, V2QwenRuntime(model, context_limit=128) as runtime:
+                        runtime.prepare()
+                        self.assertEqual(
+                            lib.flyweight_gpu_kernel_available(b"f32_matmul_few"), gpu_only)
+                        self.assertEqual(
+                            lib.flyweight_gpu_kernel_available(b"qwen_f32_matmul_rows"), 1)
 
 
 class KQuantOneMmqTests(Q8KernelHarness, unittest.TestCase):

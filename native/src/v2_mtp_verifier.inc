@@ -724,6 +724,12 @@ void qwen_forward_rows(
         const bool flat_q80=flat_q80_enabled&&type==8&&(input_size&255)!=0&&(input_size&31)==0&&
             rows>kQ8RowBatch&&runtime.int8_tensor_cores&&
             flyweight_gpu_kernel_available("q80_q8_mmq_k32")!=0;
+        // FLYWEIGHT_FEW_ROWS=0 keeps two to eight tokens on the kernels they
+        // had before q80_q8_gemm_few and f32_matmul_few.
+        static const bool few_rows=[]{
+            const char*setting=std::getenv("FLYWEIGHT_FEW_ROWS");
+            return !(setting&&setting[0]=='0');
+        }();
         const bool q8_width_ok=format&&(qwen_q8_row_fits(type,input_size)||flat_q80);
         if((experts>0?(rows<=8||batched_kernel):true)&&q8_width_ok&&
            format&&format->rows_q8_gate&&qwen_q8_head_enabled())
@@ -936,6 +942,19 @@ void qwen_forward_rows(
                 dense_trace(tiled_kernel);
                 return;
             }
+            // A verify pass's few tokens on the tensor cores, from three up:
+            // at two the per-row kernel is as fast. The narrow projections
+            // (512 outputs) are eight blocks here and slower than there.
+            if(few_rows&&type==8&&rows>2&&rows<=kQ8RowBatch&&output_size>=2048&&
+               (input_size&255)==0&&runtime.int8_tensor_cores&&matrix%16==0&&
+               small_q8%16==0&&small_q8_scales%8==0&&
+               flyweight_gpu_kernel_available("q80_q8_gemm_few")){
+                void*few_args[]={&matrix,&small_q8,&small_q8_scales,&output,
+                    &input_size,&output_size,&rows,&scale_stride};
+                launch("q80_q8_gemm_few",(output_size+63)/64,1,128,few_args);
+                dense_trace("q80_q8_gemm_few");
+                return;
+            }
             if(rows>1&&rows_kernel){
                 // The _r2.._r7 twins carry partial[] sized to the batch
                 // rather than to kQ8RowBatch; see FLYWEIGHT_Q8_MATVEC_ROWS.
@@ -1078,6 +1097,14 @@ void qwen_forward_rows(
             launch("f32_matmul_tiled64",(output_size+63)/64,
                    (static_cast<std::uint32_t>(rows)+63)/64,256,args);
             dense_trace("f32_matmul_tiled64");
+            return;
+        }
+        if(few_rows&&type==0&&rows>1&&rows<=kQ8RowBatch&&(input_size&3)==0&&
+           matrix%16==0&&input%16==0&&!flyweight_backend_is_cpu()&&
+           flyweight_gpu_kernel_available("f32_matmul_few")){
+            void*args[]={&matrix,&input,&output,&input_size,&output_size,&rows};
+            launch("f32_matmul_few",output_size,1,128,args);
+            dense_trace("f32_matmul_few");
             return;
         }
         if(format&&format->matmul_rows){
