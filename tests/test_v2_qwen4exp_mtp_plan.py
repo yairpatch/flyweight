@@ -160,6 +160,27 @@ class Qwen4ExpMtpDecodeTest(unittest.TestCase):
                 if min_p == 1.0:
                     self.assertEqual(int(info["mtp_draft_tokens"]), 0)
 
+    def test_short_draft_vocabulary_keeps_the_output(self) -> None:
+        """A draft scores only the first FLYWEIGHT_MTP_DRAFT_VOCAB tokens. The
+        verifier scores all of them, so the reply cannot change; which drafts
+        are made does, and a reply made of unlisted tokens goes back to the
+        whole head and drafts exactly as before.
+        """
+        plain, _ = self._generate(0)
+        keys = ("mtp_draft_tokens", "mtp_accepted_tokens", "mtp_rejected_tokens")
+        for min_p in (0.0, 0.05):
+            _, whole = self._generate(3, min_p)
+            for listed in ("0", "1", "48", "96", "1000"):
+                with self.subTest(min_p=min_p, listed=listed), mock.patch.dict(
+                    os.environ, {"FLYWEIGHT_MTP_DRAFT_VOCAB": listed}
+                ):
+                    drafted, info = self._generate(3, min_p)
+                    self.assertEqual(plain, drafted)
+                    self.assertGreater(int(info["mtp_draft_tokens"]), 0)
+                    if listed in ("0", "96", "1000"):
+                        self.assertEqual([info[key] for key in keys],
+                                         [whole[key] for key in keys])
+
     def test_prompt_chunks_build_the_same_draft_cache(self) -> None:
         """The draft block's K/V for a prompt is built a batch of rows at a
         time (append_draft_rows). A wrong one fails nothing -- the verifier
