@@ -84,6 +84,7 @@
 #include <exception>
 #include <set>
 #include <mutex>
+#include <numeric>
 #include <condition_variable>
 #include <memory>
 #include <queue>
@@ -9274,6 +9275,73 @@ inline void qwen_cpu_moe_slice(int total, int align, int member, int team,
     end = std::min(total, static_cast<int>(static_cast<long long>(units) * (member + 1) / team) * align);
 }
 
+// Reads a decode-team member's slice of routed experts, in the order and the
+// slices the CPU MoE computes them, so their weights are in that core's cache.
+struct QwenExpertReader {
+    int experts, hidden, intermediate;
+    const std::uint8_t* bases[3];
+    std::uint64_t expert_bytes[3], row_bytes[3];
+
+    QwenExpertReader(const FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer)
+        : experts(static_cast<int>(runtime.model->config.expert_count)),
+          hidden(static_cast<int>(runtime.model->config.hidden_size)),
+          intermediate(runtime.moe_intermediate) {
+        for (int role = 0; role < 3; ++role) {
+            const auto& t = runtime.model->tensors[layer.expert_tensors[role]];
+            bases[role] = tensor_data(*runtime.model, t);
+            expert_bytes[role] = t.size / experts;
+            row_bytes[role] = expert_bytes[role] /
+                static_cast<std::uint64_t>(role < 2 ? intermediate : hidden);
+        }
+    }
+    // How often a member looks for the stop. Coarse checks cost the layer the
+    // rest of a chunk and the region's exit after its routes land.
+    static std::uint64_t poll_bytes() {
+        static const std::uint64_t value = [] {
+            const char* s = std::getenv("FLYWEIGHT_MISS_PREFETCH_POLL");
+            return static_cast<std::uint64_t>(s ? std::max(64, std::atoi(s)) : 4096);
+        }();
+        return value;
+    }
+    // Returns the bytes read; ends early once `stopped()` says so.
+    template <class Stopped>
+    std::uint64_t read(const int* list, int count, int member, int size, Stopped&& stopped) const {
+        const std::uint64_t poll = poll_bytes();
+        std::uint64_t sink = 0, bytes = 0, since_poll = 0;
+        bool done = stopped();
+        for (int k = 0; k < count && !done; ++k) {
+            const int expert = list[k];
+            if (expert < 0 || expert >= experts) continue;
+            for (int role = 0; role < 3 && !done; ++role) {
+                int begin = 0, end = 0;
+                if (role < 2) qwen_cpu_moe_slice(intermediate, 1, member, size, begin, end);
+                else qwen_cpu_moe_slice(hidden, 4, member, size, begin, end);
+                const std::uint8_t* first = bases[role] +
+                    static_cast<std::uint64_t>(expert) * expert_bytes[role] +
+                    static_cast<std::uint64_t>(begin) * row_bytes[role];
+                const std::uint64_t span = static_cast<std::uint64_t>(end - begin) * row_bytes[role];
+                for (std::uint64_t offset = 0; offset < span; offset += 64) {
+                    sink += *reinterpret_cast<const std::uint64_t*>(first + offset);
+                    since_poll += 64;
+                    if (since_poll >= poll) {
+                        bytes += since_poll; since_poll = 0;
+                        if (stopped()) { done = true; break; }
+                    }
+                }
+            }
+        }
+        // Keep the loads: the sum is never used, but the compiler cannot know.
+#if defined(_MSC_VER) && !defined(__clang__)
+        // MSVC has no GNU inline asm; a volatile store forces the same sum.
+        volatile std::uint64_t keep = sink;
+        (void)keep;
+#else
+        __asm__ volatile("" : : "r"(sink) : "memory");
+#endif
+        return bytes + since_poll;
+    }
+};
+
 // Decode miss prefetch: while the GPU runs a layer's front, the decode team is
 // idle, so each member reads its slice of the experts the next routing is
 // predicted to send to the CPU, and the CPU MoE then finds them in L2 instead
@@ -9285,24 +9353,7 @@ std::uint64_t qwen_cpu_moe_prefetch(
     bool* stopped
 ) {
     if (count <= 0) return 0;
-    const int experts = runtime.model->config.expert_count;
-    const int hidden = runtime.model->config.hidden_size;
-    const int intermediate = runtime.moe_intermediate;
-    const std::uint8_t* bases[3];
-    std::uint64_t expert_bytes[3], row_bytes[3];
-    for (int role = 0; role < 3; ++role) {
-        const auto& t = runtime.model->tensors[layer.expert_tensors[role]];
-        bases[role] = tensor_data(*runtime.model, t);
-        expert_bytes[role] = t.size / experts;
-        row_bytes[role] = expert_bytes[role] / static_cast<std::uint64_t>(role < 2 ? intermediate : hidden);
-    }
-    // How often a member looks for the stop: the first member also queries
-    // the route event then. Coarse checks cost the layer the rest of a chunk
-    // and the region's exit after its routes land.
-    static const std::uint64_t miss_prefetch_poll_bytes = [] {
-        const char* s = std::getenv("FLYWEIGHT_MISS_PREFETCH_POLL");
-        return static_cast<std::uint64_t>(s ? std::max(64, std::atoi(s)) : 4096);
-    }();
+    const QwenExpertReader reader(runtime, layer);
     std::atomic<bool> stop{false};
     std::atomic<std::uint64_t> touched{0};
 #if defined(_OPENMP)
@@ -9317,40 +9368,12 @@ std::uint64_t qwen_cpu_moe_prefetch(
 #else
         const int member = 0, size = 1;
 #endif
-        std::uint64_t sink = 0, mine = 0, since_poll = 0;
-        for (int k = 0; k < count && !stop.load(std::memory_order_relaxed); ++k) {
-            const int expert = experts_list[k];
-            if (expert < 0 || expert >= experts) continue;
-            for (int role = 0; role < 3 && !stop.load(std::memory_order_relaxed); ++role) {
-                int begin = 0, end = 0;
-                if (role < 2) qwen_cpu_moe_slice(intermediate, 1, member, size, begin, end);
-                else qwen_cpu_moe_slice(hidden, 4, member, size, begin, end);
-                const std::uint8_t* first = bases[role] +
-                    static_cast<std::uint64_t>(expert) * expert_bytes[role] +
-                    static_cast<std::uint64_t>(begin) * row_bytes[role];
-                const std::uint64_t span = static_cast<std::uint64_t>(end - begin) * row_bytes[role];
-                for (std::uint64_t offset = 0; offset < span; offset += 64) {
-                    sink += *reinterpret_cast<const std::uint64_t*>(first + offset);
-                    since_poll += 64;
-                    if (since_poll >= miss_prefetch_poll_bytes) {
-                        mine += since_poll; since_poll = 0;
-                        if (member == 0 && should_stop())
-                            stop.store(true, std::memory_order_relaxed);
-                        if (stop.load(std::memory_order_relaxed)) break;
-                    }
-                }
-            }
-        }
-        mine += since_poll;
+        // The first member also queries the route event.
+        const std::uint64_t mine = reader.read(experts_list, count, member, size, [&] {
+            if (member == 0 && should_stop()) stop.store(true, std::memory_order_relaxed);
+            return stop.load(std::memory_order_relaxed);
+        });
         touched.fetch_add(mine, std::memory_order_relaxed);
-        // Keep the loads: the sum is never used, but the compiler cannot know.
-#if defined(_MSC_VER) && !defined(__clang__)
-        // MSVC has no GNU inline asm; a volatile store forces the same sum.
-        volatile std::uint64_t keep = sink;
-        (void)keep;
-#else
-        __asm__ volatile("" : : "r"(sink) : "memory");
-#endif
     }
     if (stopped) *stopped = stop.load();
     return touched.load();
@@ -27036,6 +27059,93 @@ static void qwen4exp_mtp_role_scales(FlyweightV2QwenRuntime& runtime) {
 // stops at the attention-boundary block input -- no inject gates, no MoE, no
 // head. Fusion and bookend shapes are the draft forward's; see the comment on
 // qwen4exp_mtp_draft.
+inline const char* qwen_q8_rows_kernel(const char* kernel, int rows);
+
+// The draft block's projections on the decode step's fused Q8 kernels where its
+// tensors are Q8_0. The int8 rounding of the activations can change a guess, but
+// the verify pass still decides every token.
+// FLYWEIGHT_MTP_FUSED=0 keeps the float chain for A/B.
+static bool qwen4exp_mtp_fused(const FlyweightV2QwenRuntime& runtime) {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("FLYWEIGHT_MTP_FUSED");
+        return !setting || setting[0] != '0';
+    }();
+    return enabled && !flyweight_backend_is_cpu();
+}
+
+static void qwen4exp_mtp_launch(
+    FlyweightV2QwenRuntime& runtime, const char* name, std::uint32_t gx, std::uint32_t gy,
+    std::uint32_t block, void** args, std::uint32_t shared = 0) {
+    if (flyweight_gpu_launch_named(name, gx, gy, block, shared, runtime.stream, args) != 0)
+        throw std::runtime_error(
+            std::string("native qwen4exp MTP CUDA kernel failed: ") + name);
+}
+
+// eh_proj on every stream: [normed embedding | stream s of the normed hidden]
+// -> streams[s]. The streams share the matrix, so one launch reads it once for
+// all of them. `pairs` holds hc_count rows of 2 * hidden floats, `q8` as many
+// bytes and `q8_scales` a float per 32 of them.
+static void qwen4exp_mtp_project_streams(
+    FlyweightV2QwenRuntime& runtime, std::uint64_t embedding, std::uint64_t normed_hidden,
+    std::uint64_t pairs, std::uint64_t q8, std::uint64_t q8_scales, std::uint64_t streams) {
+    int hidden = static_cast<int>(runtime.model->config.hidden_size);
+    int rows = static_cast<int>(runtime.model->config.hyper_connection_count);
+    int width = hidden * 2;
+    const auto index = runtime.mtp_special_tensors[0];
+    const auto* format = flyweight::v2::qwen_format(qwen_device_type(runtime, index));
+    const bool batched = qwen4exp_mtp_fused(runtime) && rows > 1 && rows <= 8 &&
+        qwen_device_type(runtime, index) == 8 && width % 256 == 0 &&
+        format && format->matvec_q8_rows;
+    const auto stride = static_cast<std::uint64_t>(hidden) * sizeof(float);
+    for (int stream = 0; stream < rows; ++stream) {
+        std::uint64_t source = normed_hidden + stream * stride;
+        std::uint64_t pair = batched ? pairs + 2 * stream * stride : pairs;
+        void* concat_args[] = {&embedding, &source, &pair, &hidden};
+        qwen4exp_mtp_launch(runtime, "qwen_concat_pair", (hidden + 255) / 256, 1, 256, concat_args);
+        if (!batched)
+            qwen_mtp_dense_projection(runtime, index, pair, streams + stream * stride, width, hidden);
+    }
+    if (!batched) return;
+    int scale_stride = width / 32 * 2;
+    void* quant_args[] = {&pairs, &q8, &q8_scales, &width, &scale_stride};
+    qwen4exp_mtp_launch(runtime, "quantize_q8_blocks_rows", (width + 255) / 256, rows, 256, quant_args);
+    std::uint64_t matrix = runtime.device_tensors[index];
+    void* rows_args[] = {&matrix, &q8, &q8_scales, &streams, &width, &hidden, &rows, &scale_stride};
+    qwen4exp_mtp_launch(runtime, qwen_q8_rows_kernel(format->matvec_q8_rows, rows),
+                        hidden, 1, qwen_q8_matvec_block(width), rows_args);
+}
+
+// A hyper-connection boundary behind its norm: down (and the inject logits),
+// silu, up and mix in the decode step's two launches. False when the mixers are
+// not Q8_0 and the caller runs its float chain.
+static bool qwen4exp_mtp_boundary(
+    FlyweightV2QwenRuntime& runtime, std::uint64_t down_index, std::uint64_t up_index,
+    std::uint64_t inject_index, std::uint64_t normed, std::uint64_t low, std::uint64_t gates,
+    std::uint64_t block_input, std::uint64_t q8, std::uint64_t q8_scales) {
+    int hidden = static_cast<int>(runtime.model->config.hidden_size);
+    int hc = static_cast<int>(runtime.model->config.hyper_connection_count);
+    int low_rank = static_cast<int>(runtime.model->config.hyper_connection_low_rank);
+    int wide = hc * hidden;
+    const bool has_inject = inject_index != std::numeric_limits<std::uint64_t>::max();
+    if (!qwen4exp_mtp_fused(runtime) || low_rank % 32 || wide % 32 ||
+        qwen_device_type(runtime, down_index) != 8 || qwen_device_type(runtime, up_index) != 8 ||
+        (has_inject && qwen_device_type(runtime, inject_index) != 8))
+        return false;
+    std::uint64_t down = runtime.device_tensors[down_index];
+    std::uint64_t up = runtime.device_tensors[up_index];
+    std::uint64_t inject = has_inject ? runtime.device_tensors[inject_index] : 0;
+    float divisor = static_cast<float>(hc);
+    void* quant_args[] = {&normed, &q8, &q8_scales, &wide};
+    qwen4exp_mtp_launch(runtime, "quantize_q8_blocks", wide / 32, 1, 32, quant_args);
+    void* down_args[] = {&q8, &q8_scales, &down, &inject, &low, &gates, &low_rank, &hc, &wide};
+    qwen4exp_mtp_launch(runtime, "qwen4_hc_down_inject_q8",
+                        (low_rank + (has_inject ? hc : 0) + 1) / 2, 1, 256, down_args);
+    void* up_args[] = {&low, &up, &normed, &block_input, &hc, &hidden, &low_rank, &divisor};
+    qwen4exp_mtp_launch(runtime, "qwen4_hc_up_mix_q8", (hidden + 7) / 8, 1, 256, up_args,
+                        static_cast<std::uint32_t>(low_rank * sizeof(float)));
+    return true;
+}
+
 void qwen4exp_mtp_append_pair(
     FlyweightV2QwenRuntime& runtime, std::uint32_t token,
     std::uint64_t input_hidden
@@ -27063,7 +27173,9 @@ void qwen4exp_mtp_append_pair(
     const auto embedding = take(hidden * sizeof(float));
     const auto normalized_embedding = take(hidden * sizeof(float));
     const auto normalized_hidden = take(hc_wide_size * sizeof(float));
-    const auto concatenated = take(2ULL * hidden * sizeof(float));
+    const auto pairs = take(2ULL * hc_wide_size * sizeof(float));
+    const auto pairs_q8 = take(2ULL * hc_wide_size);
+    const auto pairs_q8_scales = take(2ULL * hc_wide_size / 32 * sizeof(float));
     const auto hc_streams = take(hc_wide_size * sizeof(float));
     const auto hc_normed = take(hc_wide_size * sizeof(float));
     const auto hc_wide = take(hc_wide_size * sizeof(float));
@@ -27097,19 +27209,8 @@ void qwen4exp_mtp_append_pair(
                  normalized_embedding, hidden);
         rms_wide(input_hidden, runtime.device_tensors[runtime.mtp_special_tensors[2]],
                  normalized_hidden, hc_wide_size);
-        for (int stream = 0; stream < hc_count; ++stream) {
-            const auto stream_hidden =
-                normalized_hidden + static_cast<std::uint64_t>(stream) * hidden * sizeof(float);
-            const auto stream_out =
-                hc_streams + static_cast<std::uint64_t>(stream) * hidden * sizeof(float);
-            void* concat_args[] = {const_cast<std::uint64_t*>(&normalized_embedding),
-                                   const_cast<std::uint64_t*>(&stream_hidden),
-                                   const_cast<std::uint64_t*>(&concatenated),
-                                   const_cast<int*>(&hidden)};
-            launch("qwen_concat_pair", (hidden + 255) / 256, 1, concat_args);
-            qwen_mtp_dense_projection(runtime, runtime.mtp_special_tensors[0],
-                                      concatenated, stream_out, hidden * 2, hidden);
-        }
+        qwen4exp_mtp_project_streams(runtime, normalized_embedding, normalized_hidden,
+                                     pairs, pairs_q8, pairs_q8_scales, hc_streams);
         // Attention-boundary hc_pre, inject-less: only the block input is wanted.
         {
             auto norm_weights = runtime.device_tensors[layer.static_tensors[0]];
@@ -27117,6 +27218,9 @@ void qwen4exp_mtp_append_pair(
                                  const_cast<std::uint64_t*>(&hc_normed),
                                  const_cast<int*>(&hidden), const_cast<float*>(&epsilon)};
             launch("qwen4_group_rms", hc_count, 1, norm_args);
+            if (!qwen4exp_mtp_boundary(runtime, layer.hc_attn_down, layer.hc_attn_up,
+                                       std::numeric_limits<std::uint64_t>::max(), hc_normed,
+                                       hc_low, 0, normalized, pairs_q8, pairs_q8_scales)) {
             qwen_mtp_dense_projection(runtime, layer.hc_attn_down, hc_normed, hc_low,
                                       hc_wide_size, hc_low_rank);
             float divisor = static_cast<float>(hc_count);
@@ -27131,6 +27235,7 @@ void qwen4exp_mtp_append_pair(
                                 const_cast<std::uint64_t*>(&normalized),
                                 const_cast<int*>(&hc_count), const_cast<int*>(&hidden)};
             launch("qwen4_hc_mix", (static_cast<std::uint32_t>(hidden) + 255) / 256, 1, mix_args);
+            }
         }
         qwen_mtp_dense_projection(runtime, layer.static_tensors[2], normalized,
                                   keys, hidden, kv_size);
@@ -27469,7 +27574,9 @@ std::uint32_t qwen4exp_mtp_draft(
     const auto embedding = take(hidden_size * sizeof(float));
     const auto norm_embedding = take(hidden_size * sizeof(float));
     const auto norm_hidden = take(hc_wide_size * sizeof(float));
-    const auto concatenated = take(2ULL * hidden_size * sizeof(float));
+    const auto pairs = take(2ULL * hc_wide_size * sizeof(float));
+    const auto pairs_q8 = take(2ULL * hc_wide_size);
+    const auto pairs_q8_scales = take(2ULL * hc_wide_size / 32 * sizeof(float));
     const auto hc_streams = take(hc_wide_size * sizeof(float));
     const auto hc_normed = take(hc_wide_size * sizeof(float));
     const auto hc_wide = take(hc_wide_size * sizeof(float));
@@ -27527,6 +27634,9 @@ std::uint32_t qwen4exp_mtp_draft(
                              const_cast<std::uint64_t*>(&hc_normed),
                              const_cast<int*>(&hidden_size), const_cast<float*>(&epsilon)};
         launch("qwen4_group_rms", hc_count, 1, norm_args);
+        if (qwen4exp_mtp_boundary(runtime, down_index, up_index, inject_index, hc_normed, hc_low,
+                                  hc_gates, normalized, pairs_q8, pairs_q8_scales))
+            return;
         dense_index(down_index, hc_normed, hc_low, hc_wide_size, hc_low_rank);
         float divisor = static_cast<float>(hc_count);
         void* silu_args[] = {const_cast<std::uint64_t*>(&hc_low),
@@ -27566,19 +27676,8 @@ std::uint32_t qwen4exp_mtp_draft(
         rms_wide(input_hidden, runtime.device_tensors[runtime.mtp_special_tensors[2]],
                  norm_hidden, hc_wide_size);
         // eh_proj per stream, embedding half first and shared by every stream.
-        for (int stream = 0; stream < hc_count; ++stream) {
-            const auto stream_hidden =
-                norm_hidden + static_cast<std::uint64_t>(stream) * hidden_size * sizeof(float);
-            const auto stream_out =
-                hc_streams + static_cast<std::uint64_t>(stream) * hidden_size * sizeof(float);
-            void* concat_args[] = {const_cast<std::uint64_t*>(&norm_embedding),
-                                   const_cast<std::uint64_t*>(&stream_hidden),
-                                   const_cast<std::uint64_t*>(&concatenated),
-                                   const_cast<int*>(&hidden_size)};
-            launch("qwen_concat_pair", (hidden_size + 255) / 256, 1, concat_args);
-            dense_index(runtime.mtp_special_tensors[0], concatenated, stream_out,
-                        hidden_size * 2, hidden_size);
-        }
+        qwen4exp_mtp_project_streams(runtime, norm_embedding, norm_hidden,
+                                     pairs, pairs_q8, pairs_q8_scales, hc_streams);
 
         // --- attention (dense) -------------------------------------------------
         hc_pre(tensor(0), layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject);
@@ -30009,6 +30108,21 @@ struct QwenCpuMoeWorker {
     int doorbell_top_k = 0;
     std::uint64_t doorbell_stream = 0;
     std::vector<float> doorbell_activated;
+    // Doorbell miss prefetch (warm_next_layer): the job whose input the mapped
+    // block still holds, each layer's router in int8, and the scratch.
+    std::uint64_t warm_index = std::numeric_limits<std::uint64_t>::max();
+    int warm_rows = 0;
+    struct RouterCodes {
+        bool tried = false;
+        std::vector<signed char> codes;
+        std::vector<float> scales;
+    };
+    std::vector<RouterCodes> router_codes;
+    std::vector<QwenQ8KBlock> warm_input;
+    std::vector<float> warm_scores;
+    int warm_list[64]{};
+    int warm_count = 0;
+    std::uint64_t warm_layers = 0, warm_bytes = 0, warm_misses = 0, warm_predicted = 0;
     std::mutex error_mutex;
     std::exception_ptr error;
     std::thread thread;
@@ -30067,6 +30181,125 @@ struct QwenCpuMoeWorker {
         std::lock_guard<std::mutex> lock(error_mutex);
         if (!error) error = pending;
     }
+    // The layer's router as int8 rows, or null where the guess is not made: a
+    // router the CPU cannot read here, or a machine without AVX2.
+    const RouterCodes* router(const QwenLayerPlan& layer, std::uint32_t layer_number) {
+        if (router_codes.size() < runtime.layers.size()) router_codes.resize(runtime.layers.size());
+        if (layer_number >= router_codes.size()) return nullptr;
+        auto& entry = router_codes[layer_number];
+        if (entry.tried) return entry.codes.empty() ? nullptr : &entry;
+        entry.tried = true;
+        const std::size_t experts = runtime.model->config.expert_count;
+        const std::size_t hidden = runtime.model->config.hidden_size;
+        const std::size_t role = qwen_ffn_base(runtime, layer) + 1;  // ffn_gate_inp
+        if (role >= layer.static_tensors.size()) return nullptr;
+        const auto& tensor = runtime.model->tensors[layer.static_tensors[role]];
+        const std::size_t width = tensor.type == 0 ? 4 : tensor.type == 30 ? 2 : 0;
+        if (!(flyweight_cpu_features() & 1u) || hidden % 256 || !width || !experts ||
+            tensor.size != experts * hidden * width ||
+            layer.router_bias != std::numeric_limits<std::uint64_t>::max())
+            return nullptr;
+        const std::uint8_t* data = tensor_data(*runtime.model, tensor);
+        entry.scales.resize(experts);
+        entry.codes.resize(experts * hidden);
+        std::vector<float> row(hidden);
+        for (std::size_t expert = 0; expert < experts; ++expert) {
+            float largest = 0.0f;
+            for (std::size_t i = 0; i < hidden; ++i) {
+                const std::uint8_t* at = data + (expert * hidden + i) * width;
+                std::uint32_t bits = 0;
+                if (width == 4) std::memcpy(&bits, at, 4);
+                else { std::uint16_t half; std::memcpy(&half, at, 2); bits = std::uint32_t(half) << 16; }
+                std::memcpy(&row[i], &bits, 4);
+                largest = std::max(largest, std::fabs(row[i]));
+            }
+            const float scale = largest / 127.0f;
+            entry.scales[expert] = scale;
+            for (std::size_t i = 0; i < hidden; ++i)
+                entry.codes[expert * hidden + i] = static_cast<signed char>(
+                    scale > 0.0f ? std::lrintf(row[i] / scale) : 0);
+        }
+        return &entry;
+    }
+    // Decode miss prefetch on the doorbell. Between two rings the decode team
+    // has nothing to compute, so it guesses this layer's experts by scoring its
+    // router on the previous layer's input, which the mapped block still holds,
+    // and reads the likeliest ones the GPU does not have into its caches. Ends
+    // when the layer rings. Only what is in cache changes: the ring's own
+    // routes decide what is computed, so a wrong guess, or an input or table
+    // entry another thread is rewriting, costs time and nothing else.
+    template <class Rang>
+    void warm_next_layer(const DoorbellJob& job, int budget, Rang&& rang) {
+        const RouterCodes* codes = router(*job.layer, job.layer_number);
+        if (!codes || rang()) return;
+        auto& bell = runtime.doorbell;
+        const int experts = static_cast<int>(runtime.model->config.expert_count);
+        const int hidden = bell.hidden, rows = warm_rows;
+        const std::size_t table_row = static_cast<std::size_t>(job.layer_number) * experts;
+        if (table_row + experts > bell.table_host.size()) return;
+        const volatile std::int32_t* resident = bell.table_host.data() + table_row;
+        warm_input.resize(static_cast<std::size_t>(rows) * (hidden / 256));
+        warm_scores.resize(static_cast<std::size_t>(rows) * experts);
+        qwen_quantize_q8_k_avx2(
+            reinterpret_cast<const float*>(bell.host + bell.input_offset),
+            rows * hidden, warm_input.data());
+        const QwenExpertReader reader(runtime, *job.layer);
+        const int routes = std::min({doorbell_top_k, experts, 32});
+        const auto choose = [&] {
+            // Each row's likeliest experts by their share of its weight,
+            // summed over the rows; the GPU's own do not count.
+            thread_local std::vector<float> share;
+            thread_local std::vector<int> order;
+            share.assign(static_cast<std::size_t>(experts), 0.0f);
+            for (int row = 0; row < rows; ++row) {
+                const float* scores = warm_scores.data() + static_cast<std::size_t>(row) * experts;
+                order.resize(static_cast<std::size_t>(experts));
+                std::iota(order.begin(), order.end(), 0);
+                std::partial_sort(order.begin(), order.begin() + routes, order.end(),
+                    [&](int a, int b) {
+                        return scores[a] != scores[b] ? scores[a] > scores[b] : a < b;
+                    });
+                for (int rank = 0; rank < routes; ++rank)
+                    if (resident[order[rank]] < 0)
+                        share[order[rank]] += std::exp(scores[order[rank]] - scores[order[0]]);
+            }
+            while (warm_count < budget) {
+                const auto best = std::max_element(share.begin(), share.end());
+                if (!(*best > 0.0f)) break;
+                warm_list[warm_count++] = static_cast<int>(best - share.begin());
+                *best = 0.0f;
+            }
+        };
+        std::atomic<std::uint64_t> bytes{0};
+#if defined(_OPENMP)
+        const int team = qwen_cpu_decode_thread_count(runtime);
+        const QwenDecodeCaller decode_caller(team);
+#pragma omp parallel num_threads(team)
+#endif
+        {
+            qwen_pin_decode_member();
+#if defined(_OPENMP)
+            const int member = omp_get_thread_num(), size = omp_get_num_threads();
+#else
+            const int member = 0, size = 1;
+#endif
+            int begin = 0, end = 0;
+            qwen_cpu_moe_slice(experts, 1, member, size, begin, end);
+            qwen_router_scores_avx2(codes->codes.data(), codes->scales.data(), experts,
+                begin, end, warm_input.data(), rows, hidden, warm_scores.data());
+#if defined(_OPENMP)
+#pragma omp barrier
+#endif
+            if (member == 0 && !rang()) choose();
+#if defined(_OPENMP)
+#pragma omp barrier
+#endif
+            bytes.fetch_add(reader.read(warm_list, warm_count, member, size, rang),
+                            std::memory_order_relaxed);
+        }
+        ++warm_layers;
+        warm_bytes += bytes.load();
+    }
     void serve_doorbell(std::uint64_t index) {
         auto& bell = runtime.doorbell;
         const auto job = doorbell_jobs[index % kDoorbellRing];
@@ -30082,6 +30315,17 @@ struct QwenCpuMoeWorker {
             return static_cast<std::int32_t>(*seq - job.target) >= 0;
         };
         bool ok = !doorbell_abort.load(std::memory_order_acquire);
+        // How many predicted misses a layer reads ahead (0 turns it off).
+        static const int warm_budget = [] {
+            const char* s = std::getenv("FLYWEIGHT_MISS_PREFETCH");
+            return s ? std::max(0, std::min(64, std::atoi(s))) : 3;
+        }();
+        warm_count = 0;
+        if (ok && warm_budget && warm_rows && index > doorbell_base && index == warm_index + 1)
+            warm_next_layer(job, warm_budget, [&] {
+                return rang() || doorbell_abort.load(std::memory_order_relaxed);
+            });
+        warm_rows = 0;
         if (ok) {
             // A ring that is slow to come is either queued work WDDM has not
             // submitted yet -- flushed here -- or a stream that failed or ran
@@ -30140,6 +30384,9 @@ struct QwenCpuMoeWorker {
                             throw std::runtime_error("native doorbell: the router selected an invalid expert");
                         if (slot >= 0) continue;
                         if (qwen_route_tail_skip() > 0 && rank >= qwen_route_tail_skip()) continue;
+                        ++warm_misses;
+                        warm_predicted += std::find(warm_list, warm_list + warm_count, expert) !=
+                            warm_list + warm_count;
                         selected[count] = expert;
                         // qwen_cpu_moe applies the gate/up role scales itself; the
                         // down scale rides in the weight, as in the host split.
@@ -30156,6 +30403,16 @@ struct QwenCpuMoeWorker {
                         std::memset(row_output, 0, static_cast<std::size_t>(hidden) * sizeof(float));
                 }
                 computed = true;
+                warm_index = index;
+                warm_rows = job.rows;
+                static const bool trace = std::getenv("FLYWEIGHT_MISS_PREFETCH_TRACE") != nullptr;
+                if (trace && warm_layers && warm_layers % 4000 == 0)
+                    std::fprintf(stderr, "[miss-prefetch] doorbell: %llu layers, %.2f MiB a layer, "
+                        "%.1f%% of %llu misses guessed\n",
+                        static_cast<unsigned long long>(warm_layers),
+                        warm_bytes / 1048576.0 / warm_layers,
+                        100.0 * warm_predicted / std::max<std::uint64_t>(1, warm_misses),
+                        static_cast<unsigned long long>(warm_misses));
             } catch (...) {
                 record_error(std::current_exception());
                 computed = false;

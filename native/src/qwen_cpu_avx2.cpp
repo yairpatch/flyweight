@@ -1615,6 +1615,36 @@ void qwen_quant_dot_quad_avx2(
     else for(int i=0;i<4;++i)outputs[i]=0.0f;
 }
 
+void qwen_router_scores_avx2(
+    const signed char* codes, const float* scales, int experts, int first, int last,
+    const QwenQ8KBlock* inputs, int tokens, int elements, float* scores
+) {
+    const int blocks = elements / 256;
+    for (int row = first; row < last; ++row) {
+        const signed char* weights = codes + static_cast<std::size_t>(row) * elements;
+        for (int token = 0; token < tokens; ++token) {
+            const QwenQ8KBlock* input = inputs + static_cast<std::size_t>(token) * blocks;
+            float total = 0.0f;
+            for (int block = 0; block < blocks; ++block) {
+                __m256i sum = _mm256_setzero_si256();
+                for (int i = 0; i < 256; i += 16) {
+                    const __m256i w = _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i*>(weights + block * 256 + i)));
+                    const __m256i x = _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i*>(input[block].values + i)));
+                    sum = _mm256_add_epi32(sum, _mm256_madd_epi16(w, x));
+                }
+                alignas(32) int lanes[8];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), sum);
+                int dot = 0;
+                for (const int lane : lanes) dot += lane;
+                total += static_cast<float>(dot) * input[block].scale;
+            }
+            scores[static_cast<std::size_t>(token) * experts + row] = total * scales[row];
+        }
+    }
+}
+
 void qwen_quantize_q8_k_avx2(
     const float* input, int elements, QwenQ8KBlock* output
 ) {
