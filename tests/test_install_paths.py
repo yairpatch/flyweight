@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -184,6 +185,23 @@ class DoctorTests(unittest.TestCase):
         # Without a library the GPU cannot be probed; saying so beats repeating
         # the same failure as a second, unrelated-looking problem.
         self.assertIn("not probed", output)
+
+    def test_image_support_is_checked_without_blocking_text(self) -> None:
+        with patch("flyweight.cli._image_support", return_value="Pillow 1, numpy 2"):
+            code, output = self._run()
+        self.assertIn("[ok  ] image input: Pillow 1, numpy 2", output)
+        with patch("flyweight.cli._image_support", side_effect=ImportError("No module named 'PIL'")):
+            without, output = self._run()
+        self.assertEqual(without, code)
+        self.assertIn("[warn] image input: pictures will be left out", output)
+        self.assertIn("flyweight-llm[vision]", output)
+        # Nobody can pip install into the desktop app.
+        with (
+            patch("flyweight.cli._image_support", side_effect=ImportError("No module named 'PIL'")),
+            patch.object(sys, "frozen", True, create=True),
+        ):
+            _, output = self._run()
+        self.assertNotIn("flyweight-llm[vision]", output)
 
     def test_an_installed_copy_is_not_told_to_run_a_build_it_cannot(self) -> None:
         with (

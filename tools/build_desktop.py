@@ -7,7 +7,7 @@ person without Python downloads from the release page:
     Windows  dist/Flyweight-Setup-windows-x86_64.exe   (Inno Setup 6, per-user)
     Linux    dist/Flyweight-linux-x86_64.AppImage       (double-click to run)
 
-    pip install flyweight_llm-*.whl pyinstaller
+    pip install "$(ls flyweight_llm-*.whl)[vision]" pyinstaller
     python tools/build_desktop.py             # the bundle in dist/Flyweight/
     python tools/build_desktop.py --installer # ...and the installer / AppImage
 
@@ -55,6 +55,12 @@ def installed_package() -> Path:
 def bundle(package: Path, dist: Path, work: Path) -> Path:
     if importlib.util.find_spec("PyInstaller") is None:
         raise SystemExit("pip install pyinstaller")
+    # Nobody can pip install into the finished app, so what is optional in the
+    # wheel is not optional here.
+    missing = [name for name in ("PIL", "numpy") if importlib.util.find_spec(name) is None]
+    if missing:
+        raise SystemExit(f"{' and '.join(missing)} missing: the app could not read pictures. "
+                         "Install the wheel with its [vision] extra")
     entry = work / "flyweight_desktop.py"
     entry.parent.mkdir(parents=True, exist_ok=True)
     entry.write_text("from flyweight.desktop import main\nraise SystemExit(main())\n",
@@ -72,6 +78,9 @@ def bundle(package: Path, dist: Path, work: Path) -> Path:
         "--copy-metadata", "flyweight-llm",
         # The last-resort file dialog (`--pick`) when no zenity/kdialog exists.
         "--hidden-import", "tkinter",
+        # Picture decoding: Pillow finds its formats by name at run time.
+        "--collect-submodules", "PIL",
+        "--hidden-import", "numpy",
     ]
     # `_native`, the chat UI and the desktop page are plain directories, which
     # --collect-all does not reliably pick up; a bundle without them starts
@@ -84,8 +93,6 @@ def bundle(package: Path, dist: Path, work: Path) -> Path:
             raise SystemExit(f"{package / directory} is missing from this install")
         command += ["--add-data", f"{package / directory}{os.pathsep}flyweight/{directory}"]
     command += ["--add-data", f"{package / 'model_catalog.json'}{os.pathsep}flyweight"]
-    if importlib.util.find_spec("PIL") is not None:
-        command += ["--collect-submodules", "PIL"]
     if sys.platform == "win32":
         command += ["--windowed", "--icon", str(PACKAGING / "icons" / "flyweight.ico")]
     subprocess.run(command, check=True)

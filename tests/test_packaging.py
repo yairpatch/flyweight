@@ -19,6 +19,13 @@ check_wheel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check_wheel)
 
 
+desktop_spec = importlib.util.spec_from_file_location(
+    "build_desktop", ROOT / "tools" / "build_desktop.py")
+assert desktop_spec is not None and desktop_spec.loader is not None
+build_desktop = importlib.util.module_from_spec(desktop_spec)
+desktop_spec.loader.exec_module(build_desktop)
+
+
 def _wheel(directory: Path, *files: str) -> Path:
     path = directory / "flyweight_llm-1.2.3-py3-none-linux_x86_64.whl"
     with zipfile.ZipFile(path, "w") as archive:
@@ -76,3 +83,14 @@ def test_the_openmp_runtime_is_installed_beside_the_library(
     before = installed.stat().st_mtime_ns
     native_build._install_openmp(output, environment)
     assert installed.stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("absent", ["PIL", "numpy"])
+def test_the_desktop_app_is_not_built_without_picture_support(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absent: str) -> None:
+    monkeypatch.setattr(build_desktop.importlib.util, "find_spec",
+                        lambda name: None if name == absent else object())
+    monkeypatch.setattr(build_desktop.subprocess, "run",
+                        lambda *a, **k: pytest.fail("the build went ahead"))
+    with pytest.raises(SystemExit, match=absent):
+        build_desktop.bundle(tmp_path, tmp_path / "dist", tmp_path / "work")
