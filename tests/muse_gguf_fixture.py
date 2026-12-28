@@ -22,11 +22,14 @@ from pathlib import Path
 
 import numpy as np
 
+from tests.qwen4exp_gguf_fixture import pack_nvfp4
+
 GGUF_UINT32 = 4
 GGUF_FLOAT32 = 6
 GGUF_STRING = 8
 GGUF_ARRAY = 9
 GGML_F32 = 0
+GGML_NVFP4 = 40
 
 ALIGNMENT = 32
 
@@ -72,6 +75,8 @@ class MuseSpec:
         window_period: int = 4,
         logit_scale: float = 0.196_116_13,
         logit_softcap: float = 20.0,
+        # NVFP4 block projections, as the published NVFP4 checkpoints have.
+        nvfp4: bool = False,
     ):
         self.hidden = hidden
         self.layers = layers
@@ -84,6 +89,7 @@ class MuseSpec:
         self.window_period = window_period
         self.logit_scale = logit_scale
         self.logit_softcap = logit_softcap
+        self.nvfp4 = nvfp4
 
     def is_sliding(self, layer: int) -> bool:
         # The cycle ends on the full-attention layer: for period 4 that is
@@ -196,12 +202,17 @@ def build_muse_gguf(
     payloads = bytearray()
     for name, shape, data in tensors:
         offset = len(payloads)
+        packed = spec.nvfp4 and name.startswith("blk.") and len(shape) == 2
         infos += _string(name)
         infos += struct.pack("<I", len(shape))
         infos += b"".join(struct.pack("<Q", dim) for dim in shape)
-        infos += struct.pack("<IQ", GGML_F32, offset)
-        raw = np.ascontiguousarray(data, dtype=np.float32).tobytes()
-        assert len(raw) == int(np.prod(shape)) * 4, name
+        infos += struct.pack("<IQ", GGML_NVFP4 if packed else GGML_F32, offset)
+        if packed:
+            raw = pack_nvfp4(data)[0]
+            assert len(raw) == int(np.prod(shape)) // 64 * 36, name
+        else:
+            raw = np.ascontiguousarray(data, dtype=np.float32).tobytes()
+            assert len(raw) == int(np.prod(shape)) * 4, name
         payloads += raw
         payloads += b"\0" * ((-len(payloads)) % ALIGNMENT)
 

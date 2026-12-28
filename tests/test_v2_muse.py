@@ -9,7 +9,10 @@ through a real Unicode-aware engine rather than against pinned expectations.
 from __future__ import annotations
 
 import itertools
+import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -503,6 +506,64 @@ class MuseNativeTests(unittest.TestCase):
                 runtime.generate(prompt, 8, produced.append)
                 results[rows] = produced
         self.assertEqual(results["1"], results["256"])
+
+
+_NVFP4_RUN = """
+import ctypes, json, sys
+from flyweight.v2 import V2Model, _library
+path, free = sys.argv[1], int(sys.argv[2])
+pretend = _library().flyweight_gpu_memory_budget_pretend
+pretend.argtypes, pretend.restype = [ctypes.c_uint64, ctypes.c_uint64], None
+model = V2Model(path)
+runtime = model.native_runtime(context_limit=128, mtp_drafts=0)
+runtime.prepare()
+replies = []
+for tight in (free, 8 << 30):
+    # Only the first prompt meets the budget under test: a matrix keeps the
+    # path it started on, so room that appears later must not change a reply.
+    pretend(16 << 30, (16 << 30) - tight)
+    tokens = []
+    runtime.reset()
+    runtime.generate([(i * 37) % 90 + 4 for i in range(48)], 6, tokens.append)
+    replies.append(tokens)
+print(json.dumps(replies))
+"""
+
+
+class MuseNvfp4MemoryTests(unittest.TestCase):
+    """The tensor-core prompt path keeps a second copy of each matrix, outside
+    the memory plan. Windows grants an allocation the card has no room for and
+    pages the card, so the copies must stop at the budget by themselves."""
+
+    def _run(self, free: int, **environment):
+        completed = subprocess.run(
+            [sys.executable, "-c", _NVFP4_RUN, str(self.path), str(free)],
+            env=dict(os.environ, **environment), capture_output=True, text=True,
+            timeout=300)
+        self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
+        return (json.loads(completed.stdout.strip().splitlines()[-1]),
+                "no video memory for more" in completed.stderr)
+
+    @classmethod
+    def setUpClass(cls):
+        info = V2Model.gpu_info()
+        if not info["available"]:
+            raise unittest.SkipTest("native CUDA runtime is unavailable")
+        workspace = tempfile.TemporaryDirectory(prefix="flyweight-muse-nvfp4-")
+        cls.addClassCleanup(workspace.cleanup)
+        cls.path = Path(workspace.name) / "muse.gguf"
+        build_muse_gguf(cls.path, MuseSpec(nvfp4=True))
+
+    def test_copies_stop_at_the_memory_budget(self):
+        plain, _ = self._run(8 << 30, FLYWEIGHT_NVFP4_PREFILL_TC="0")
+        tight, refused = self._run(256 << 20)
+        if not refused:
+            self.skipTest("this GPU has no FP4 tensor cores")
+        self.assertEqual(tight, plain)
+        self.assertEqual(tight[0], tight[1])
+        roomy, refused = self._run(8 << 30)
+        self.assertFalse(refused)
+        self.assertEqual(roomy[0], roomy[1])
 
 
 @unittest.skipUnless(
