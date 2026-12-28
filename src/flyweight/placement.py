@@ -66,9 +66,13 @@ def format_placement(plan: Mapping[str, int]) -> str:
         if plan[key]:
             lines.append(f"  {label:<26}{_mib(plan[key])}")
     lines.append(f"  {'runtime arenas':<26}{_mib(itemised)}")
+    # Beside the budget, not in it: the auto-fit budget is what they left.
+    vision = plan["vision_weight_bytes"]
+    if vision:
+        lines.append(f"  {'vision weights':<26}{_mib(vision)}")
     measured = plan.get("gpu_used_by_prepare_bytes")
     if measured is not None:
-        lines.append(f"  {'other (measured)':<26}{_mib(max(0, measured - itemised))}")
+        lines.append(f"  {'other (measured)':<26}{_mib(max(0, measured - itemised - vision))}")
     if total:
         lines.append(f"  {'free after load':<26}{_mib(plan['gpu_free_bytes'])}")
 

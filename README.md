@@ -513,6 +513,13 @@ one token per 32x32 block), counted as prompt tokens, and never re-encoded
 when it sits inside a reused prefix. Without a tower an image part degrades
 to a visible `[image omitted]` note rather than failing the request.
 
+With Qwen3.8-Flash-Next and Qwen4-35B-A3B on a GPU that caches part of the
+experts, the tower waits in host RAM and borrows expert cache slots only while
+it reads a picture, so attaching it costs no VRAM; the first picture also builds
+that copy, about the size of the `mmproj` (twice that for an F16 one).
+Elsewhere the tower stays in VRAM, and the automatic memory budget leaves room
+for it. `FLYWEIGHT_VISION_BORROW=0` keeps it in VRAM everywhere.
+
 Mistral 5 reads its tower from Mistral's own checkpoint folder: served from
 that folder it is there already, and a GGUF (none published so far carries the
 tower) takes the folder as `--mmproj`. The tower runs on the GPU only, with

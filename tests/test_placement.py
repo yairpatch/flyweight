@@ -29,6 +29,15 @@ class PlacementReportTests(unittest.TestCase):
         self.assertRegex(text, r"other \(measured\)\s+50 MiB")
         self.assertIn("auto-fit", text)
 
+    def test_vision_weights_are_named_beside_the_budgeted_arenas(self) -> None:
+        text = format_placement(_plan(
+            expert_cache_bytes=5_000 * _MIB, vision_workspace_bytes=200 * _MIB,
+            vision_weight_bytes=860 * _MIB, gpu_used_by_prepare_bytes=6_100 * _MIB))
+        self.assertRegex(text, r"runtime arenas\s+5,200 MiB")
+        self.assertRegex(text, r"vision weights\s+860 MiB")
+        self.assertRegex(text, r"other \(measured\)\s+40 MiB")
+        self.assertNotIn("vision weights", format_placement(_plan()))
+
     def test_moe_cache_share_and_whole_layer_split(self) -> None:
         cached = format_placement(_plan(moe_layers=40, expert_mode=2,
                                         expert_cache_slots=2_560, expert_bundles=10_240))

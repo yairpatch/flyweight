@@ -832,6 +832,7 @@ struct QwenTaskImages {
     std::vector<QwenImageSpan> spans;
     std::vector<std::uint64_t> offsets;
     std::vector<std::uint64_t> devices;   // per image, zero until first prefilled
+    std::vector<std::vector<float>> rows; // per image, encoded but not yet on the device
     std::uint32_t planes = 1;
     bool encoded = false;
 };
@@ -1340,6 +1341,24 @@ struct FlyweightV2QwenRuntime {
     // and leaving it out let the cache take VRAM the first image then could
     // not get.
     std::uint64_t vision_workspace_bytes = 0;
+    // The tower's weights on the device. They are uploaded last, beside the
+    // budget rather than inside it, so every auto-fit takes them off the free
+    // memory it starts from (auto_fit_budget in prepare). An explicit --gpu-cache-mib
+    // is the caller's number and is left alone.
+    std::uint64_t vision_weight_bytes = 0;
+    // FLYWEIGHT_VISION_BORROW: with an expert cache, the tower and its
+    // workspace hold no VRAM of their own (both figures above are 0). Encoding
+    // borrows the cache's last vision_borrow_slots slots, the ones a prompt
+    // chunk lends itself right after. Holding them instead cost a 12 GB card
+    // 1.9 GiB of expert cache, and with it the wide prompt chunks: a 10K-token
+    // prompt took 8.2 s against 3.7 s. A cache too small to lend them retries
+    // with the tower resident.
+    bool vision_borrow = false;
+    bool vision_borrow_disabled = false;
+    bool vision_borrow_retry = false;
+    std::size_t vision_borrow_slots = 0;
+    std::uint64_t vision_borrow_weight_bytes = 0;
+    std::uint64_t vision_borrow_workspace_bytes = 0;
     flyweight::v2::workspace::QwenDecodeWorkspaceLayout decode_workspace_layout;
     flyweight::v2::workspace::QwenRowsWorkspaceLayout rows_workspace_layout;
     // Non-zero when the model's DeltaNet layers match the chunked prefill
@@ -2800,7 +2819,10 @@ static void qwen_vision_release(FlyweightV2QwenRuntime& runtime);
 static void qwen_vision_prepare(FlyweightV2QwenRuntime& runtime);
 static std::uint64_t vision_workspace_reservation(
     const flyweight::v2::VisionConfig& config, std::uint64_t max_tokens);
+static std::uint64_t vision_weight_reservation(const FlyweightV2Model& sidecar);
 static void qwen_task_encode_images(FlyweightV2QwenRuntime& runtime, QwenEngineTask& task);
+static void qwen_task_encode_ahead(FlyweightV2QwenRuntime& runtime, QwenEngineTask& task,
+                                   std::uint64_t first, std::uint64_t rows);
 static void qwen_task_free_images(QwenEngineTask& task);
 static void qwen_image_rows_apply(FlyweightV2QwenRuntime& runtime, std::uint64_t first, int rows,
                                   std::uint64_t hidden_rows, int hidden_size,
@@ -3125,6 +3147,10 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     runtime.prefill_profile=false;
     runtime.static_arena_bytes = runtime.workspace_bytes = 0;
     runtime.vision_workspace_bytes = 0;
+    runtime.vision_weight_bytes = 0;
+    runtime.vision_borrow = false;
+    runtime.vision_borrow_slots = 0;
+    runtime.vision_borrow_weight_bytes = runtime.vision_borrow_workspace_bytes = 0;
     runtime.decode_workspace_layout = {};
     runtime.rows_workspace_layout = {};
     runtime.prefill_workspace_layout = {};
@@ -22321,6 +22347,7 @@ int flyweight_v2_qwen_runtime_plan(const FlyweightV2QwenRuntime*runtime,Flyweigh
     out->static_weights_bytes=runtime->static_arena_bytes;
     out->workspace_bytes=runtime->workspace_bytes;
     out->vision_workspace_bytes=runtime->vision_workspace_bytes;
+    out->vision_weight_bytes=runtime->vision_weight_bytes;
     out->kv_state_bytes=runtime->slots_state_bytes;
     out->snapshot_bytes=slots*runtime->prefill_snapshots.size()*runtime->prefill_snapshot_bytes;
     out->expert_cache_bytes=runtime->expert_cache_bytes+runtime->expert_native_cache_bytes;
@@ -23015,6 +23042,34 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         // -- decided here so the budget estimate and the allocation later
         // cannot disagree. Callable more than once so the budget check can
         // search for a context that fits instead of refusing the request.
+        if(const auto*tower=runtime->model->vision_sidecar.get()){
+            runtime->vision_weight_bytes=vision_weight_reservation(*tower);
+            // Planned here rather than at prepare: the tower is uploaded after
+            // the decoder is placed, by which point the expert cache has taken
+            // every free byte, and a 233 MiB workspace that would have fit at
+            // startup fails in the middle of the first image request instead.
+            if(runtime->options.vision_max_tokens)
+                runtime->vision_workspace_bytes=vision_workspace_reservation(
+                    tower->vision,runtime->options.vision_max_tokens);
+            const char*setting=std::getenv("FLYWEIGHT_VISION_BORROW");
+            runtime->vision_borrow=runtime->qwen4exp&&
+                !runtime->vision_borrow_disabled&&!runtime->options.strict_resident&&
+                runtime->vision_workspace_bytes&&
+                (setting?setting[0]!='0':!flyweight_backend_is_cpu());
+            if(runtime->vision_borrow){
+                runtime->vision_borrow_weight_bytes=
+                    std::exchange(runtime->vision_weight_bytes,0);
+                runtime->vision_borrow_workspace_bytes=
+                    std::exchange(runtime->vision_workspace_bytes,0);
+            }
+        }
+        runtime->vision_borrow_retry=false;
+        runtime->vision_borrow_slots=0;
+        // Free memory an auto-fit may plan with, `margin` left over.
+        const auto auto_fit_budget=[&](std::uint64_t free_memory,std::uint64_t margin){
+            const std::uint64_t kept=margin+runtime->vision_weight_bytes;
+            return free_memory>kept?free_memory-kept:std::uint64_t{0};
+        };
         auto plan_slots=[&](std::uint64_t context){
             runtime->options.context_limit=context;
             geometry_context=context;
@@ -23366,7 +23421,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     // 32 -> 41 tok/s, and the later allocation check still
                     // stands to refuse a plan that truly does not fit.
                     const std::uint64_t margin=std::max<std::uint64_t>(384ull*1024*1024,gi.total_memory/32);
-                    budget=gi.free_memory>margin?gi.free_memory-margin:0;
+                    budget=auto_fit_budget(gi.free_memory,margin+runtime->vision_workspace_bytes);
                 }
             }
             // The workspace, KV state and staging still have to fit alongside
@@ -23446,8 +23501,8 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 if(gpu_probe(check,runtime->options.device)==0&&check.free_memory>0){
                     // The allocation-check margin, as the pass below takes it.
                     const std::uint64_t check_margin=qwen_auto_fit_margin(check.total_memory);
-                    check_budget=check.free_memory>check_margin
-                        ?check.free_memory-check_margin:0;
+                    check_budget=auto_fit_budget(
+                        check.free_memory,check_margin+runtime->vision_workspace_bytes);
                 }
                 // How far the current plan is over the tighter of the two
                 // budgets the passes below spill against, with nothing spilled.
@@ -23650,8 +23705,8 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 FlyweightV2GpuInfo check{};
                 if(gpu_probe(check,runtime->options.device)==0&&check.free_memory>0){
                     const std::uint64_t check_margin=qwen_auto_fit_margin(check.total_memory);
-                    const std::uint64_t check_budget=check.free_memory>check_margin
-                        ?check.free_memory-check_margin:0;
+                    const std::uint64_t check_budget=auto_fit_budget(
+                        check.free_memory,check_margin+runtime->vision_workspace_bytes);
                     // Alignment and the prefill-stream arena are sized after
                     // this point. A small pad keeps a plan that lands on the
                     // budget from failing the check by a rounding error.
@@ -24126,7 +24181,8 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 FlyweightV2GpuInfo gi{};
                 if(gpu_probe(gi,runtime->options.device)==0&&gi.free_memory>0){
                     const std::uint64_t margin=qwen_auto_fit_margin(gi.total_memory);
-                    if(gi.free_memory>margin)auto_budget=gi.free_memory-margin;
+                    auto_budget=auto_fit_budget(
+                        gi.free_memory,margin+runtime->vision_workspace_bytes);
                 }
             }
             const std::uint64_t requant_slots=qwen_spec_drafts(*runtime)?1:
@@ -24518,14 +24574,6 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             runtime->mova_stage_bytes=
                 runtime->mova_slot_bytes*runtime->model->config.value_expert_used_count;
         }
-        // Planned here rather than at prepare: the tower is uploaded after the
-        // decoder is placed, by which point the expert cache has taken every
-        // free byte, and a 233 MiB workspace that would have fit at startup
-        // fails in the middle of the first image request instead.
-        if(runtime->model->vision_sidecar&&runtime->options.vision_max_tokens)
-            runtime->vision_workspace_bytes=vision_workspace_reservation(
-                runtime->model->vision_sidecar->vision,
-                runtime->options.vision_max_tokens);
         const auto base_total=runtime->vision_workspace_bytes+runtime->static_arena_bytes+runtime->workspace_bytes+runtime->slots_state_bytes+runtime->expert_staging_bytes+runtime->mova_workspace_bytes+slot_count*runtime->prefill_snapshots.size()*runtime->prefill_snapshot_bytes+runtime->host_ffn_stage_bytes+qwen_stream_base_bytes(*runtime);
         const char* nvfp4_persistent_env =
             std::getenv("FLYWEIGHT_NVFP4_PERSISTENT");
@@ -24567,7 +24615,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 // Leave headroom for the CUDA context, activations and other
                 // apps (qwen_auto_fit_margin).
                 const std::uint64_t margin=qwen_auto_fit_margin(gi.total_memory);
-                if(gi.free_memory>margin)gpu_budget=gi.free_memory-margin;
+                gpu_budget=auto_fit_budget(gi.free_memory,margin);
             }
         }
         runtime->plan_gpu_budget=gpu_budget;
@@ -25144,6 +25192,24 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             }
         }
         if(runtime->expert_slot_bytes)runtime->expert_slots.resize(runtime->expert_cache_bytes/runtime->expert_slot_bytes);
+        if(runtime->vision_borrow){
+            // Under the prompt lend's 85% ceiling, for the same reason.
+            const auto slots=runtime->expert_slots.size();
+            const auto slot_bytes=runtime->expert_slot_bytes;
+            const std::uint64_t bytes=runtime->vision_borrow_weight_bytes+
+                runtime->vision_borrow_workspace_bytes;
+            const std::uint64_t need=slot_bytes?(bytes+slot_bytes-1)/slot_bytes:0;
+            if(!need||need*100>slots*85||!runtime->whole_expert_layer_slots.empty())
+                runtime->vision_borrow_retry=true;
+            else{
+                runtime->vision_borrow_slots=static_cast<std::size_t>(need);
+                std::fprintf(stderr,
+                    "[flyweight] the image model stays in RAM and borrows %zu of %zu "
+                    "expert slots (%llu MiB) while it reads a picture\n",
+                    runtime->vision_borrow_slots,slots,
+                    static_cast<unsigned long long>(need*slot_bytes/(1024ull*1024)));
+            }
+        }
         if(runtime->prefill_lend){
             // Lend at most 85% of the slots (Basalt's ceiling), so the cache
             // keeps a working set through the prompt; below that, or with no
@@ -25862,9 +25928,15 @@ int flyweight_v2_qwen_runtime_prepare(FlyweightV2QwenRuntime*runtime){
     const auto expert_mode=runtime->expert_mode;
     const auto moe_device=runtime->options.moe_device;
     int status=qwen_runtime_prepare_once(runtime);
-    for(int attempt=0;attempt<2&&
-        (runtime->prefill_lend_retry||runtime->prefill_rows_retry);++attempt){
-        if(runtime->prefill_lend_retry){
+    for(int attempt=0;attempt<3&&
+        (runtime->vision_borrow_retry||runtime->prefill_lend_retry||
+         runtime->prefill_rows_retry);++attempt){
+        if(runtime->vision_borrow_retry){
+            std::fprintf(stderr,
+                "[flyweight] the expert cache is too small to lend the image model "
+                "its slots; keeping the image model in VRAM\n");
+            runtime->vision_borrow_disabled=true;
+        }else if(runtime->prefill_lend_retry){
             std::fprintf(stderr,
                 "[flyweight] the expert cache is too small to lend the prefill "
                 "workspace; keeping it in its own allocation\n");
@@ -25875,6 +25947,7 @@ int flyweight_v2_qwen_runtime_prepare(FlyweightV2QwenRuntime*runtime){
                 "cache; using 1024-row chunks\n",runtime->prefill_rows);
             runtime->prefill_rows_cap=1024;
         }
+        runtime->vision_borrow_retry=false;
         runtime->prefill_lend_retry=false;
         runtime->prefill_rows_retry=false;
         release_qwen_device(*runtime);
@@ -28639,7 +28712,9 @@ static bool qwen_layer_streams_whole(
 // that may still be landing in the slots ride the prefetch stream.
 // The lend's three sizes: the wide tier, a chunk-sized workspace (with the
 // stream behind it when that is lent), or the stream alone for short chunks.
-enum class QwenLendKind { stream, rows, wide };
+// The vision tower takes its own number of them, between chunks
+// (QwenVisionOnDevice).
+enum class QwenLendKind { stream, rows, wide, vision };
 static void qwen_lend_expert_cache_tail(FlyweightV2QwenRuntime& runtime, QwenLendKind kind) {
     if (runtime.prefetch_stream &&
         flyweight_gpu_stream_sync(runtime.prefetch_stream) != 0)
@@ -28648,6 +28723,7 @@ static void qwen_lend_expert_cache_tail(FlyweightV2QwenRuntime& runtime, QwenLen
     const auto first = slots -
         (kind == QwenLendKind::wide ? runtime.wide_chunk_slots
          : kind == QwenLendKind::rows ? runtime.prefill_lend_slots
+         : kind == QwenLendKind::vision ? runtime.vision_borrow_slots
          : runtime.stream_lend_small_slots);
     for (std::size_t index = first; index < slots; ++index) {
         auto& slot = runtime.expert_slots[index];
@@ -28662,6 +28738,10 @@ static void qwen_lend_expert_cache_tail(FlyweightV2QwenRuntime& runtime, QwenLen
         runtime.expert_cache + static_cast<std::uint64_t>(first) * runtime.expert_slot_bytes;
     if (kind == QwenLendKind::stream) {
         runtime.stream_lend_small_base = base;
+    } else if (kind == QwenLendKind::vision) {
+        // A short prompt would otherwise get the short seed on a cache that
+        // the picture has emptied.
+        runtime.wide_chunk_emptied_cache = true;
     } else {
         runtime.prefill_lend_base = base;
         runtime.prefill_lend_active = true;
@@ -31535,6 +31615,12 @@ static void qwen_doorbell_settle(
         std::uint64_t bundle = 0;
         for (int role = 0; role < 3; ++role)
             bundle += runtime.model->tensors[plan.expert_tensors[role]].size / experts;
+        // Publishing the batch these bundles last carried only made the decode
+        // stream wait for its copies: this token can be enqueued before the GPU
+        // reaches that wait, with a copy still reading the bundle.
+        if (staged == 0 && batch.staging && batch.event &&
+            flyweight_gpu_event_sync(batch.event) != 0)
+            throw std::runtime_error("native doorbell: admission fence failed");
         if (staged + bundle > batch.staging_bytes) {
             // Sized for the cap on first need; a batch never outgrows it.
             if (staged != 0)
@@ -38395,6 +38481,9 @@ int flyweight_v2_qwen_engine_step(FlyweightV2QwenRuntime*runtime,FlyweightV2Qwen
                 qwen_switch_sequence(*runtime,task.slot);
                 runtime->cache_admission_enabled=false;
                 bool done=false;
+                // One unit reads a chunk, then at most 64 tokens one by one.
+                qwen_task_encode_ahead(*runtime,task,task.index,
+                    std::uint64_t{64}+std::max(runtime->prefill_rows,runtime->wide_chunk_rows));
                 // The prefilling task's images are read by the row overlay;
                 // the pointer must not outlive this call, exception or not.
                 runtime->active_task=&task;

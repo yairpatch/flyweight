@@ -10,6 +10,7 @@
 // Patches are ordered window-major -- the four patches of each merge window
 // are consecutive -- which is what lets the merger see a window as one row
 // of `4 * embedding_length` without a gather.
+#include <functional>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -104,6 +105,16 @@ struct VisionTowerState {
     std::uint64_t weight_bytes = 0;
     // Per-image workspace, grown on demand.
     std::uint64_t workspace = 0, workspace_bytes = 0;
+    // A borrowed tower owns no device memory. Its weights live in `host` and
+    // are copied into the expert cache's tail slots (always the same ones, so
+    // the addresses above are fixed at prepare) for as long as it encodes.
+    bool borrowed = false;
+    bool on_device = false;                    // the weights can be read now
+    std::uint64_t base = 0, cursor = 0, capacity = 0;
+    std::uint8_t* host = nullptr;              // built for the first image
+    bool host_pinned = false;
+    std::vector<std::uint8_t> host_pageable;   // when it cannot be pinned
+    std::vector<std::function<void()>> fills;  // while `host` is being built
 };
 
 // Pixel dimensions an image is resized to before patching: the Qwen

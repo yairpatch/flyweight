@@ -2,8 +2,10 @@
 // stream with the corpus kernels. Included by v2_runtime.cpp after the model
 // and runtime structs; see plans/qwen-vision.md for the computation.
 //
-// The tower's weights are uploaded once at prepare (bf16 matrices straight
-// from the mapping, everything else widened to f32); an image is patched on
+// The tower's weights are bf16 matrices straight from the mapping and
+// everything else widened to f32. They stay on the device from prepare on, or
+// (qwen4exp with an expert cache) are copied into borrowed cache slots for
+// each prompt chunk that brings new images; an image is patched on
 // the host, pushed through the blocks, merged 2x2 and projected into the
 // language model's width, one f32 row per merged token.
 
@@ -30,13 +32,42 @@ static std::uint64_t vision_element_count(const Tensor& tensor) {
     return count;
 }
 
+static std::uint64_t vision_aligned(std::uint64_t bytes) {
+    return (bytes + 255) & ~static_cast<std::uint64_t>(255);
+}
+
 static std::uint64_t vision_device_alloc(VisionTowerState& tower, std::uint64_t bytes) {
+    if (tower.borrowed) {
+        const std::uint64_t at = tower.cursor;
+        tower.cursor += vision_aligned(bytes);
+        if (tower.cursor > tower.capacity)
+            throw std::runtime_error("vision tower is larger than its reservation");
+        tower.weight_bytes += bytes;
+        return tower.base + at;
+    }
     std::uint64_t pointer = 0;
     if (flyweight_gpu_alloc(bytes, &pointer) != 0 || !pointer)
         throw std::runtime_error("vision tower device allocation failed");
     tower.allocations.push_back(pointer);
     tower.weight_bytes += bytes;
     return pointer;
+}
+
+// `fill` writes a tensor's `bytes` as the kernels read them. A borrowed tower
+// runs it only while its host copy is being built, and then on any thread.
+static void vision_store(VisionTowerState& tower, std::uint64_t pointer, std::uint64_t bytes,
+                         const std::string& name, std::function<void(std::uint8_t*)> fill) {
+    if (tower.borrowed) {
+        if (tower.host)
+            tower.fills.push_back([fill = std::move(fill), at = tower.host + (pointer - tower.base)] {
+                fill(at);
+            });
+        return;
+    }
+    std::vector<std::uint8_t> staged(bytes);
+    fill(staged.data());
+    if (flyweight_gpu_upload_sync(pointer, staged.data(), bytes) != 0)
+        throw std::runtime_error("vision tower upload failed for " + name);
 }
 
 // Any tensor widened to f32 on the device.
@@ -47,12 +78,14 @@ static std::uint64_t vision_upload_f32(VisionTowerState& tower, const FlyweightV
         throw std::runtime_error("mmproj tensor " + tensor.name + " has " +
                                  std::to_string(elements) + " elements, expected " +
                                  std::to_string(expected_elements));
-    std::vector<float> widened(elements);
     const auto* source = tensor_data(sidecar, tensor);
-    for (std::uint64_t i = 0; i < elements; ++i) widened[i] = tensor_value(source, tensor.type, i);
+    const auto type = tensor.type;
     const std::uint64_t pointer = vision_device_alloc(tower, elements * sizeof(float));
-    if (flyweight_gpu_upload_sync(pointer, widened.data(), elements * sizeof(float)) != 0)
-        throw std::runtime_error("vision tower upload failed for " + tensor.name);
+    vision_store(tower, pointer, elements * sizeof(float), tensor.name,
+                 [source, type, elements](std::uint8_t* out) {
+        auto* widened = reinterpret_cast<float*>(out);
+        for (std::uint64_t i = 0; i < elements; ++i) widened[i] = tensor_value(source, type, i);
+    });
     return pointer;
 }
 
@@ -66,21 +99,42 @@ static VisionMatrix vision_upload_matrix(VisionTowerState& tower, const Flyweigh
     if (tensor.type == 30) {
         matrix.bf16 = true;
         matrix.device = vision_device_alloc(tower, tensor.size);
-        if (flyweight_gpu_upload_sync(matrix.device, tensor_data(sidecar, tensor), tensor.size) != 0)
-            throw std::runtime_error("vision tower upload failed for " + tensor.name);
+        const auto* source = tensor_data(sidecar, tensor);
+        const std::uint64_t bytes = tensor.size;
+        vision_store(tower, matrix.device, bytes, tensor.name, [source, bytes](std::uint8_t* out) {
+            std::memcpy(out, source, bytes);
+        });
     } else {
         matrix.device = vision_upload_f32(tower, sidecar, tensor, rows * columns);
     }
     return matrix;
 }
 
+// What qwen_vision_prepare will upload, known before the decoder is placed: a
+// bf16 matrix as stored, everything else widened to f32. The position table
+// stays on the host, and the patch embedding's two slices become one.
+static std::uint64_t vision_weight_reservation(const FlyweightV2Model& sidecar) {
+    std::uint64_t bytes = 0;
+    for (const auto& tensor : sidecar.tensors) {
+        const auto& name = tensor.name;
+        if (name == "v.position_embd.weight" || name == "v.patch_embd.weight.1") continue;
+        const bool matrix = tensor.shape.size() == 2 && name != "v.patch_embd.weight";
+        bytes += vision_aligned(matrix && tensor.type == 30
+            ? tensor.size : vision_element_count(tensor) * sizeof(float));
+    }
+    return bytes;
+}
+
 static void qwen_vision_release(FlyweightV2QwenRuntime& runtime) {
     auto& tower = runtime.vision_tower;
     for (const auto pointer : tower.allocations) flyweight_gpu_free(pointer);
     tower.allocations.clear();
-    if (tower.workspace) flyweight_gpu_free(tower.workspace);
+    if (tower.workspace && !tower.borrowed) flyweight_gpu_free(tower.workspace);
+    if (tower.host && tower.host_pinned) flyweight_gpu_host_free(tower.host);
     tower = VisionTowerState{};
 }
+
+static void qwen_vision_build(FlyweightV2QwenRuntime& runtime);
 
 static void qwen_vision_prepare(FlyweightV2QwenRuntime& runtime) {
     const FlyweightV2Model* sidecar = runtime.model->vision_sidecar.get();
@@ -89,6 +143,17 @@ static void qwen_vision_prepare(FlyweightV2QwenRuntime& runtime) {
     flyweight::v2::validate_vision_config(config);
     auto& tower = runtime.vision_tower;
     qwen_vision_release(runtime);
+    if (runtime.vision_borrow_slots) {
+        // Lays the tower out and checks every tensor, but copies nothing.
+        tower.borrowed = true;
+        tower.base = runtime.expert_cache +
+            (runtime.expert_slots.size() - runtime.vision_borrow_slots) * runtime.expert_slot_bytes;
+        tower.capacity = runtime.vision_borrow_weight_bytes;
+        tower.workspace = tower.base + tower.capacity;
+        tower.workspace_bytes = runtime.vision_borrow_workspace_bytes;
+        qwen_vision_build(runtime);
+        return;
+    }
     // The workspace goes first, at the size the budget was told about. Taking
     // it here, at load, is the whole point: on first use the expert cache has
     // already taken what was free, and this allocation is the one that fails.
@@ -104,6 +169,16 @@ static void qwen_vision_prepare(FlyweightV2QwenRuntime& runtime) {
         }
         tower.workspace_bytes = runtime.vision_workspace_bytes;
     }
+    qwen_vision_build(runtime);
+    tower.on_device = true;
+}
+
+// Give every weight its address and store it (see vision_store).
+static void qwen_vision_build(FlyweightV2QwenRuntime& runtime) {
+    const FlyweightV2Model* sidecar = runtime.model->vision_sidecar.get();
+    const VisionConfig& config = sidecar->vision;
+    auto& tower = runtime.vision_tower;
+    tower.cursor = tower.weight_bytes = 0;
     const std::uint64_t width = config.embedding_length, ffn = config.feed_forward_length;
     const std::uint64_t patch_inputs = 3ull * config.patch_size * config.patch_size;
     const std::uint64_t merged = width * config.spatial_merge_size * config.spatial_merge_size;
@@ -119,17 +194,17 @@ static void qwen_vision_prepare(FlyweightV2QwenRuntime& runtime) {
         if (vision_element_count(first) != elements ||
             (second && vision_element_count(*second) != elements))
             throw std::runtime_error("mmproj patch embedding does not match the declared geometry");
-        std::vector<float> summed(elements);
-        const auto* data = tensor_data(*sidecar, first);
-        for (std::uint64_t i = 0; i < elements; ++i) summed[i] = tensor_value(data, first.type, i);
-        if (second) {
-            const auto* other = tensor_data(*sidecar, *second);
-            for (std::uint64_t i = 0; i < elements; ++i) summed[i] += tensor_value(other, second->type, i);
-        }
         tower.patch.bf16 = false;
         tower.patch.device = vision_device_alloc(tower, elements * sizeof(float));
-        if (flyweight_gpu_upload_sync(tower.patch.device, summed.data(), elements * sizeof(float)) != 0)
-            throw std::runtime_error("vision tower upload failed for the patch embedding");
+        vision_store(tower, tower.patch.device, elements * sizeof(float), "the patch embedding",
+                     [sidecar, &first, second, elements](std::uint8_t* out) {
+            auto* summed = reinterpret_cast<float*>(out);
+            const auto* data = tensor_data(*sidecar, first);
+            for (std::uint64_t i = 0; i < elements; ++i) summed[i] = tensor_value(data, first.type, i);
+            if (!second) return;
+            const auto* other = tensor_data(*sidecar, *second);
+            for (std::uint64_t i = 0; i < elements; ++i) summed[i] += tensor_value(other, second->type, i);
+        });
         tower.patch_bias = vision_upload_f32(
             tower, *sidecar, vision_require_tensor(*sidecar, "v.patch_embd.bias"), width);
     }
@@ -194,10 +269,90 @@ static void qwen_vision_prepare(FlyweightV2QwenRuntime& runtime) {
     tower.merger_fc2_bias = vision_upload_f32(tower, *sidecar, vision_require_tensor(*sidecar, "mm.2.bias"), projection);
     tower.ready = true;
     if (std::getenv("FLYWEIGHT_VISION_TRACE"))
-        std::fprintf(stderr, "[vision] tower ready: %u blocks, %.1f MiB on device%s\n",
+        std::fprintf(stderr, "[vision] tower ready: %u blocks, %.1f MiB %s%s\n",
                      config.block_count, tower.weight_bytes / 1048576.0,
+                     tower.borrowed ? (tower.host ? "in RAM" : "laid out") : "on device",
                      config.deepstack_layers.empty() ? "" : ", deepstack");
 }
+
+// Build a borrowed tower's host copy, in pinned memory when there is enough.
+static void qwen_vision_build_host(FlyweightV2QwenRuntime& runtime) {
+    auto& tower = runtime.vision_tower;
+    if (tower.host) return;
+    void* pointer = nullptr;
+    if (flyweight_gpu_host_alloc(tower.capacity, &pointer) == 0 && pointer) {
+        tower.host = static_cast<std::uint8_t*>(pointer);
+        tower.host_pinned = true;
+    } else {
+        tower.host_pageable.resize(tower.capacity);
+        tower.host = tower.host_pageable.data();
+    }
+    try {
+        qwen_vision_build(runtime);
+        // Widening a gigabyte of half floats takes seconds on one thread.
+        std::atomic<std::size_t> next{0};
+        const auto work = [&] {
+            for (std::size_t i; (i = next.fetch_add(1)) < tower.fills.size();) tower.fills[i]();
+        };
+        std::vector<std::thread> threads;
+        const auto count = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+        try {
+            for (unsigned i = 1; i < count; ++i) threads.emplace_back(work);
+        } catch (const std::system_error&) {}  // fewer threads do the same work
+        work();
+        for (auto& thread : threads) thread.join();
+        tower.fills.clear();
+    } catch (...) {
+        // Never leave a half-built copy for the next image to use.
+        tower.fills.clear();
+        if (tower.host_pinned) flyweight_gpu_host_free(tower.host);
+        tower.host = nullptr;
+        tower.host_pinned = false;
+        tower.host_pageable = {};
+        throw;
+    }
+}
+
+// Holds the tower on the device while images are encoded. A resident tower is
+// always there; a borrowed one takes the expert cache's tail slots, which come
+// back empty. It must end before a prompt chunk borrows the same slots.
+struct QwenVisionOnDevice {
+    FlyweightV2QwenRuntime& runtime;
+    bool borrowed;
+    explicit QwenVisionOnDevice(FlyweightV2QwenRuntime& value)
+        : runtime(value), borrowed(value.vision_tower.borrowed) {
+        auto& tower = runtime.vision_tower;
+        if (!borrowed) return;
+        if (runtime.prefill_lend_active || runtime.stream_lend_small_base || tower.on_device)
+            throw std::runtime_error("the expert cache slots for the vision tower are in use");
+        const auto started = std::chrono::steady_clock::now();
+        qwen_vision_build_host(runtime);
+        // Queued work may still read the experts in these slots.
+        if (flyweight_gpu_stream_sync(runtime.stream) != 0)
+            throw std::runtime_error("vision tower fence failed");
+        qwen_lend_expert_cache_tail(runtime, QwenLendKind::vision);
+        const int status = tower.host_pinned
+            ? flyweight_gpu_upload(tower.base, tower.host, tower.cursor, runtime.stream)
+            : flyweight_gpu_upload_sync(tower.base, tower.host, tower.cursor);
+        if (status != 0) throw std::runtime_error("vision tower upload failed");
+        tower.on_device = true;
+        if (std::getenv("FLYWEIGHT_VISION_TRACE")) {
+            flyweight_gpu_stream_sync(runtime.stream);
+            std::fprintf(stderr, "[vision] tower borrowed %zu expert slots in %.1f ms\n",
+                         runtime.vision_borrow_slots,
+                         std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - started).count());
+        }
+    }
+    ~QwenVisionOnDevice() {
+        if (!borrowed) return;
+        // An encode that threw can leave kernels running in the slots.
+        flyweight_gpu_stream_sync(runtime.stream);
+        runtime.vision_tower.on_device = false;
+    }
+    QwenVisionOnDevice(const QwenVisionOnDevice&) = delete;
+    QwenVisionOnDevice& operator=(const QwenVisionOnDevice&) = delete;
+};
 
 // Rows the language model receives per image: the merged tokens, each
 // carrying `projection_dim` values, followed by one more `projection_dim`
@@ -272,6 +427,7 @@ static void qwen_vision_encode(FlyweightV2QwenRuntime& runtime, const float* pix
                         float* output, std::uint64_t output_capacity) {
     auto& tower = runtime.vision_tower;
     if (!tower.ready) throw std::runtime_error("no vision tower is attached to this runtime");
+    if (!tower.on_device) throw std::runtime_error("the vision tower is not on the device");
     if (!runtime.stream) throw std::runtime_error("native Qwen runtime is not prepared");
     const VisionConfig& config = runtime.model->vision_sidecar->vision;
     const auto started = std::chrono::steady_clock::now();
@@ -305,6 +461,10 @@ static void qwen_vision_encode(FlyweightV2QwenRuntime& runtime, const float* pix
     // is why this is the quiet path: an allocation here competes with an
     // expert cache that has taken everything free, and a 233 MiB request that
     // would have succeeded at startup fails in the middle of a request.
+    if (layout.total > tower.workspace_bytes && tower.borrowed)
+        throw std::runtime_error(
+            "an image of " + std::to_string(t64) + " tokens is larger than the vision "
+            "workspace planned at load. Raise --image-max-tokens.");
     if (layout.total > tower.workspace_bytes) {
         if (tower.workspace) flyweight_gpu_free(tower.workspace);
         tower.workspace = 0;
@@ -455,6 +615,7 @@ static void qwen_task_encode_images(FlyweightV2QwenRuntime& runtime, QwenEngineT
               [](const QwenTaskImage& a, const QwenTaskImage& b) { return a.token_offset < b.token_offset; });
     encoded.spans.clear();
     encoded.offsets.assign(task.images.size(), 0);
+    encoded.rows.assign(task.images.size(), {});
     encoded.devices.assign(task.images.size(), 0);
     for (const auto& image : task.images) {
         const auto resize = flyweight::v2::vision_smart_resize(
@@ -477,11 +638,11 @@ static void qwen_task_encode_images(FlyweightV2QwenRuntime& runtime, QwenEngineT
     encoded.encoded = true;
 }
 
-// Run the tower over image `k` of the task and park its rows on the device,
+// Run the tower over image `k` of the task and keep its rows on the host,
 // plane-major: `planes` blocks of [count][hidden].
-static void qwen_task_image_upload(FlyweightV2QwenRuntime& runtime, QwenTaskImages& encoded,
+static void qwen_task_image_encode(FlyweightV2QwenRuntime& runtime, QwenTaskImages& encoded,
                                    QwenTaskImage& image, std::size_t k) {
-    if (encoded.devices[k]) return;
+    if (encoded.devices[k] || !encoded.rows[k].empty()) return;
     const VisionConfig& config = runtime.model->vision_sidecar->vision;
     const std::uint64_t hidden = config.projection_dim;
     const std::uint64_t row_width = qwen_vision_row_width(config);
@@ -495,6 +656,36 @@ static void qwen_task_image_upload(FlyweightV2QwenRuntime& runtime, QwenTaskImag
             std::memcpy(staged.data() + (static_cast<std::size_t>(plane) * span.count + token) * hidden,
                         rows.data() + static_cast<std::size_t>(token) * row_width + plane * hidden,
                         hidden * sizeof(float));
+    encoded.rows[k] = std::move(staged);
+    std::vector<float>().swap(image.pixels);
+}
+
+// Encode the images the next `rows` prompt tokens touch, before their chunk
+// starts: a borrowed tower and the chunk use the same expert cache slots, and
+// the chunk then overwrites slots the tower has already emptied. Images inside
+// a reused prefix, or beyond this chunk, are left alone.
+static void qwen_task_encode_ahead(FlyweightV2QwenRuntime& runtime, QwenEngineTask& task,
+                                   std::uint64_t first, std::uint64_t rows) {
+    auto& encoded = task.encoded;
+    if (!encoded.encoded || !runtime.vision_tower.borrowed) return;
+    std::vector<std::size_t> wanted;
+    for (std::size_t k = 0; k < encoded.spans.size(); ++k) {
+        const auto& span = encoded.spans[k];
+        if (span.start < first + rows && span.start + span.count > first &&
+            !encoded.devices[k] && encoded.rows[k].empty())
+            wanted.push_back(k);
+    }
+    if (wanted.empty()) return;
+    const QwenVisionOnDevice on_device(runtime);
+    for (const auto k : wanted) qwen_task_image_encode(runtime, encoded, task.images[k], k);
+}
+
+// Park image `k`'s rows on the device the first time a chunk reads them.
+static void qwen_task_image_upload(FlyweightV2QwenRuntime& runtime, QwenTaskImages& encoded,
+                                   QwenTaskImage& image, std::size_t k) {
+    if (encoded.devices[k]) return;
+    qwen_task_image_encode(runtime, encoded, image, k);
+    auto& staged = encoded.rows[k];
     std::uint64_t device = 0;
     if (flyweight_gpu_alloc(staged.size() * sizeof(float), &device) != 0 || !device)
         throw std::runtime_error("image embedding device allocation failed");
@@ -503,12 +694,13 @@ static void qwen_task_image_upload(FlyweightV2QwenRuntime& runtime, QwenTaskImag
         throw std::runtime_error("image embedding upload failed");
     }
     encoded.devices[k] = device;
-    std::vector<float>().swap(image.pixels);
+    std::vector<float>().swap(staged);
 }
 
 static void qwen_task_free_images(QwenEngineTask& task) {
     for (auto device : task.encoded.devices) if (device) flyweight_gpu_free(device);
     task.encoded.devices.clear();
+    task.encoded.rows.clear();
     task.encoded.encoded = false;
     task.encoded.spans.clear();
     task.encoded.offsets.clear();
@@ -621,6 +813,7 @@ int flyweight_v2_qwen_vision_encode(FlyweightV2QwenRuntime* runtime, const float
                                     uint32_t width, uint32_t height, float* output,
                                     uint64_t capacity) { return guarded([&]{
     if (!runtime || !pixels || !output) throw std::runtime_error("invalid vision encode arguments");
+    const QwenVisionOnDevice on_device(*runtime);
     qwen_vision_encode(*runtime, pixels, width, height, output, capacity);
     return 0;
 }); }
