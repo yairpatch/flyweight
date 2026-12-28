@@ -14543,11 +14543,14 @@ extern "C" __global__ void kv_attention_prefill_block_softmax_f16(
     const int first_visible = attention_window > 0
         ? max(0, base_position + tile_start + row_index - attention_window + 1)
         : 0;
+    // Tokens that have left the window. The loops below start each thread at
+    // skip + its index: clamping the index to skip instead makes the threads
+    // below it walk the same tokens and leaves others unwritten.
     const int skip = max(0, first_visible - block_start);
     const int slot = row_index * heads + head;
     __shared__ float reduction[256];
     float maximum = -3.402823466e+38F;
-    for (int token = max(static_cast<int>(threadIdx.x), skip); token < visible; token += blockDim.x)
+    for (int token = skip + static_cast<int>(threadIdx.x); token < visible; token += blockDim.x)
         maximum = fmaxf(maximum, row[token]);
     reduction[threadIdx.x] = maximum;
     __syncthreads();
@@ -14562,7 +14565,7 @@ extern "C" __global__ void kv_attention_prefill_block_softmax_f16(
     const float previous_sum = first ? 0.0f : state[slot * 2 + 1];
     const float new_maximum = fmaxf(previous_maximum, reduction[0]);
     float denominator = 0.0f;
-    for (int token = max(static_cast<int>(threadIdx.x), skip); token < visible; token += blockDim.x) {
+    for (int token = skip + static_cast<int>(threadIdx.x); token < visible; token += blockDim.x) {
         const float probability = __expf(row[token] - new_maximum);
         output[token] = __float2half(probability);
         denominator += probability;
@@ -14647,7 +14650,7 @@ extern "C" __global__ void kv_attention_prefill_block_softmax_##SUFFIX(        \
     const int slot = row_index * heads + head;                                 \
     __shared__ float reduction[256];                                           \
     float maximum = -3.402823466e+38F;                                         \
-    for (int token = max(static_cast<int>(threadIdx.x), skip); token < visible; token += blockDim.x) \
+    for (int token = skip + static_cast<int>(threadIdx.x); token < visible; token += blockDim.x) \
         maximum = fmaxf(maximum, row[token]);                                  \
     reduction[threadIdx.x] = maximum;                                          \
     __syncthreads();                                                           \
@@ -14662,7 +14665,7 @@ extern "C" __global__ void kv_attention_prefill_block_softmax_##SUFFIX(        \
     const float previous_sum = first ? 0.0f : state[slot * 2 + 1];             \
     const float new_maximum = fmaxf(previous_maximum, reduction[0]);           \
     float denominator = 0.0f;                                                  \
-    for (int token = max(static_cast<int>(threadIdx.x), skip); token < visible; token += blockDim.x) { \
+    for (int token = skip + static_cast<int>(threadIdx.x); token < visible; token += blockDim.x) { \
         const float probability = __expf(row[token] - new_maximum);            \
         output[token] = TO_ELEMENT(probability);                               \
         denominator += probability;                                            \

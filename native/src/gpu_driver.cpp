@@ -26,6 +26,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -105,6 +106,8 @@ struct CudaApi {
     CUresult (*cuMemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = nullptr;
     CUresult (*cuMemAlloc)(CUdeviceptr*, size_t) = nullptr;
     CUresult (*cuMemFree)(CUdeviceptr) = nullptr;
+    // Optional: null where the driver does not say.
+    CUresult (*cuMemGetInfo)(size_t*, size_t*) = nullptr;
     CUresult (*cuMemHostAlloc)(void**, size_t, unsigned int) = nullptr;
     CUresult (*cuMemFreeHost)(void*) = nullptr;
     CUresult (*cuMemHostGetDevicePointer)(CUdeviceptr*, void*, unsigned int) = nullptr;
@@ -238,6 +241,11 @@ struct Nvfp4DenseRepack {
     CUdeviceptr scales = 0;
 };
 std::unordered_map<std::uint64_t, Nvfp4DenseRepack> g_nvfp4_dense_repacks;
+// Matrices whose copy did not fit in video memory. Remembered so a matrix
+// keeps its path, and with it its rounding, for the life of the runtime.
+std::unordered_set<std::uint64_t> g_nvfp4_dense_refused;
+// Video memory the copies leave free for what is allocated after them.
+constexpr std::uint64_t kNvfp4DenseRepackMargin = 512ull << 20;
 bool g_nvfp4_validation_done = false;
 struct Nvfp4MoeProfile {
     CUevent events[9]{};
@@ -448,6 +456,7 @@ bool load_cuda_apis() {
     ok &= load_symbol(cuda, "cuMemcpyDtoDAsync_v2", g_api.cuMemcpyDtoDAsync);
     ok &= load_symbol(cuda, "cuMemAlloc_v2", g_api.cuMemAlloc);
     ok &= load_symbol(cuda, "cuMemFree_v2", g_api.cuMemFree);
+    load_symbol(cuda, "cuMemGetInfo_v2", g_api.cuMemGetInfo);
     ok &= load_symbol(cuda, "cuMemHostAlloc", g_api.cuMemHostAlloc);
     ok &= load_symbol(cuda, "cuMemFreeHost", g_api.cuMemFreeHost);
     load_symbol(cuda, "cuMemHostGetDevicePointer_v2", g_api.cuMemHostGetDevicePointer);
@@ -2597,6 +2606,7 @@ extern "C" int flyweight_gpu_stream_destroy(std::uint64_t stream) {
                     release(entry.second.scales);
                 }
                 g_nvfp4_dense_repacks.clear();
+                g_nvfp4_dense_refused.clear();
                 // The cuBLASLt plans are host objects keyed by shape and
                 // only ever dropped when the scratch grows; a reload that
                 // never regrows it would keep them for the process lifetime.
@@ -3441,6 +3451,24 @@ extern "C" int flyweight_gpu_nvfp4_matmul_cublas(
 // chunk from the cached copy (~1.06x the packed bytes, values + tiled
 // scales). An allocation or repack failure falls back to the tile kernel via
 // the error return, exactly like the uncached path.
+//
+// The copies are outside the memory plan, so each is made only while it fits:
+// under WDDM an allocation past the end of video memory succeeds and Windows
+// pages the card instead, which took a 159-token prompt of a 16.7 GB model on
+// a 12 GB card from 4 to 68 seconds.
+namespace {
+bool nvfp4_dense_repack_fits(std::uint64_t bytes) {
+    std::uint64_t room = 0, budget = 0, usage = 0;
+    size_t free_bytes = 0, total_bytes = 0;
+    if (!g_api.cuMemGetInfo ||
+        g_api.cuMemGetInfo(&free_bytes, &total_bytes) != 0) return false;
+    room = free_bytes;
+    if (flyweight_gpu_memory_budget(&budget, &usage) == 0)
+        room = std::min<std::uint64_t>(room, budget > usage ? budget - usage : 0);
+    return room >= bytes + kNvfp4DenseRepackMargin;
+}
+}  // namespace
+
 extern "C" int flyweight_gpu_nvfp4_matmul_cublas_cached(
     std::uint64_t weights, std::uint64_t input, std::uint64_t output,
     std::uint64_t stream, std::int32_t input_size,
@@ -3469,6 +3497,17 @@ extern "C" int flyweight_gpu_nvfp4_matmul_cublas_cached(
         Nvfp4DenseRepack entry;
         const size_t value_bytes =
             static_cast<size_t>(output_size) * input_size / 2;
+        if (g_nvfp4_dense_refused.count(weights)) return -5;
+        if (!nvfp4_dense_repack_fits(
+                value_bytes + scale_bytes(output_size, input_size))) {
+            if (g_nvfp4_dense_refused.empty())
+                std::fprintf(stderr,
+                             "[flyweight] NVFP4 prompts: %zu matrices copied for the tensor "
+                             "cores, no video memory for more; the rest take the slower kernel\n",
+                             g_nvfp4_dense_repacks.size());
+            g_nvfp4_dense_refused.insert(weights);
+            return -5;
+        }
         if (g_api.cuMemAlloc(&entry.values, value_bytes) != 0) return -5;
         if (g_api.cuMemAlloc(&entry.scales,
                              scale_bytes(output_size, input_size)) != 0) {
