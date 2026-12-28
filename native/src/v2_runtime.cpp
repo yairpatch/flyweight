@@ -1200,7 +1200,35 @@ struct QwenDoorbellState {
     std::uint64_t words = 0;
 };
 
+// Growing conversation memory; see v2_elastic_kv.inc.
+struct QwenElasticSlab {
+    std::uint64_t offset, rows, row_bytes, tokens_per_row;
+};
+struct QwenElasticKv {
+    bool enabled = false;
+    bool fixed_mapped = false;
+    std::uint64_t page = 0;
+    std::uint64_t state_range = 0, cache_range = 0;
+    std::uint64_t fixed_handle = 0, fixed_bytes = 0;
+    // One entry per page address, 0 where nothing is mapped.
+    std::vector<std::uint64_t> state_handles, front_handles;
+    std::vector<QwenElasticSlab> slabs;
+    std::uint64_t taken_pages = 0;  // front pages the conversation holds
+    std::uint64_t tokens = 0;       // rows backed
+    std::size_t front_slots = 0;    // slots beyond a full context's cache
+    std::size_t first_slot = 0;     // slots below it are not backed
+    std::uint64_t moved_experts = 0;
+};
+
 struct FlyweightV2QwenRuntime {
+    QwenElasticKv elastic;
+    // Slots in backed memory now, and with a full context.
+    std::size_t live_expert_slots() const { return expert_slots.size() - elastic.first_slot; }
+    std::size_t base_expert_slots() const { return expert_slots.size() - elastic.front_slots; }
+    // Reserved for the conversation, holding experts for now.
+    std::uint64_t elastic_lent_bytes() const {
+        return (live_expert_slots() - base_expert_slots()) * expert_slot_bytes;
+    }
     FlyweightV2Model* model = nullptr;
     bool gemma4 = false;
     bool laguna = false;
@@ -2081,6 +2109,15 @@ std::size_t qwen_cache_slice(const FlyweightV2QwenRuntime& runtime, std::uint32_
     return runtime.nemotron ? runtime.layers[layer].cache_slice : layer;
 }
 
+// Where slice `slice` of `slices` starts; the slots below the first backed one
+// belong to the conversation (v2_elastic_kv.inc).
+std::size_t qwen_cache_slice_begin(
+        const FlyweightV2QwenRuntime& runtime, std::size_t slice, std::size_t slices) {
+    return runtime.elastic.first_slot + runtime.live_expert_slots() * slice / slices;
+}
+
+static void qwen_elastic_close(FlyweightV2QwenRuntime& runtime);
+
 constexpr std::size_t kNoExpertSlot = std::numeric_limits<std::size_t>::max();
 
 // One routing pass (a layer's routes in decode, a span's in rows). Its hits
@@ -2650,8 +2687,8 @@ std::size_t select_expert_cache_slot(
     }
     const auto cache_layers = qwen_cache_slice_count(runtime);
     const auto slice = qwen_cache_slice(runtime, layer);
-    const auto slot_begin = runtime.expert_slots.size() * slice / cache_layers;
-    const auto slot_end = runtime.expert_slots.size() * (slice + 1) / cache_layers;
+    const auto slot_begin = qwen_cache_slice_begin(runtime, slice, cache_layers);
+    const auto slot_end = qwen_cache_slice_begin(runtime, slice + 1, cache_layers);
     auto begin = runtime.expert_slots.begin() + static_cast<std::ptrdiff_t>(slot_begin);
     auto end = runtime.expert_slots.begin() + static_cast<std::ptrdiff_t>(slot_end);
     if (begin == end) {
@@ -2972,6 +3009,7 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
         snapshot = QwenPrefillSnapshot{};
     }
     runtime.prefill_snapshot_bytes = 0;
+    qwen_elastic_close(runtime);
     flyweight_gpu_free(runtime.expert_cache);
     flyweight_gpu_free(runtime.expert_native_cache);
     flyweight_gpu_free(runtime.expert_staging);
@@ -4160,6 +4198,8 @@ void qwen_route_prior_refresh(FlyweightV2QwenRuntime& runtime) {
                              bytes, runtime.stream) != 0)
         throw std::runtime_error("native route prior mask upload failed");
 }
+
+#include "v2_elastic_kv.inc"
 
 std::size_t qwen_ffn_base(const FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer) {
     if(runtime.laguna)return 8;
@@ -22605,9 +22645,10 @@ int flyweight_v2_qwen_runtime_plan(const FlyweightV2QwenRuntime*runtime,Flyweigh
     out->workspace_bytes=runtime->workspace_bytes;
     out->vision_workspace_bytes=runtime->vision_workspace_bytes;
     out->vision_weight_bytes=runtime->vision_weight_bytes;
-    out->kv_state_bytes=runtime->slots_state_bytes;
+    out->kv_state_bytes=runtime->slots_state_bytes-runtime->elastic_lent_bytes();
     out->snapshot_bytes=slots*runtime->prefill_snapshots.size()*runtime->prefill_snapshot_bytes;
-    out->expert_cache_bytes=runtime->expert_cache_bytes+runtime->expert_native_cache_bytes;
+    out->expert_cache_bytes=runtime->expert_cache_bytes+runtime->expert_native_cache_bytes+
+        runtime->elastic_lent_bytes();
     out->expert_staging_bytes=runtime->expert_staging_bytes;
     out->value_expert_bytes=runtime->mova_cache_bytes+runtime->mova_workspace_bytes;
     out->prefill_stream_bytes=qwen_stream_base_bytes(*runtime);
@@ -22636,7 +22677,7 @@ int flyweight_v2_qwen_runtime_plan(const FlyweightV2QwenRuntime*runtime,Flyweigh
     out->gpu_expert_layers=runtime->whole_expert_layer_slots.empty()
         ?std::numeric_limits<std::uint32_t>::max():pinned_layers;
     out->parallel_sequences=static_cast<std::uint32_t>(slots);
-    out->expert_cache_slots=runtime->expert_slots.size();
+    out->expert_cache_slots=runtime->live_expert_slots();
     out->expert_bundles=runtime->nemotron?qwen_cache_expert_total(*runtime):
         static_cast<std::uint64_t>(out->moe_layers)*runtime->model->config.expert_count;
     out->context_limit=runtime->options.context_limit;
@@ -22691,8 +22732,8 @@ int flyweight_v2_qwen_runtime_info(const FlyweightV2QwenRuntime*runtime,Flyweigh
     out->workspace_bytes=runtime->workspace_bytes;
     out->state_bytes=runtime->state_bytes;
     out->expert_staging_bytes=runtime->expert_staging_bytes;
-    out->expert_cache_bytes=runtime->expert_cache_bytes;
-    out->expert_cache_slots=runtime->expert_slots.size();
+    out->expert_cache_bytes=runtime->expert_cache_bytes+runtime->elastic_lent_bytes();
+    out->expert_cache_slots=runtime->live_expert_slots();
     out->expert_cache_hits=runtime->expert_cache_hits;
     out->expert_cache_misses=runtime->expert_cache_misses;
     out->expert_cache_evictions=runtime->expert_cache_evictions;
@@ -22836,8 +22877,7 @@ int flyweight_v2_qwen_runtime_info(const FlyweightV2QwenRuntime*runtime,Flyweigh
 // qwen_prompt_begin screens the rest. This is what the internal recycle
 // paths mean by "reset"; the public entry point below means the runtime.
 static void qwen_reset_active_slot(FlyweightV2QwenRuntime& runtime) {
-    if (runtime.state && flyweight_gpu_memset(runtime.state, 0,
-            runtime.state_bytes, runtime.stream) != 0)
+    if (runtime.state && !qwen_clear_state(runtime))
         throw std::runtime_error("failed to reset native Qwen state");
     runtime.position = 0;
     runtime.last_output_token = 0;
@@ -25377,7 +25417,9 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     runtime->mova_layers);
             }
         }
+        const bool elastic=!persistent_nvfp4_requested&&qwen_elastic_open(*runtime);
         for(auto&seq:runtime->sequences){
+            if(elastic)break;
             const auto bytes=seq.geometry<runtime->geometries.size()
                 ?runtime->geometries[seq.geometry].state_bytes:runtime->state_bytes;
             if(flyweight_gpu_alloc(bytes,&seq.state)!=0)throw std::runtime_error("failed to allocate native Qwen sequence state");
@@ -25385,7 +25427,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         runtime->state=runtime->sequences[0].state;
         runtime->active_sequence=0;
         qwen_apply_geometry(*runtime,runtime->sequences[0].geometry);
-        if(runtime->expert_cache_bytes&&flyweight_gpu_alloc(device_align(runtime->expert_cache_bytes)+runtime->mtp_tail_bytes,&runtime->expert_cache)!=0)throw std::runtime_error("failed to allocate native Qwen expert cache");
+        if(!elastic&&runtime->expert_cache_bytes&&flyweight_gpu_alloc(device_align(runtime->expert_cache_bytes)+runtime->mtp_tail_bytes,&runtime->expert_cache)!=0)throw std::runtime_error("failed to allocate native Qwen expert cache");
         if(runtime->expert_cache_bytes&&persistent_nvfp4_requested){
             runtime->expert_native_cache_bytes=runtime->expert_cache_bytes;
             if(flyweight_gpu_alloc(runtime->expert_native_cache_bytes,
@@ -25465,15 +25507,25 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 }
             }
         }
-        if(runtime->expert_slot_bytes)runtime->expert_slots.resize(runtime->expert_cache_bytes/runtime->expert_slot_bytes);
+        if(runtime->expert_slot_bytes)runtime->expert_slots.resize(
+            runtime->elastic.front_slots+runtime->expert_cache_bytes/runtime->expert_slot_bytes);
+        if(runtime->elastic.enabled)
+            std::fprintf(stderr,
+                "[flyweight] conversation memory grows as needed: %zu expert slots while it "
+                "is short, %zu at the full %llu tokens (FLYWEIGHT_ELASTIC_KV=0 reserves it all)\n",
+                runtime->live_expert_slots(),runtime->base_expert_slots(),
+                static_cast<unsigned long long>(runtime->options.context_limit));
         if(runtime->vision_borrow){
             // Under the prompt lend's 85% ceiling, for the same reason.
-            const auto slots=runtime->expert_slots.size();
+            const auto slots=runtime->base_expert_slots();
             const auto slot_bytes=runtime->expert_slot_bytes;
             const std::uint64_t bytes=runtime->vision_borrow_weight_bytes+
                 runtime->vision_borrow_workspace_bytes;
             const std::uint64_t need=slot_bytes?(bytes+slot_bytes-1)/slot_bytes:0;
-            if(!need||need*100>slots*85||!runtime->whole_expert_layer_slots.empty())
+            // Growing conversation memory only comes down to these slots at the
+            // full context, so there it is enough that the picture fits at all.
+            if(!need||need*100>slots*(runtime->elastic.enabled?100:85)||
+               !runtime->whole_expert_layer_slots.empty())
                 runtime->vision_borrow_retry=true;
             else{
                 runtime->vision_borrow_slots=static_cast<std::size_t>(need);
@@ -25491,7 +25543,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             // the base allocation.
             // A lent stream rides behind the workspace in the same slots, and
             // the short chunks' lend holds just the arena and its scratch.
-            const auto slots=runtime->expert_slots.size();
+            const auto slots=runtime->base_expert_slots();
             const auto slot_bytes=runtime->expert_slot_bytes;
             auto slots_for=[&](std::uint64_t bytes){
                 return slot_bytes?(bytes+slot_bytes-1)/slot_bytes:0;
@@ -25532,7 +25584,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             // Workspace, then the two-layer arena, then both spans' scratch,
             // under the same 85% ceiling; and the arena's pinned mirror (one
             // slot: a slice is reused two layers on, long after its upload).
-            const auto slots=runtime->expert_slots.size();
+            const auto slots=runtime->base_expert_slots();
             std::uint64_t need=0;
             auto place=[&]{
                 runtime->wide_chunk_arena_offset=
@@ -25546,7 +25598,8 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 // The draft's experts behind the slots are lent too, and come
                 // back whole, so only the slots count against the ceiling.
                 const auto lent=need-std::min(need,runtime->mtp_tail_slots());
-                return runtime->prefill_lend_slots&&need&&lent*100<=slots*85;
+                return runtime->prefill_lend_slots&&need&&
+                    lent*100<=runtime->live_expert_slots()*85;
             };
             bool fits=place();
             if(!fits&&runtime->wide_chunk_core_rows>runtime->prefill_core_rows){
@@ -25597,7 +25650,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     "auto-fit %llu MiB GPU budget; free VRAM varies between "
                     "runs, pass --gpu-cache-mib %llu to make expert placement "
                     "reproducible\n",
-                    runtime->expert_slots.size(),
+                    runtime->base_expert_slots(),
                     static_cast<unsigned long long>(
                         runtime->expert_cache_bytes/(1024ull*1024)),
                     static_cast<unsigned long long>(gpu_budget/(1024ull*1024)),
@@ -25606,7 +25659,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 std::fprintf(stderr,
                     "[flyweight] expert cache: %zu slots (%llu MiB) within "
                     "the %llu MiB --gpu-cache-mib budget\n",
-                    runtime->expert_slots.size(),
+                    runtime->base_expert_slots(),
                     static_cast<unsigned long long>(
                         runtime->expert_cache_bytes/(1024ull*1024)),
                     static_cast<unsigned long long>(gpu_budget/(1024ull*1024)));
@@ -25724,7 +25777,8 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             const bool in_tail=runtime->mtp_tail_bytes&&
                 (index==draft_experts[0]||index==draft_experts[1]||index==draft_experts[2]);
             runtime->device_tensors[index]=in_tail
-                ?runtime->expert_cache+device_align(runtime->expert_cache_bytes)+tail_cursor
+                ?runtime->expert_cache+runtime->elastic.front_slots*runtime->expert_slot_bytes+
+                    device_align(runtime->expert_cache_bytes)+tail_cursor
                 :runtime->static_arena+cursor;
             if(qwen_device_type(*runtime,index)==8&&t.type!=8){
                 const std::uint64_t elements=device_bytes/kQ8BlockSize*32;
@@ -25857,7 +25911,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     runtime->expert_cache_bytes/(1024ull*1024)));
         }
         if(flyweight_gpu_memset(runtime->workspace,0,runtime->workspace_bytes,runtime->stream)!=0||
-           flyweight_gpu_memset(runtime->state,0,runtime->state_bytes,runtime->stream)!=0||
+           !qwen_clear_state(*runtime)||
            flyweight_gpu_stream_sync(runtime->stream)!=0)throw std::runtime_error("failed to initialize native Qwen CUDA arenas");
     }catch(...){release_qwen_device(*runtime);throw;}
     // The registration phase can throw as well (a forced direct-paging
@@ -32195,8 +32249,8 @@ static void qwen_doorbell_settle(
         const auto slices = qwen_cache_slice_count(runtime);
         const auto slice = qwen_cache_slice(runtime, layer);
         residents.clear();
-        for (auto slot = runtime.expert_slots.size() * slice / slices;
-             slot < runtime.expert_slots.size() * (slice + 1) / slices; ++slot) {
+        for (auto slot = qwen_cache_slice_begin(runtime, slice, slices);
+             slot < qwen_cache_slice_begin(runtime, slice + 1, slices); ++slot) {
             const auto& item = runtime.expert_slots[slot];
             // A batch on its way keeps its slots until it is published.
             const bool landing = slot < bell.slot_batch.size() &&
@@ -32381,6 +32435,7 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
     if(!runtime->decode_ready)throw std::runtime_error("native Qwen runtime is not prepared for decode");
     if(runtime->cancelled)throw std::runtime_error("native Qwen runtime is cancelled");
     if(runtime->position>=runtime->options.context_limit)throw std::runtime_error("native Qwen context limit exceeded");
+    qwen_elastic_reserve(*runtime,std::max(runtime->position,runtime->mtp_cache_tokens)+1);
     if(input_token>=runtime->model->config.vocabulary_size)throw std::runtime_error("native Qwen input token is out of range");
     if(runtime->cache_admission_enabled)
         qwen_freeze_expert_residency(*runtime);
@@ -35446,6 +35501,7 @@ static bool qwen_restore_host_to_slot(FlyweightV2QwenRuntime& runtime,
     const auto source = qwen_slot_state_ranges(runtime, e.geometry, e.position);
     const auto ranges = qwen_slot_state_ranges(runtime, seq.geometry, e.position);
     if (!qwen_ranges_are_compatible(source, ranges)) return false;
+    qwen_elastic_reserve(runtime, e.position);
     // Once the first upload is issued the victim's arena is a splice of two
     // conversations, while its bookkeeping still claims the old one -- and a
     // prompt continuing that old conversation would reuse the spliced state.
@@ -36417,6 +36473,7 @@ static int qwen_prompt_begin(FlyweightV2QwenRuntime* runtime,
     // reused agreed with it, image for image, and the rest is about to be
     // prefilled.
     runtime->image_spans=runtime->pending_spans;
+    qwen_elastic_trim(*runtime,prompt_count);
     runtime->prefix_cache_last_reused_tokens=prompt_start;
     runtime->prefix_cache_reprefilled_tokens+=prompt_count-prompt_start;
     qwen_drop_expert_pages_for_sweep(*runtime,prompt_count-prompt_start);
@@ -36644,7 +36701,7 @@ static int qwen_prefill_unit(FlyweightV2QwenRuntime* runtime, const uint32_t* pr
        index+3<=prompt_count&&!runtime->cancelled){
         // A long remainder goes as one wide chunk (see wide_chunk_rows).
         auto chunk_rows=[&](uint64_t remaining){
-            const uint64_t cap=runtime->wide_chunk_slots&&
+            const uint64_t cap=qwen_wide_chunk_fits(*runtime,index)&&
                 remaining>=runtime->wide_chunk_min_rows
                     ?runtime->wide_chunk_rows:runtime->prefill_rows;
             return std::min<uint64_t>(cap,remaining);
@@ -36890,7 +36947,7 @@ static void qwen_seed_prefill_experts(
     }
     const std::size_t per_layer=automatic
         ? flyweight::v2::expert_seed::auto_experts_per_layer(
-            runtime.expert_slots.size(),cache_layers,
+            runtime.live_expert_slots(),cache_layers,
             requested_generation_tokens,runtime.wide_chunk_emptied_cache)
         : static_cast<std::size_t>(std::clamp<long>(requested,1,256));
     if(!per_layer){
@@ -36911,8 +36968,8 @@ static void qwen_seed_prefill_experts(
         const auto layer_experts=qwen_layer_expert_count(runtime,runtime.layers[layer]);
         if(!layer_experts) continue;
         const auto slice=qwen_cache_slice(runtime,layer);
-        const auto slot_begin=runtime.expert_slots.size()*slice/cache_layers;
-        const auto slot_end=runtime.expert_slots.size()*(slice+1)/cache_layers;
+        const auto slot_begin=qwen_cache_slice_begin(runtime,slice,cache_layers);
+        const auto slot_end=qwen_cache_slice_begin(runtime,slice+1,cache_layers);
         const auto layer_budget=std::min(per_layer,slot_end-slot_begin);
         std::fill(tail.begin(),tail.end(),0u);
         std::size_t tail_routes=0;
@@ -37591,6 +37648,7 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
     // would overflow keeps a long-running server in bounds; the cost is a few
     // poor drafts, not a wrong answer.
     if(runtime.mtp_cache_tokens+rows+1>runtime.options.context_limit)runtime.mtp_cache_tokens=0;
+    qwen_elastic_reserve(runtime,std::max(runtime.position,runtime.mtp_cache_tokens)+rows+1);
     const auto base_cache_tokens=runtime.mtp_cache_tokens;
     std::array<uint32_t,8>drafts{};
     uint32_t draft_input=next_token;
@@ -38185,6 +38243,9 @@ static void qwen_park_active(FlyweightV2QwenRuntime& rt, bool park) {
 static void qwen_decode_multi(FlyweightV2QwenRuntime* runtime, std::size_t n,
         const std::size_t* slots, const std::uint32_t* inputs, std::uint32_t* outputs) {
     qwen_absorb_registration(*runtime);
+    if (runtime->elastic.enabled)
+        qwen_elastic_reserve(*runtime,
+            std::max(runtime->position, runtime->sequences[0].position) + 1);
     const auto decode_started = std::chrono::steady_clock::now();
     const auto expert_policy=qwen_expert_policy(
         *runtime,flyweight::v2::ExpertExecutionPhase::decode);

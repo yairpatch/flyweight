@@ -106,6 +106,19 @@ struct CudaApi {
     CUresult (*cuMemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = nullptr;
     CUresult (*cuMemAlloc)(CUdeviceptr*, size_t) = nullptr;
     CUresult (*cuMemFree)(CUdeviceptr) = nullptr;
+    // Optional: memory mapped into reserved ranges (CUDA 10.2+; ROCm leaves
+    // them null). See flyweight_gpu_page_bytes.
+    CUresult (*cuMemGetAllocationGranularity)(size_t*, const void*, int) = nullptr;
+    CUresult (*cuMemAddressReserve)(
+        CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr;
+    CUresult (*cuMemAddressFree)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*cuMemCreate)(
+        unsigned long long*, size_t, const void*, unsigned long long) = nullptr;
+    CUresult (*cuMemRelease)(unsigned long long) = nullptr;
+    CUresult (*cuMemMap)(
+        CUdeviceptr, size_t, size_t, unsigned long long, unsigned long long) = nullptr;
+    CUresult (*cuMemUnmap)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*cuMemSetAccess)(CUdeviceptr, size_t, const void*, size_t) = nullptr;
     // Optional: null where the driver does not say.
     CUresult (*cuMemGetInfo)(size_t*, size_t*) = nullptr;
     CUresult (*cuMemHostAlloc)(void**, size_t, unsigned int) = nullptr;
@@ -456,6 +469,14 @@ bool load_cuda_apis() {
     ok &= load_symbol(cuda, "cuMemcpyDtoDAsync_v2", g_api.cuMemcpyDtoDAsync);
     ok &= load_symbol(cuda, "cuMemAlloc_v2", g_api.cuMemAlloc);
     ok &= load_symbol(cuda, "cuMemFree_v2", g_api.cuMemFree);
+    load_symbol(cuda, "cuMemGetAllocationGranularity", g_api.cuMemGetAllocationGranularity);
+    load_symbol(cuda, "cuMemAddressReserve", g_api.cuMemAddressReserve);
+    load_symbol(cuda, "cuMemAddressFree", g_api.cuMemAddressFree);
+    load_symbol(cuda, "cuMemCreate", g_api.cuMemCreate);
+    load_symbol(cuda, "cuMemRelease", g_api.cuMemRelease);
+    load_symbol(cuda, "cuMemMap", g_api.cuMemMap);
+    load_symbol(cuda, "cuMemUnmap", g_api.cuMemUnmap);
+    load_symbol(cuda, "cuMemSetAccess", g_api.cuMemSetAccess);
     load_symbol(cuda, "cuMemGetInfo_v2", g_api.cuMemGetInfo);
     ok &= load_symbol(cuda, "cuMemHostAlloc", g_api.cuMemHostAlloc);
     ok &= load_symbol(cuda, "cuMemFreeHost", g_api.cuMemFreeHost);
@@ -2319,6 +2340,96 @@ extern "C" int flyweight_gpu_free(std::uint64_t pointer) {
     if (pointer == 0) return 0;
     if (!driver_ready()) return -1;
     return g_api.cuMemFree(static_cast<CUdeviceptr>(pointer)) == 0 ? 0 : -2;
+}
+
+namespace {
+// CUmemLocation, CUmemAllocationProp and CUmemAccessDesc of the CUDA headers,
+// for pinned memory on this device.
+struct PageLocation {
+    int type;  // CU_MEM_LOCATION_TYPE_DEVICE = 1
+    int id;
+};
+struct PageProperties {
+    int type;  // CU_MEM_ALLOCATION_TYPE_PINNED = 1
+    int handle_types;
+    PageLocation location;
+    void* win32_metadata;
+    unsigned char compression, rdma;
+    unsigned short usage;
+    unsigned char reserved[4];
+};
+struct PageAccess {
+    PageLocation location;
+    int flags;  // CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
+};
+PageProperties page_properties() {
+    PageProperties properties{};
+    properties.type = 1;
+    properties.location = {1, static_cast<int>(g_device)};
+    return properties;
+}
+}  // namespace
+
+extern "C" std::uint64_t flyweight_gpu_page_bytes(void) {
+    if (flyweight_backend_is_cpu() || !driver_ready()) return 0;
+    if (!g_api.cuMemGetAllocationGranularity || !g_api.cuMemAddressReserve ||
+        !g_api.cuMemAddressFree || !g_api.cuMemCreate || !g_api.cuMemRelease ||
+        !g_api.cuMemMap || !g_api.cuMemUnmap || !g_api.cuMemSetAccess)
+        return 0;
+    constexpr int kVirtualMemorySupported = 102;
+    int supported = 0;
+    if (g_api.cuDeviceGetAttribute(&supported, kVirtualMemorySupported, g_device) != 0 || !supported)
+        return 0;
+    const auto properties = page_properties();
+    size_t bytes = 0;
+    return g_api.cuMemGetAllocationGranularity(&bytes, &properties, 0) == 0 ? bytes : 0;
+}
+
+extern "C" int flyweight_gpu_range_reserve(std::uint64_t bytes, std::uint64_t* address) {
+    if (address == nullptr || bytes == 0 || !flyweight_gpu_page_bytes()) return -1;
+    CUdeviceptr base = 0;
+    if (g_api.cuMemAddressReserve(&base, static_cast<size_t>(bytes), 0, 0, 0) != 0) return -2;
+    *address = static_cast<std::uint64_t>(base);
+    return 0;
+}
+
+extern "C" int flyweight_gpu_range_release(std::uint64_t address, std::uint64_t bytes) {
+    if (address == 0) return 0;
+    if (!flyweight_gpu_page_bytes()) return -1;
+    return g_api.cuMemAddressFree(
+        static_cast<CUdeviceptr>(address), static_cast<size_t>(bytes)) == 0 ? 0 : -2;
+}
+
+extern "C" int flyweight_gpu_page_create(std::uint64_t bytes, std::uint64_t* page) {
+    if (page == nullptr || bytes == 0 || !flyweight_gpu_page_bytes()) return -1;
+    const auto properties = page_properties();
+    unsigned long long handle = 0;
+    if (g_api.cuMemCreate(&handle, static_cast<size_t>(bytes), &properties, 0) != 0) return -2;
+    *page = handle;
+    return 0;
+}
+
+extern "C" int flyweight_gpu_page_destroy(std::uint64_t page) {
+    if (page == 0) return 0;
+    if (!driver_ready() || !g_api.cuMemRelease) return -1;
+    return g_api.cuMemRelease(page) == 0 ? 0 : -2;
+}
+
+extern "C" int flyweight_gpu_page_map(
+        std::uint64_t address, std::uint64_t bytes, std::uint64_t page) {
+    if (!address || !bytes || !page || !driver_ready() || !g_api.cuMemMap) return -1;
+    const auto base = static_cast<CUdeviceptr>(address);
+    if (g_api.cuMemMap(base, static_cast<size_t>(bytes), 0, page, 0) != 0) return -2;
+    const PageAccess access{{1, static_cast<int>(g_device)}, 3};
+    if (g_api.cuMemSetAccess(base, static_cast<size_t>(bytes), &access, 1) == 0) return 0;
+    g_api.cuMemUnmap(base, static_cast<size_t>(bytes));
+    return -3;
+}
+
+extern "C" int flyweight_gpu_page_unmap(std::uint64_t address, std::uint64_t bytes) {
+    if (!address || !bytes || !driver_ready() || !g_api.cuMemUnmap) return -1;
+    return g_api.cuMemUnmap(
+        static_cast<CUdeviceptr>(address), static_cast<size_t>(bytes)) == 0 ? 0 : -2;
 }
 
 #if defined(_WIN32)

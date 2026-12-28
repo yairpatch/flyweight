@@ -5575,6 +5575,8 @@ void qwen_prefill_rows(
     if(runtime.gemma4){gemma4_prefill_rows(runtime,tokens,rows);return;}
     const auto started=std::chrono::steady_clock::now();
     const bool had_mtp_target_hidden=runtime.mtp_has_target_hidden;
+    qwen_elastic_reserve(runtime,
+        std::max(runtime.position,runtime.mtp_cache_tokens)+static_cast<std::uint64_t>(rows));
     const bool lend_rows=runtime.prefill_lend&&runtime.prefill_lend_slots&&
         rows>static_cast<int>(runtime.base_rows_capacity);
     const QwenPrefillLend lend(runtime,
@@ -5582,7 +5584,7 @@ void qwen_prefill_rows(
         !lend_rows?QwenLendKind::stream
         // A chunk the ordinary stream scratch cannot hold is wide whatever the
         // minimum: a checkpoint target may have cut it below that.
-        :runtime.wide_chunk_slots&&
+        :qwen_wide_chunk_fits(runtime,runtime.position)&&
             (rows>=static_cast<int>(runtime.wide_chunk_min_rows)||
              rows>static_cast<int>(runtime.prefill_stream_scratch_rows))
             ?QwenLendKind::wide:QwenLendKind::rows);
