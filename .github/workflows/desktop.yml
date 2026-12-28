@@ -67,7 +67,9 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install wheelhouse/*.whl pyinstaller
+          # [vision]: the app cannot pip install Pillow and numpy later.
+          wheels=(wheelhouse/*.whl)
+          python -m pip install "${wheels[0]}[vision]" pyinstaller
       - name: Install Inno Setup
         if: runner.os == 'Windows'
         shell: pwsh
@@ -94,6 +96,7 @@ jobs:
           # is missing a piece of the package.
           "${exe}" --engine doctor | tee doctor.txt
           grep -q "this install can serve" doctor.txt
+          grep -qF "[ok  ] image input" doctor.txt
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.wheel }}

@@ -2455,6 +2455,27 @@ def _cuda_headers_dir() -> Path | None:
     return None
 
 
+def _image_support() -> str:
+    """The versions that decode pictures here; raises when they cannot.
+
+    A picture of each common format is written and read back: a frozen app can
+    hold Pillow and still lack a format's compiled half.
+    """
+    import io
+
+    import numpy
+    import PIL
+    from PIL import Image
+
+    for name in ("PNG", "JPEG", "WEBP"):
+        encoded = io.BytesIO()
+        Image.new("RGB", (8, 8), (200, 30, 30)).save(encoded, name)
+        encoded.seek(0)
+        with Image.open(encoded) as picture:
+            numpy.asarray(picture.convert("RGB"))
+    return f"Pillow {PIL.__version__}, numpy {numpy.__version__}"
+
+
 def _doctor() -> int:
     """Say what this install can do, and name the fix for what it cannot.
 
@@ -2489,6 +2510,15 @@ def _doctor() -> int:
         report("jinja2", True, getattr(jinja2, "__version__", "present"))
     except Exception as error:  # noqa: BLE001 - reported, not handled
         report("jinja2", False, f"cannot import ({error})", "pip install jinja2")
+
+    # Optional: text serves without it. The desktop app shipped without it once,
+    # and every picture turned into a note telling the model so.
+    try:
+        report("image input", True, _image_support())
+    except Exception as error:  # noqa: BLE001 - reported, not handled
+        report("image input", None, f"pictures will be left out ({error})",
+               "install the latest Flyweight Desktop" if getattr(sys, "frozen", False)
+               else "pip install 'flyweight-llm[vision]'")
 
     source = native_build.source_root()
 

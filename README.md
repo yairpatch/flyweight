@@ -498,7 +498,8 @@ penalizes quoted file content.
 
 Qwen 3.5-family and Qwen3.8-Flash-Next GGUFs accept images when their vision
 tower is attached. The tower is the `mmproj-*.gguf` published beside the
-model; decoding needs Pillow (`pip install 'flyweight-llm[vision]'`):
+model; decoding needs Pillow (`pip install 'flyweight-llm[vision]'`, included in
+the desktop app):
 
 ~~~bash
 flyweight serve Qwen3.5-35B-A3B-Q6_K.gguf --mmproj mmproj-Qwen3.5-35B-A3B-BF16.gguf
