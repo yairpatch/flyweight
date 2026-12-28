@@ -165,6 +165,12 @@ void qwen_quant_dot_quad_avx512(
     float outputs[4]
 );
 
+// One NVFP4 row against up to four inputs, each with the bits of
+// qwen_quant_dot_avx512. `elements` is a multiple of 64.
+void qwen_nvfp4_dot_words_avx512(
+    const std::uint8_t* packed, const float* const* inputs, int words,
+    int elements, std::uint64_t row, float* outputs
+);
 void qwen_quant_dot_oct_avx512(
     const std::uint8_t* packed,
     std::uint32_t type,

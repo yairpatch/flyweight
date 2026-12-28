@@ -90,6 +90,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1192,6 +1193,11 @@ struct QwenDoorbellState {
     std::uint64_t tokens = 0, layers = 0, hits_total = 0, misses_total = 0;
     std::uint64_t admissions = 0, admissions_deferred = 0;
     std::uint64_t external_syncs = 0;
+    // Per layer * experts + expert, a score of its recent routes as of `word`
+    // (see kRecentHalfLife); `words` counts the words settled so far.
+    struct RecentUse { float score = 0.0f; std::uint64_t word = 0; };
+    std::vector<RecentUse> recent;
+    std::uint64_t words = 0;
 };
 
 struct FlyweightV2QwenRuntime {
@@ -9379,6 +9385,104 @@ std::uint64_t qwen_cpu_moe_prefetch(
     return touched.load();
 }
 
+// How qwen_cpu_moe computes a layer's experts on this machine: on quantized
+// activations, or four gate/up rows of Q4_K at a time, or, with the first
+// three false, a row at a time on the float ones.
+struct QwenCpuMoePath {
+    bool use_q8 = false, iq1s_q8 = false, q4_tiled = false;
+    bool fused_gate_up = false;  // a gate row and its up row in one call
+};
+
+QwenCpuMoePath qwen_cpu_moe_path(
+    const FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer) {
+    const int hidden = runtime.model->config.hidden_size;
+    const int intermediate = runtime.moe_intermediate;
+    const auto gate_type = runtime.model->tensors[layer.expert_tensors[0]].type;
+    const auto up_type = runtime.model->tensors[layer.expert_tensors[1]].type;
+    const auto down_type = runtime.model->tensors[layer.expert_tensors[2]].type;
+    static const char* q8_setting = std::getenv("FLYWEIGHT_Q8_ACTIVATIONS");
+    const auto cpu_features = flyweight_cpu_features();
+    // Q8-K activations only pay off, and are only decoded, for these quants.
+    // Q4_K, NVFP4 and bf16 are faster on the vectorized f32 path (their small
+    // codes do not amortize the activation quantization). IQ2_XS and IQ3_XXS
+    // use the same integer codebook matvec strategy as llama.cpp.
+    const auto q8_activations_ok = [](std::uint32_t type) {
+        return type == 8 || type == 13 || type == 14 || type == 17 || type == 18;
+    };
+    const bool laguna_iq_q8 = (cpu_features & 4u) != 0
+        && gate_type == 17 && up_type == 17 && down_type == 18
+        && (!q8_setting || q8_setting[0] != '0');
+    // On the CPU backend, default the Q8-K activation path on for any expert
+    // quantization q8_activations_ok() accepts. It was previously reachable for
+    // Q8_0 only through FLYWEIGHT_Q8_ACTIVATIONS=1, even though the type is on
+    // that list -- measured worth ~14% on a 35B Q8_0 MoE (medians 7.53/7.16
+    // without against 8.33/8.42 with, two replications, non-overlapping in the
+    // second). Scoped to the CPU backend because that is the configuration the
+    // measurement covers; a GPU machine running hybrid or cpu expert placement
+    // keeps the old behaviour until someone measures it there.
+    const bool q8_default_on = flyweight_backend_is_cpu()
+        && !(q8_setting && q8_setting[0] == '0');
+    const bool use_q8 = (cpu_features & 1u) != 0 && hidden % 256 == 0
+        && intermediate % 256 == 0
+        && ((q8_setting && q8_setting[0] == '1') || laguna_iq_q8 || q8_default_on)
+        && q8_activations_ok(gate_type) && q8_activations_ok(up_type)
+        && q8_activations_ok(down_type);
+    static constexpr char q4_tile_name[] = {
+        'C','O','L','I','B','R','I','_','Q','4','_','R','O','W','_','T','I','L','E','S','\0'
+    };
+    static const char* q4_tile_setting = std::getenv(q4_tile_name);
+    const bool q4_tiled = !use_q8 && (cpu_features & 3u) != 0
+        && hidden % 256 == 0 && intermediate % 256 == 0
+        && gate_type == 12 && up_type == 12 && down_type == 12
+        && (!q4_tile_setting || q4_tile_setting[0] != '0');
+    // IQ1_S and IQ3_S gate/up experts take the Q8_K activation through their
+    // whole-block VNNI kernels (qwen_cpu_iq1s_vnni512.cpp): the float IQ1_S
+    // dot is compute-bound at a fifth of the DRAM roof, the IQ3_S one at two
+    // thirds. Independent of use_q8 because the down projection of those
+    // checkpoints is IQ4_NL, whose float AVX-512 dot already runs at
+    // bandwidth and has no Q8_K form. FLYWEIGHT_IQ1S_Q8=0 keeps the float
+    // path for A/B; FLYWEIGHT_Q8_ACTIVATIONS=0 turns every int8-activation
+    // path off, this one included.
+    static const char* iq1s_q8_setting = std::getenv("FLYWEIGHT_IQ1S_Q8");
+    const bool iq1s_q8 = !use_q8 && qwen_iq_q8_admitted(gate_type)
+        && up_type == gate_type && hidden % 256 == 0
+        && !(iq1s_q8_setting && iq1s_q8_setting[0] == '0')
+        && !(q8_setting && q8_setting[0] == '0');
+    static const char* fused_gate_up_setting = std::getenv("FLYWEIGHT_FUSED_MOE_GATE_UP");
+    static const char* iq_avx512_setting = std::getenv("FLYWEIGHT_IQ_AVX512");
+    const bool auto_fused_iq2xs = gate_type == 17
+        && (flyweight_cpu_features() & 2u) != 0
+        && (!iq_avx512_setting || iq_avx512_setting[0] != '0')
+        && (!fused_gate_up_setting || fused_gate_up_setting[0] != '0');
+    QwenCpuMoePath path;
+    path.use_q8 = use_q8;
+    path.iq1s_q8 = iq1s_q8;
+    path.q4_tiled = q4_tiled;
+    path.fused_gate_up =
+        (runtime.fused_moe_gate_up || auto_fused_iq2xs) && gate_type == up_type;
+    return path;
+}
+
+// A gate row and its up row against one word's float activations.
+inline void qwen_cpu_gate_up_dots(
+    const std::uint8_t* gate, std::uint32_t gate_type,
+    const std::uint8_t* up, std::uint32_t up_type,
+    const float* input, int hidden, int row, bool fused,
+    float& gate_value, float& up_value
+) {
+    if (fused) {
+        qwen_quant_dot_two_rows(gate, up, gate_type, input, hidden, row, gate_value, up_value);
+        return;
+    }
+    gate_value = qwen_quant_dot(gate, gate_type, input, hidden, row);
+    up_value = qwen_quant_dot(up, up_type, input, hidden, row);
+}
+
+inline float qwen_cpu_swiglu(float gate_value, float up_value) {
+    const float clipped = std::max(-80.0f, std::min(80.0f, gate_value));
+    return gate_value / (1.0f + std::exp(-clipped)) * up_value;
+}
+
 void qwen_cpu_moe(
     const FlyweightV2QwenRuntime& runtime,
     const QwenLayerPlan& layer,
@@ -9446,54 +9550,9 @@ void qwen_cpu_moe(
     const auto gate_type = runtime.model->tensors[layer.expert_tensors[0]].type;
     const auto up_type = runtime.model->tensors[layer.expert_tensors[1]].type;
     const auto down_type = runtime.model->tensors[layer.expert_tensors[2]].type;
-    static const char* q8_setting = std::getenv("FLYWEIGHT_Q8_ACTIVATIONS");
     const auto cpu_features = flyweight_cpu_features();
-    // Q8-K activations only pay off, and are only decoded, for these quants.
-    // Q4_K, NVFP4 and bf16 are faster on the vectorized f32 path (their small
-    // codes do not amortize the activation quantization). IQ2_XS and IQ3_XXS
-    // use the same integer codebook matvec strategy as llama.cpp.
-    const auto q8_activations_ok = [](std::uint32_t type) {
-        return type == 8 || type == 13 || type == 14 || type == 17 || type == 18;
-    };
-    const bool laguna_iq_q8 = (cpu_features & 4u) != 0
-        && gate_type == 17 && up_type == 17 && down_type == 18
-        && (!q8_setting || q8_setting[0] != '0');
-    // On the CPU backend, default the Q8-K activation path on for any expert
-    // quantization q8_activations_ok() accepts. It was previously reachable for
-    // Q8_0 only through FLYWEIGHT_Q8_ACTIVATIONS=1, even though the type is on
-    // that list -- measured worth ~14% on a 35B Q8_0 MoE (medians 7.53/7.16
-    // without against 8.33/8.42 with, two replications, non-overlapping in the
-    // second). Scoped to the CPU backend because that is the configuration the
-    // measurement covers; a GPU machine running hybrid or cpu expert placement
-    // keeps the old behaviour until someone measures it there.
-    const bool q8_default_on = flyweight_backend_is_cpu()
-        && !(q8_setting && q8_setting[0] == '0');
-    const bool use_q8 = (cpu_features & 1u) != 0 && hidden % 256 == 0
-        && intermediate % 256 == 0
-        && ((q8_setting && q8_setting[0] == '1') || laguna_iq_q8 || q8_default_on)
-        && q8_activations_ok(gate_type) && q8_activations_ok(up_type)
-        && q8_activations_ok(down_type);
-    static constexpr char q4_tile_name[] = {
-        'C','O','L','I','B','R','I','_','Q','4','_','R','O','W','_','T','I','L','E','S','\0'
-    };
-    static const char* q4_tile_setting = std::getenv(q4_tile_name);
-    const bool q4_tiled = !use_q8 && (cpu_features & 3u) != 0
-        && hidden % 256 == 0 && intermediate % 256 == 0
-        && gate_type == 12 && up_type == 12 && down_type == 12
-        && (!q4_tile_setting || q4_tile_setting[0] != '0');
-    // IQ1_S and IQ3_S gate/up experts take the Q8_K activation through their
-    // whole-block VNNI kernels (qwen_cpu_iq1s_vnni512.cpp): the float IQ1_S
-    // dot is compute-bound at a fifth of the DRAM roof, the IQ3_S one at two
-    // thirds. Independent of use_q8 because the down projection of those
-    // checkpoints is IQ4_NL, whose float AVX-512 dot already runs at
-    // bandwidth and has no Q8_K form. FLYWEIGHT_IQ1S_Q8=0 keeps the float
-    // path for A/B; FLYWEIGHT_Q8_ACTIVATIONS=0 turns every int8-activation
-    // path off, this one included.
-    static const char* iq1s_q8_setting = std::getenv("FLYWEIGHT_IQ1S_Q8");
-    const bool iq1s_q8 = !use_q8 && qwen_iq_q8_admitted(gate_type)
-        && up_type == gate_type && hidden % 256 == 0
-        && !(iq1s_q8_setting && iq1s_q8_setting[0] == '0')
-        && !(q8_setting && q8_setting[0] == '0');
+    const auto path = qwen_cpu_moe_path(runtime, layer);
+    const bool use_q8 = path.use_q8, iq1s_q8 = path.iq1s_q8, q4_tiled = path.q4_tiled;
     const auto iq_q8_dot = qwen_iq_q8_dot(gate_type);
     thread_local std::vector<QwenQ8KBlock> input_q8, activated_q8;
     if (use_q8 || iq1s_q8) {
@@ -9518,12 +9577,6 @@ void qwen_cpu_moe(
             ? qwen_quant_dot_q8_k_avx_vnni(packed,type,input,elements,row)
             : qwen_quant_dot_q8_k_avx2(packed,type,input,elements,row);
     };
-    static const char* fused_gate_up_setting = std::getenv("FLYWEIGHT_FUSED_MOE_GATE_UP");
-    static const char* iq_avx512_setting = std::getenv("FLYWEIGHT_IQ_AVX512");
-    const bool auto_fused_iq2xs = gate_type == 17
-        && (flyweight_cpu_features() & 2u) != 0
-        && (!iq_avx512_setting || iq_avx512_setting[0] != '0')
-        && (!fused_gate_up_setting || fused_gate_up_setting[0] != '0');
     const auto gate_up_task = [&](int task) {
         const int rank = task / intermediate;
         const int row = task % intermediate;
@@ -9539,20 +9592,12 @@ void qwen_cpu_moe(
             up_value = q8_dot(
                 up[rank], up_type, input_q8_data, hidden, row
             );
-        } else if ((runtime.fused_moe_gate_up || auto_fused_iq2xs)
-                   && gate_type == up_type) {
-            qwen_quant_dot_two_rows(
-                gate[rank], up[rank], gate_type, input, hidden,
-                row, gate_value, up_value
-            );
         } else {
-            gate_value = qwen_quant_dot(gate[rank], gate_type, input, hidden, row);
-            up_value = qwen_quant_dot(up[rank], up_type, input, hidden, row);
+            qwen_cpu_gate_up_dots(gate[rank], gate_type, up[rank], up_type, input, hidden,
+                                  row, path.fused_gate_up, gate_value, up_value);
         }
-        gate_value *= gate_scale[rank];
-        up_value *= up_scale[rank];
-        const float clipped = std::max(-80.0f, std::min(80.0f, gate_value));
-        activated[task] = gate_value / (1.0f + std::exp(-clipped)) * up_value;
+        activated[task] =
+            qwen_cpu_swiglu(gate_value * gate_scale[rank], up_value * up_scale[rank]);
     };
     const auto down_row = [&](int row) {
         float value = 0.0f;
@@ -9765,6 +9810,183 @@ void qwen_cpu_moe(
                 n, selected[0], weights[0], s);
         }
     }
+}
+
+// FLYWEIGHT_SHARED_EXPERTS=0 has a verify pass read an expert again for every
+// word that picked it, on the GPU and on the CPU. For A/B: the bits are the same.
+bool qwen_shared_experts_enabled() {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("FLYWEIGHT_SHARED_EXPERTS");
+        return !setting || setting[0] != '0';
+    }();
+    return enabled;
+}
+
+// qwen_cpu_moe for all the words of a verify pass at once: word w runs the
+// counts[w] experts at selected/weights[w * stride]. A member of the team
+// walks its rows of an expert once for all the words that picked it, so a
+// second word finds the row in the core's cache, and the team is called
+// together once a layer instead of once a word. Every product, the SwiGLU and
+// the order of a word's sum are qwen_cpu_moe's, and so are the bits: a miss
+// gives the same values whether a token was drafted or not. Returns false,
+// having written nothing, where qwen_cpu_moe does not go row by row.
+bool qwen_cpu_moe_words(
+    const FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
+    int words, int stride, const int* counts, const std::int32_t* selected,
+    const float* weights, const float* inputs, float* activated, float* outputs
+) {
+    constexpr int kRoutes = QwenDoorbellState::kMaxRoutes;
+    if (!qwen_shared_experts_enabled() || moe_profiling() || words * stride > kRoutes)
+        return false;
+    const auto path = qwen_cpu_moe_path(runtime, layer);
+    if (path.use_q8 || path.iq1s_q8 || path.q4_tiled) return false;
+    std::uint32_t types[3];
+    std::uint64_t bytes[3];
+    const std::uint8_t* bases[3];
+    for (int role = 0; role < 3; ++role) {
+        const auto& t = runtime.model->tensors[layer.expert_tensors[role]];
+        if (!qwen_cpu_expert_type_supported(t.type)) return false;
+        types[role] = t.type;
+        bytes[role] = t.size / runtime.model->config.expert_count;
+        bases[role] = tensor_data(*runtime.model, t);
+    }
+    // The experts in the order they first come up, and each one's routes.
+    struct Expert {
+        std::int32_t id;
+        int first, count;
+        const std::uint8_t* rows[3];
+        float gate_scale, up_scale;
+    };
+    std::array<Expert, kRoutes> experts;
+    std::array<int, kRoutes> owner{}, uses{};
+    int distinct = 0;
+    for (int word = 0; word < words; ++word)
+        for (int rank = 0; rank < counts[word]; ++rank) {
+            const int route = word * stride + rank;
+            const auto id = selected[route];
+            int at = 0;
+            while (at < distinct && experts[at].id != id) ++at;
+            if (at == distinct) {
+                auto& expert = experts[distinct++];
+                expert.id = id;
+                expert.count = 0;
+                for (int role = 0; role < 3; ++role)
+                    expert.rows[role] = bases[role] + static_cast<std::uint64_t>(id) * bytes[role];
+                expert.gate_scale = qwen_expert_role_scale(runtime, layer.expert_gate_scale, id);
+                expert.up_scale = qwen_expert_role_scale(runtime, layer.expert_up_scale, id);
+            }
+            owner[route] = at;
+            ++experts[at].count;
+        }
+    for (int at = 0, first = 0; at < distinct; ++at) {
+        experts[at].first = first;
+        first += std::exchange(experts[at].count, 0);
+    }
+    for (int word = 0; word < words; ++word)
+        for (int rank = 0; rank < counts[word]; ++rank) {
+            const int route = word * stride + rank;
+            auto& expert = experts[owner[route]];
+            uses[expert.first + expert.count++] = route;
+        }
+    const int hidden = runtime.model->config.hidden_size;
+    const int intermediate = runtime.moe_intermediate;
+    // NVFP4 rows are also decoded once for up to four words.
+    constexpr int kWords = 4;
+    const bool decoded_once = (flyweight_cpu_features() & 2u) != 0 && !path.fused_gate_up &&
+        types[0] == 40 && types[1] == 40 && types[2] == 40 &&
+        hidden % kNvfp4BlockElements == 0 && intermediate % kNvfp4BlockElements == 0;
+    if (!distinct) {
+        std::memset(outputs, 0, static_cast<std::size_t>(words) * hidden * sizeof(float));
+        return true;
+    }
+#if defined(_OPENMP)
+    const int team = qwen_cpu_decode_thread_count(runtime);
+    const QwenDecodeCaller decode_caller(team);
+#pragma omp parallel num_threads(team)
+#endif
+    {
+        qwen_pin_decode_member();
+#if defined(_OPENMP)
+        const int member = omp_get_thread_num(), size = omp_get_num_threads();
+#else
+        const int member = 0, size = 1;
+#endif
+        // qwen_cpu_moe's slices, which the miss prefetch reads ahead.
+        int begin = 0, end = 0;
+        qwen_cpu_moe_slice(intermediate, 1, member, size, begin, end);
+        for (int at = 0; at < distinct; ++at) {
+            const auto& expert = experts[at];
+            const int* routes = uses.data() + expert.first;
+            for (int row = begin; row < end; ++row)
+                for (int done = 0; done < expert.count; done += kWords) {
+                    const int words_now = std::min(kWords, expert.count - done);
+                    const float* from[kWords];
+                    float gate_values[kWords]{}, up_values[kWords]{};
+                    for (int k = 0; k < words_now; ++k)
+                        from[k] = inputs +
+                            static_cast<std::size_t>(routes[done + k] / stride) * hidden;
+                    if (decoded_once && words_now > 1) {
+                        qwen_nvfp4_dot_words_avx512(
+                            expert.rows[0], from, words_now, hidden, row, gate_values);
+                        qwen_nvfp4_dot_words_avx512(
+                            expert.rows[1], from, words_now, hidden, row, up_values);
+                    } else {
+                        for (int k = 0; k < words_now; ++k)
+                            qwen_cpu_gate_up_dots(
+                                expert.rows[0], types[0], expert.rows[1], types[1], from[k],
+                                hidden, row, path.fused_gate_up, gate_values[k], up_values[k]);
+                    }
+                    for (int k = 0; k < words_now; ++k)
+                        activated[static_cast<std::size_t>(routes[done + k]) * intermediate + row] =
+                            qwen_cpu_swiglu(gate_values[k] * expert.gate_scale,
+                                            up_values[k] * expert.up_scale);
+                }
+        }
+#if defined(_OPENMP)
+#pragma omp barrier
+#endif
+        constexpr int kTileRows = 4;
+        float values[kRoutes][kTileRows];
+        qwen_cpu_moe_slice(hidden, kTileRows, member, size, begin, end);
+        for (int first_row = begin; first_row < end; first_row += kTileRows) {
+            const int count = std::min(kTileRows, hidden - first_row);
+            for (int at = 0; at < distinct; ++at) {
+                const auto& expert = experts[at];
+                const int* routes = uses.data() + expert.first;
+                for (int done = 0; done < expert.count; done += kWords) {
+                    const int words_now = std::min(kWords, expert.count - done);
+                    const float* from[kWords];
+                    for (int k = 0; k < words_now; ++k)
+                        from[k] = activated +
+                            static_cast<std::size_t>(routes[done + k]) * intermediate;
+                    if (decoded_once && words_now > 1) {
+                        for (int lane = 0; lane < count; ++lane) {
+                            float out[kWords];
+                            qwen_nvfp4_dot_words_avx512(
+                                expert.rows[2], from, words_now, intermediate,
+                                static_cast<std::uint64_t>(first_row) + lane, out);
+                            for (int k = 0; k < words_now; ++k) values[routes[done + k]][lane] = out[k];
+                        }
+                    } else {
+                        for (int k = 0; k < words_now; ++k)
+                            qwen_quant_dot_rows(
+                                expert.rows[2], types[2], from[k], intermediate, first_row,
+                                count, values[routes[done + k]]);
+                    }
+                }
+            }
+            for (int word = 0; word < words; ++word) {
+                float sums[kTileRows]{};
+                for (int rank = 0; rank < counts[word]; ++rank)
+                    for (int lane = 0; lane < count; ++lane)
+                        sums[lane] += weights[word * stride + rank] *
+                            values[word * stride + rank][lane];
+                for (int lane = 0; lane < count; ++lane)
+                    outputs[static_cast<std::size_t>(word) * hidden + first_row + lane] = sums[lane];
+            }
+        }
+    }
+    return true;
 }
 
 // Power of two the IQ decoder divides the f16 block scale by, for the formats
@@ -27027,6 +27249,7 @@ struct QwenDoorbellKernels { const char* swiglu; const char* down; bool scaled; 
 static QwenDoorbellKernels qwen_doorbell_kernels(
     const FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
     int hidden, int intermediate);
+static bool qwen_doorbell_shares_experts(const QwenDoorbellKernels&,int hidden,int intermediate);
 
 // The draft experts' per-expert role scales on the GPU (gate at [expert], up
 // times down at [experts + expert]), built on the first draft.
@@ -28968,14 +29191,16 @@ struct QwenPrefillLend {
 // with the decode step below.
 extern "C++" {
 // The device tables qwen_doorbell_publish compacts a layer's hits into, and
-// the grouped kernels read them from; and the GPU's sequence count.
+// the grouped kernels read them from; the GPU's sequence count; and a verify
+// pass's hits by expert (nvfp4_q8_shared_swiglu).
 struct QwenDoorbellHits {
     std::uint64_t gate_ptrs, up_ptrs, down_ptrs, weights, count, gate_scales, up_scales,
-        seq;
+        seq, group_start, group_entry, group_count;
     explicit QwenDoorbellHits(std::uint64_t base)
         : gate_ptrs(base), up_ptrs(base + 512), down_ptrs(base + 1024),
           weights(base + 1536), count(base + 1792), gate_scales(base + 2048),
-          up_scales(base + 2304), seq(base + 2560) {}
+          up_scales(base + 2304), seq(base + 2560), group_start(base + 2816),
+          group_entry(base + 3328), group_count(base + 3584) {}
 };
 
 static bool qwen_doorbell_rows(
@@ -30365,13 +30590,15 @@ struct QwenCpuMoeWorker {
                     result->layer_number = job.layer_number;
                     result->count = job.rows * top_k;
                 }
-                // A verify pass's rows run one after the other, each exactly
-                // as a decode step would: the same misses give the same bits
-                // whether a token was drafted or not.
+                // A verify pass's rows run together where they can, else one
+                // after the other, each exactly as a decode step would either
+                // way: the same misses give the same bits whether a token was
+                // drafted or not.
+                std::array<std::int32_t, QwenDoorbellState::kMaxRoutes> selected{};
+                std::array<float, QwenDoorbellState::kMaxRoutes> cpu_weights{};
+                std::array<int, QwenDoorbellState::kMaxRows> counts{};
                 for (int row = 0; row < job.rows; ++row) {
-                    std::array<std::int32_t, QwenDoorbellState::kMaxRoutes> selected{};
-                    std::array<float, QwenDoorbellState::kMaxRoutes> cpu_weights{};
-                    int count = 0;
+                    int& count = counts[row];
                     for (int rank = 0; rank < top_k; ++rank) {
                         const int route = row * top_k + rank;
                         const int expert = ids[route];
@@ -30387,21 +30614,28 @@ struct QwenCpuMoeWorker {
                         ++warm_misses;
                         warm_predicted += std::find(warm_list, warm_list + warm_count, expert) !=
                             warm_list + warm_count;
-                        selected[count] = expert;
+                        const int miss = row * top_k + count++;
+                        selected[miss] = expert;
                         // qwen_cpu_moe applies the gate/up role scales itself; the
                         // down scale rides in the weight, as in the host split.
-                        cpu_weights[count] = weights[route] *
+                        cpu_weights[miss] = weights[route] *
                             qwen_expert_role_scale(runtime, job.layer->expert_down_scale, expert);
-                        ++count;
                     }
-                    float* row_output = output + static_cast<std::size_t>(row) * hidden;
-                    if (count)
-                        qwen_cpu_moe(runtime, *job.layer, selected.data(), cpu_weights.data(),
-                                     count, input + static_cast<std::size_t>(row) * hidden,
-                                     doorbell_activated.data(), row_output);
-                    else
-                        std::memset(row_output, 0, static_cast<std::size_t>(hidden) * sizeof(float));
                 }
+                if (job.rows == 1 ||
+                    !qwen_cpu_moe_words(runtime, *job.layer, job.rows, top_k, counts.data(),
+                                        selected.data(), cpu_weights.data(), input,
+                                        doorbell_activated.data(), output))
+                    for (int row = 0; row < job.rows; ++row) {
+                        float* row_output = output + static_cast<std::size_t>(row) * hidden;
+                        if (counts[row])
+                            qwen_cpu_moe(runtime, *job.layer, selected.data() + row * top_k,
+                                         cpu_weights.data() + row * top_k, counts[row],
+                                         input + static_cast<std::size_t>(row) * hidden,
+                                         doorbell_activated.data(), row_output);
+                        else
+                            std::memset(row_output, 0, static_cast<std::size_t>(hidden) * sizeof(float));
+                    }
                 computed = true;
                 warm_index = index;
                 warm_rows = job.rows;
@@ -31387,6 +31621,16 @@ static QwenDoorbellKernels qwen_doorbell_kernels(
             qwen_q8_grouped_down_kernel(down, intermediate), false};
 }
 
+// Whether a verify pass reads each cached expert once (nvfp4_q8_shared_swiglu)
+// rather than once per word.
+static bool qwen_doorbell_shares_experts(
+    const QwenDoorbellKernels& kernels, int hidden, int intermediate) {
+    static const bool available =
+        flyweight_gpu_kernel_available("nvfp4_q8_shared_swiglu") != 0;
+    return qwen_shared_experts_enabled() && available && kernels.scaled &&
+        hidden % 64 == 0 && intermediate % 2 == 0;
+}
+
 // Every routed layer runs counted Q8 grouped kernels, three roles, and a
 // slot that holds them; per-expert role scales only where the kernels take
 // them (NVFP4).
@@ -31736,12 +31980,14 @@ static void qwen_doorbell_publish_layer(
         host_weights = bell.device + 384, host_slots = bell.device + 640,
         host_input = bell.device + bell.input_offset;
     std::uint64_t ids = selected_device, weights = route_weights, input = normalized;
+    std::uint64_t group_start =
+        qwen_doorbell_shares_experts(kernels, hidden, intermediate) ? hits.group_start : 0;
     void* publish_args[] = {&ids, &weights, &input, &table_row, &cache_base, &slot_bytes,
         &up_offset, &down_offset, &hits.gate_ptrs, &hits.up_ptrs, &hits.down_ptrs,
         &hits.weights, &hits.count, &host_ids, &host_weights, &host_slots, &host_input,
         &host_seq, &hits.seq, &top_k, &hidden, &experts, &role_scales, &hits.gate_scales,
-        &hits.up_scales, &rows};
-    // The one-row kernel reads no `rows`.
+        &hits.up_scales, &rows, &group_start, &hits.group_entry, &hits.group_count};
+    // The one-row kernel stops before `rows`.
     launch(rows > 1 ? "qwen_doorbell_publish_rows" : "qwen_doorbell_publish", 1, 1, 256,
            publish_args);
 }
@@ -31843,6 +32089,16 @@ static void qwen_doorbell_end_token(FlyweightV2QwenRuntime& runtime) {
 // start clears the victim's table entry before anything reads the table
 // again. The admitted entries wait for the batch's publication two doorbell
 // tokens on (QwenDoorbellState::slot_batch).
+//
+// Which misses move in: the most recently used ones. A route adds one to its
+// expert's score and the score halves every kRecentHalfLife words; a miss
+// replaces the lowest score of its layer's share, and the pass's few copies go
+// to the largest gains over all layers. Handing them out in layer order spent
+// them on the first layers: the last five found 46% of their experts on the
+// card, the first ten 69-79% (Qwen4-35B NVFP4, up to four drafts).
+// FLYWEIGHT_DOORBELL_RECENT=0 is that order, with frequency for the score.
+constexpr float kRecentHalfLife = 4.0f;
+
 static void qwen_doorbell_settle(
     FlyweightV2QwenRuntime& runtime,
     const flyweight::v2::ExpertExecutionPolicy& policy) {
@@ -31865,21 +32121,113 @@ static void qwen_doorbell_settle(
     auto& batch = bell.batches[bell.tokens % 2];
     if (batch.pending)
         throw std::runtime_error("native doorbell: admission batch still pending");
-    static const int admit_cap = [] {
+    // Eight copies a word the pass checked, sixteen at least: a pass of five
+    // words is less than twice as long as one of two, with 2.5 times the routes.
+    static const int admit_setting = [] {
         const char* setting = std::getenv("FLYWEIGHT_DOORBELL_ADMITS");
-        return setting ? std::max(0, std::atoi(setting)) : 16;
+        return setting ? std::max(0, std::atoi(setting)) : -1;
     }();
+    const int admit_cap = admit_setting >= 0 ? admit_setting
+        : std::max(16, 8 * worker->doorbell_previous[0].count / std::max(1, worker->doorbell_top_k));
     struct Admit { std::size_t slot; std::uint32_t layer, expert; std::int64_t index; };
     std::vector<Admit> admits;
+    // Names `slot_index` for the expert; its copy is queued below.
+    const auto move_in = [&](std::size_t slot_index, std::uint32_t layer, std::uint32_t expert) {
+        const auto key = (static_cast<std::uint64_t>(layer) << 32) | expert;
+        auto& item = runtime.expert_slots[slot_index];
+        // select_expert_cache_slot dropped the victim from the host map;
+        // drop it from the table too, on the decode stream before the
+        // next token, which is before anything can read the slot again.
+        const auto previous = bell.mirror.size() > slot_index
+            ? bell.mirror[slot_index] : QwenDoorbellState::kNoKey;
+        if (previous != QwenDoorbellState::kNoKey) {
+            const auto old_index = qwen_doorbell_index(runtime, previous);
+            if (old_index >= 0 && bell.table_host[static_cast<std::size_t>(old_index)] ==
+                                      static_cast<std::int32_t>(slot_index)) {
+                bell.table_host[static_cast<std::size_t>(old_index)] = -1;
+                qwen_doorbell_touch(bell, static_cast<std::int32_t>(old_index));
+            }
+        }
+        item.key = key;
+        item.valid = true;
+        item.native_valid = false;
+        item.last_used = ++runtime.expert_clock;
+        item.route_epoch = runtime.expert_route_epoch;
+        runtime.expert_residency[key] = slot_index;
+        if (bell.mirror.size() > slot_index) bell.mirror[slot_index] = key;
+        if (bell.slot_batch.size() > slot_index) bell.slot_batch[slot_index] = bell.tokens;
+        const auto index = qwen_doorbell_index(runtime, key);
+        if (index >= 0)
+            bell.table_host[static_cast<std::size_t>(index)] =
+                static_cast<std::int32_t>(slot_index);
+        admits.push_back({slot_index, layer, expert, index});
+    };
+    static const bool recent_enabled = [] {
+        const char* setting = std::getenv("FLYWEIGHT_DOORBELL_RECENT");
+        return !setting || setting[0] != '0';
+    }();
+    const bool recent = recent_enabled && !runtime.expert_residency_frozen &&
+        policy.misses_may_be_admitted() && policy.residency_may_change() &&
+        runtime.whole_expert_layer_slots.empty();
+    struct Candidate { float gain; std::uint32_t layer, expert; std::size_t slot; };
+    std::vector<Candidate> candidates;
+    if (recent) {
+        const auto top_k = static_cast<std::uint64_t>(std::max(1, worker->doorbell_top_k));
+        bell.words += static_cast<std::uint64_t>(worker->doorbell_previous[0].count) / top_k;
+        bell.recent.resize(runtime.layers.size() * experts);
+    }
+    const auto score = [&](std::uint64_t key) {
+        const auto& use = bell.recent[(key >> 32) * experts + static_cast<std::uint32_t>(key)];
+        return use.score * std::exp2(-static_cast<float>(bell.words - use.word) / kRecentHalfLife);
+    };
+    // One layer's misses, highest score first, each beside the free slot or
+    // the lowest-scored resident it would take (the longest unused of equals).
+    std::vector<std::pair<float, std::uint32_t>> missed;
+    std::vector<std::tuple<float, std::uint64_t, std::size_t>> residents;
+    const auto rank_misses = [&](std::uint32_t layer) {
+        if (missed.empty()) return;
+        for (auto& miss : missed)
+            miss.first = score((static_cast<std::uint64_t>(layer) << 32) | miss.second);
+        std::sort(missed.begin(), missed.end(), [](const auto& left, const auto& right) {
+            return left.first != right.first ? left.first > right.first : left.second < right.second;
+        });
+        missed.erase(std::unique(missed.begin(), missed.end()), missed.end());
+        const auto slices = qwen_cache_slice_count(runtime);
+        const auto slice = qwen_cache_slice(runtime, layer);
+        residents.clear();
+        for (auto slot = runtime.expert_slots.size() * slice / slices;
+             slot < runtime.expert_slots.size() * (slice + 1) / slices; ++slot) {
+            const auto& item = runtime.expert_slots[slot];
+            // A batch on its way keeps its slots until it is published.
+            const bool landing = slot < bell.slot_batch.size() &&
+                bell.slot_batch[slot] > bell.published_through;
+            if (item.prefetch_pins || landing) continue;
+            residents.push_back({item.valid ? score(item.key) : -1.0f, item.last_used, slot});
+        }
+        const auto count = std::min({missed.size(), residents.size(),
+                                     static_cast<std::size_t>(admit_cap)});
+        std::partial_sort(residents.begin(), residents.begin() + count, residents.end());
+        for (std::size_t rank = 0; rank < count; ++rank) {
+            const float gain = missed[rank].first - std::get<0>(residents[rank]);
+            if (gain > 0.0f)
+                candidates.push_back({gain, layer, missed[rank].second, std::get<2>(residents[rank])});
+        }
+    };
     for (std::size_t entry = 0; entry < used; ++entry) {
         const auto& result = worker->doorbell_previous[entry];
         const auto layer = result.layer_number;
         const QwenRouteEpoch route_epoch(runtime);
         runtime.route_expert_sum += static_cast<std::uint64_t>(result.count);
+        missed.clear();
         for (int rank = 0; rank < result.count; ++rank) {
             const auto expert = static_cast<std::uint32_t>(result.ids[rank]);
             const int slot = result.slots[rank];
             const auto key = (static_cast<std::uint64_t>(layer) << 32) | expert;
+            if (recent) {
+                auto& use = bell.recent[layer * experts + expert];
+                use.score = score(key) + 1.0f;
+                use.word = bell.words;
+            }
             if (slot >= 0 && static_cast<std::size_t>(slot) < runtime.expert_slots.size()) {
                 ++bell.hits_total;
                 auto& item = runtime.expert_slots[static_cast<std::size_t>(slot)];
@@ -31897,6 +32245,11 @@ static void qwen_doorbell_settle(
             }
             ++runtime.expert_cache_misses;
             ++bell.misses_total;
+            if (recent) {
+                record_expert_access(runtime, layer, expert);
+                if (!runtime.expert_residency.count(key)) missed.push_back({0.0f, expert});
+                continue;
+            }
             // Resident on the host but not yet in the device table (a batch
             // not yet published): nothing to admit.
             if (runtime.expert_residency.count(key) ||
@@ -31907,33 +32260,31 @@ static void qwen_doorbell_settle(
             }
             const auto slot_index = select_expert_cache_slot(runtime, layer, expert, true);
             if (slot_index == kNoExpertSlot) continue;
-            auto& item = runtime.expert_slots[slot_index];
-            // select_expert_cache_slot dropped the victim from the host map;
-            // drop it from the table too, on the decode stream before the
-            // next token, which is before anything can read the slot again.
-            const auto previous = bell.mirror.size() > slot_index
-                ? bell.mirror[slot_index] : QwenDoorbellState::kNoKey;
-            if (previous != QwenDoorbellState::kNoKey) {
-                const auto old_index = qwen_doorbell_index(runtime, previous);
-                if (old_index >= 0 && bell.table_host[static_cast<std::size_t>(old_index)] ==
-                                          static_cast<std::int32_t>(slot_index)) {
-                    bell.table_host[static_cast<std::size_t>(old_index)] = -1;
-                    qwen_doorbell_touch(bell, static_cast<std::int32_t>(old_index));
-                }
+            move_in(slot_index, layer, expert);
+        }
+        if (recent) rank_misses(layer);
+    }
+    if (!candidates.empty()) {
+        const auto count = std::min(candidates.size(), static_cast<std::size_t>(admit_cap));
+        std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(),
+            [](const Candidate& left, const Candidate& right) {
+                if (left.gain != right.gain) return left.gain > right.gain;
+                return left.layer != right.layer ? left.layer < right.layer
+                                                 : left.expert < right.expert;
+            });
+        bell.admissions_deferred += candidates.size() - count;
+        for (std::size_t rank = 0; rank < count; ++rank) {
+            const auto& pick = candidates[rank];
+            auto& slot = runtime.expert_slots[pick.slot];
+            if (slot.valid) {
+                if (!slot.used_since_admission) ++runtime.expert_cache_unused_admissions;
+                runtime.expert_residency.erase(slot.key);
+                ++runtime.expert_cache_evictions;
             }
-            item.key = key;
-            item.valid = true;
-            item.native_valid = false;
-            item.last_used = ++runtime.expert_clock;
-            item.route_epoch = runtime.expert_route_epoch;
-            runtime.expert_residency[key] = slot_index;
-            if (bell.mirror.size() > slot_index) bell.mirror[slot_index] = key;
-            if (bell.slot_batch.size() > slot_index) bell.slot_batch[slot_index] = bell.tokens;
-            const auto index = qwen_doorbell_index(runtime, key);
-            if (index >= 0)
-                bell.table_host[static_cast<std::size_t>(index)] =
-                    static_cast<std::int32_t>(slot_index);
-            admits.push_back({slot_index, layer, expert, index});
+            slot.pinned = false;
+            slot.used_since_admission = false;
+            ++runtime.expert_cache_admissions;
+            move_in(pick.slot, pick.layer, pick.expert);
         }
     }
     qwen_doorbell_trace(bell);
@@ -31974,12 +32325,10 @@ static void qwen_doorbell_settle(
         if (staged == 0 && batch.staging && batch.event &&
             flyweight_gpu_event_sync(batch.event) != 0)
             throw std::runtime_error("native doorbell: admission fence failed");
-        if (staged + bundle > batch.staging_bytes) {
-            // Sized for the cap on first need; a batch never outgrows it.
-            if (staged != 0)
-                throw std::runtime_error("native doorbell: admission staging overflow");
-            const auto want = static_cast<std::uint64_t>(std::max(1, admit_cap)) *
-                runtime.expert_slot_bytes;
+        // Room for the whole batch before its first bundle: the cap follows
+        // the pass's words, so a later batch can be larger than this one.
+        const auto want = static_cast<std::uint64_t>(admits.size()) * runtime.expert_slot_bytes;
+        if (staged == 0 && want > batch.staging_bytes) {
             flyweight_gpu_host_free(batch.staging);
             batch.staging = nullptr;
             batch.staging_bytes = 0;
@@ -37194,14 +37543,38 @@ static uint32_t qwen_lookup_draft(FlyweightV2QwenRuntime&runtime,uint32_t next_t
 // draft is below it runs as one ordinary decode step. A verify row costs about
 // as much as a decode step on an MoE that does not fit VRAM (its experts are
 // mostly new reads), so a row the drafter itself doubts is a row paid for
-// nothing. Default 0.5 (Strata's --spec-min-p); 0 drafts every round to the
-// full budget. Measured on Flash-Next UD-Q2_0 (12 GB card, temp 0.8, served
-// prompt): xhigh reasoning 31.8 -> 38.8 tok/s against 40.4 without drafting,
-// medium 44.0 -> 45.9 against 39.9, greedy prose level.
+// nothing. 0 drafts every round to the full budget. 0.5 (Strata's
+// --spec-min-p), once the default, measured on Flash-Next UD-Q2_0 (12 GB card,
+// temp 0.8, served prompt): xhigh reasoning 31.8 -> 38.8 tok/s against 40.4
+// without drafting, medium 44.0 -> 45.9 against 39.9, greedy prose level.
 // Read per round (once per several tokens), so a process can change it.
+//
+// Unset, the chain is judged as a whole instead: draft k only counts if the
+// ones before it held, so it goes on while the chance that all of them do,
+// qwen_mtp_draft_chance of each multiplied up, is at least
+// FLYWEIGHT_MTP_MIN_CHANCE. One cut for every draft either wastes the later
+// rows or gives up the first ones. The default still cuts a first draft at
+// 0.5; on Qwen4-35B-A3B anything from 0.25 to 0.45 measured the same, and 0.55
+// slower.
 static float qwen_mtp_min_p(){
     const char*setting=std::getenv("FLYWEIGHT_MTP_MIN_P");
-    return setting?std::strtof(setting,nullptr):0.5f;
+    return setting?std::strtof(setting,nullptr):-1.0f;
+}
+static float qwen_mtp_min_chance(){
+    const char*setting=std::getenv("FLYWEIGHT_MTP_MIN_CHANCE");
+    return setting?std::strtof(setting,nullptr):0.35f;
+}
+
+// How often a draft is right, the ones before it having been, by the
+// probability the draft head gave it: 740 rounds of code, prose and tables on
+// Qwen4-35B-A3B NVFP4 with Qwen's 2026-12 draft weights, seven drafts each.
+// The head is sure of itself too easily, most of all between 0.8 and 0.99.
+static float qwen_mtp_draft_chance(float confidence){
+    static constexpr float steps[][2]={
+        {0.3f,0.11f},{0.5f,0.22f},{0.7f,0.36f},{0.8f,0.52f},
+        {0.9f,0.57f},{0.95f,0.67f},{0.99f,0.77f}};
+    for(const auto&step:steps)if(confidence<step[0])return step[1];
+    return 0.96f;
 }
 
 static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_token,uint32_t wanted,uint32_t*out,QwenSamplingState*sampling=nullptr,const uint32_t*preset_drafts=nullptr){
@@ -37233,14 +37606,18 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
         ++runtime.lookup_rounds;
     }else{
         const float min_p=runtime.qwen4exp?qwen_mtp_min_p():0.0f;
+        const float min_chance=min_p<0.0f?qwen_mtp_min_chance():0.0f;
+        float chance=1.0f;
         for(uint32_t index=0;index<wanted;++index){
             float confidence=1.0f;
             drafts[index]=runtime.qwen4exp
-                ?qwen4exp_mtp_draft(runtime,draft_input,draft_hidden,min_p>0.0f?&confidence:nullptr)
+                ?qwen4exp_mtp_draft(runtime,draft_input,draft_hidden,
+                     min_p>0.0f||min_chance>0.0f?&confidence:nullptr)
                 :qwen_mtp_draft(runtime,draft_input,draft_hidden);
             draft_input=drafts[index];
             draft_hidden=runtime.state+runtime.mtp_draft_hidden_offset;
-            if(confidence<min_p){
+            chance*=qwen_mtp_draft_chance(confidence);
+            if(min_p<0.0f?chance<min_chance:confidence<min_p){
                 // Dropped, not verified: its cache entry is rebuilt (or
                 // overwritten) by the commit below like any rejected draft's.
                 --runtime.mtp_draft_tokens;

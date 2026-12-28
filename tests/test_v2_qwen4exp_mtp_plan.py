@@ -106,10 +106,12 @@ class Qwen4ExpMtpDecodeTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._directory.cleanup()
 
-    def _generate(self, drafts: int, min_p: float = 0.0, prompt: list[int] = PROMPT,
+    def _generate(self, drafts: int, min_p: float | None = 0.0, prompt: list[int] = PROMPT,
                   generated: int = GENERATED) -> tuple[list[int], dict]:
         environment = {"FLYWEIGHT_MTP_ADAPTIVE": "0", "FLYWEIGHT_MTP_MIN_P": repr(min_p)}
         with mock.patch.dict(os.environ, environment):
+            if min_p is None:
+                del os.environ["FLYWEIGHT_MTP_MIN_P"]
             V2Model.select_backend("cpu")
             try:
                 with V2Model(str(self.path)) as model:
@@ -159,6 +161,25 @@ class Qwen4ExpMtpDecodeTest(unittest.TestCase):
                                 int(ungated_info["mtp_draft_tokens"]))
                 if min_p == 1.0:
                     self.assertEqual(int(info["mtp_draft_tokens"]), 0)
+
+    def test_the_chain_is_judged_as_a_whole(self) -> None:
+        """With no FLYWEIGHT_MTP_MIN_P a chain goes on while the chance that
+        all of it holds is at least FLYWEIGHT_MTP_MIN_CHANCE. Every draft here
+        has a probability under 0.3, which counts as a chance of 0.11: 0.0121
+        for two in a row, 0.0013 for three. A chain cut there drafts, and
+        keeps, what one with that many drafts at most does.
+        """
+        plain, _ = self._generate(0)
+        keys = ("mtp_draft_tokens", "mtp_accepted_tokens", "mtp_rejected_tokens")
+        for chance, drafts in (("0.2", 0), ("0.1", 1), ("0.01", 2), ("0.001", 3), ("0", 3)):
+            with self.subTest(chance=chance), mock.patch.dict(
+                os.environ, {"FLYWEIGHT_MTP_MIN_CHANCE": chance}
+            ):
+                judged, info = self._generate(3, None)
+                self.assertEqual(plain, judged)
+                _, bounded = self._generate(drafts)
+                self.assertEqual([int(info[key]) for key in keys],
+                                 [int(bounded[key]) for key in keys])
 
     def test_short_draft_vocabulary_keeps_the_output(self) -> None:
         """A draft scores only the first FLYWEIGHT_MTP_DRAFT_VOCAB tokens. The

@@ -5039,7 +5039,18 @@ void qwen_forward_rows(
         void*swiglu_args[]={&hits.gate_ptrs,&hits.up_ptrs,&small_q8,&small_q8_scales,&activated,
             &input_size,&output_size,&no_experts,&hits.count,&routes,&rows,&input_stride,
             &gate_scales,&up_scales};
-        launch(kernels.swiglu,intermediate,rows*top_k,qwen_q8_grouped_block(hidden_size),swiglu_args);
+        if(qwen_doorbell_shares_experts(kernels,hidden_size,intermediate)){
+            void*shared_args[]={&hits.gate_ptrs,&hits.up_ptrs,&hits.group_start,&hits.group_entry,
+                &hits.group_count,&small_q8,&small_q8_scales,&activated,&input_size,&output_size,
+                &routes,&input_stride,&gate_scales,&up_scales};
+            // Eight blocks a multiprocessor; twice or eight times as many
+            // are no faster.
+            static const auto blocks=static_cast<std::uint32_t>(
+                8*std::max(1,flyweight_gpu_multiprocessor_count()));
+            launch("nvfp4_q8_shared_swiglu",blocks,1,qwen_q8_grouped_block(hidden_size),shared_args);
+        }else{
+            launch(kernels.swiglu,intermediate,rows*top_k,qwen_q8_grouped_block(hidden_size),swiglu_args);
+        }
         std::uint64_t q8=workspace_layout.expert_q8.address(rows_workspace);
         std::uint64_t q8_scales=workspace_layout.expert_q8_scales.address(rows_workspace);
         void*rows_args[]={&activated,&q8,&q8_scales,&output_size,&expert_stride};

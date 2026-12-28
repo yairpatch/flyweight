@@ -101,7 +101,14 @@ constexpr std::array<float, 256> kNvfp4HalfScale = [] {
 // scalar bit surgery, and each sub-block has its own accumulator. Streaming
 // experts from DRAM on a 9955HX (15 threads) it runs within 4% of a plain
 // read of the same bytes; the AVX2 kernel took 14-18% longer than that read.
-float nvfp4_dot(const std::uint8_t* row_data, const float* input, int elements) {
+//
+// `Words` inputs share the decode, each with accumulators of its own, so every
+// one gets the bits it would alone. That is what nvfp4_dot_multi above gives
+// up: one accumulator an input, for the prefill's wide batches.
+template<int Words>
+void nvfp4_dot_words(
+    const std::uint8_t* row_data, const float* const* inputs, int elements, float* outputs
+) {
     const __m512 lut = _mm512_setr_ps(
         0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
         0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f);
@@ -109,10 +116,15 @@ float nvfp4_dot(const std::uint8_t* row_data, const float* input, int elements) 
     // the high ones: each goes to both halves of a lane, the second shifted.
     const __m512i spread = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
     const __m512i nibble = _mm512_set1_epi8(15);
-    __m512 sums[4];
-    for (auto& sum : sums) sum = _mm512_setzero_ps();
+    __m512 sums[Words][4];
+    for (auto& word : sums)
+        for (auto& sum : word) sum = _mm512_setzero_ps();
     for (int block = 0; block < elements / 64; ++block) {
         const auto* base = row_data + block * 36;
+        // An expert is three arrays split over the cores, so a member reads runs
+        // of some 40 KiB, too short for the hardware prefetcher alone: reading
+        // 1 KiB ahead takes 4-7% off three or more experts from DRAM.
+        _mm_prefetch(reinterpret_cast<const char*>(base) + 1024, _MM_HINT_T0);
         __m512i codes = _mm512_permutexvar_epi64(spread, _mm512_castsi256_si512(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + 4))));
         codes = _mm512_mask_srli_epi16(codes, 0xF0F0F0F0u, codes, 4);
@@ -121,16 +133,26 @@ float nvfp4_dot(const std::uint8_t* row_data, const float* input, int elements) 
             const __m512 weights = _mm512_mul_ps(
                 _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(lane), lut),
                 _mm512_set1_ps(kNvfp4HalfScale[base[sub]]));
-            sums[sub] = _mm512_fmadd_ps(
-                weights, _mm512_loadu_ps(input + block * 64 + sub * 16), sums[sub]);
+            for (int word = 0; word < Words; ++word)
+                sums[word][sub] = _mm512_fmadd_ps(
+                    weights, _mm512_loadu_ps(inputs[word] + block * 64 + sub * 16),
+                    sums[word][sub]);
         };
         accumulate(0, _mm512_castsi512_si128(codes));
         accumulate(1, _mm512_extracti32x4_epi32(codes, 1));
         accumulate(2, _mm512_extracti32x4_epi32(codes, 2));
         accumulate(3, _mm512_extracti32x4_epi32(codes, 3));
     }
-    return _mm512_reduce_add_ps(_mm512_add_ps(
-        _mm512_add_ps(sums[0], sums[1]), _mm512_add_ps(sums[2], sums[3])));
+    for (int word = 0; word < Words; ++word)
+        outputs[word] = _mm512_reduce_add_ps(_mm512_add_ps(
+            _mm512_add_ps(sums[word][0], sums[word][1]),
+            _mm512_add_ps(sums[word][2], sums[word][3])));
+}
+
+float nvfp4_dot(const std::uint8_t* row_data, const float* input, int elements) {
+    float output = 0.0f;
+    nvfp4_dot_words<1>(row_data, &input, elements, &output);
+    return output;
 }
 
 // IQ2_XS row dots. Eight grid patterns (64 weights) are gathered at once, the
@@ -1723,6 +1745,18 @@ void qwen_quant_dot_quad_avx512(
     else if(type==40)nvfp4_dot_multi<4>(packed+row*static_cast<std::uint64_t>(elements/64)*36,inputs,elements,outputs);
     else if(type==8)q8_dot_quad(packed+row*static_cast<std::uint64_t>(elements/32)*34,inputs,elements,outputs);
     else for(int i=0;i<4;++i)outputs[i]=0.0f; // unknown type: never walk it as Q8_0
+}
+
+void qwen_nvfp4_dot_words_avx512(
+    const std::uint8_t* packed, const float* const* inputs, int words,
+    int elements, std::uint64_t row, float* outputs
+) {
+    const auto* row_data = packed + row * static_cast<std::uint64_t>(elements / 64) * 36;
+    if (words == 4) nvfp4_dot_words<4>(row_data, inputs, elements, outputs);
+    else if (words == 3) nvfp4_dot_words<3>(row_data, inputs, elements, outputs);
+    else if (words == 2) nvfp4_dot_words<2>(row_data, inputs, elements, outputs);
+    else for (int word = 0; word < words; ++word)
+        nvfp4_dot_words<1>(row_data, inputs + word, elements, outputs + word);
 }
 
 void qwen_quant_dot_oct_avx512(
