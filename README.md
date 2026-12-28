@@ -675,6 +675,8 @@ holding both what the client sent and what the model saw.
 | `FLYWEIGHT_LOOKUP_DRAFTS` | prompt-lookup speculation, above |
 | `FLYWEIGHT_MTP_MIN_P` | Flash-Next draft confidence cut, above (default 0.5) |
 | `FLYWEIGHT_MTP_DRAFT_VOCAB` | how many of the first vocabulary tokens a Qwen4 or Flash-Next draft scores (default 65536; `0` scores all). Replies do not change, only how many drafts are accepted, and text mostly outside the list, such as Hebrew or Chinese, goes back to the whole vocabulary by itself |
+| `FLYWEIGHT_MTP_FUSED=0` | run a Qwen4 draft block on the separate kernels it used before 0.56.6 |
+| `FLYWEIGHT_MISS_PREFETCH` | how many experts per layer the CPU reads ahead of the GPU's routes, by a guess from the previous layer (default 3, `0` is off). Replies do not change |
 | `FLYWEIGHT_DS4_EXPERT_CACHE_MIB` | a GPU expert cache for DeepSeek-V4 |
 | `FLYWEIGHT_QSA=0`, `FLYWEIGHT_QSA=1` | Qwen4's learned sparse attention (QSA). By default it runs only with a q8_0 KV cache (`--cache-type-k q8_0 --cache-type-v q8_0`), the one its fast prefill and decode kernels read; with any other cache the sparse layers run dense. `=0` always runs them dense, `=1` forces QSA on any cache (slow prompt reads outside q8_0) |
 | `FLYWEIGHT_FP4_ACTIVATIONS=0` | keep 8-bit activations for NVFP4 experts in prompt processing. By default, on RTX 50-series cards, prompts of 64 tokens and up run NVFP4 experts with 4-bit activations on the FP4 tensor cores (W4A4). Decode always uses 8-bit |

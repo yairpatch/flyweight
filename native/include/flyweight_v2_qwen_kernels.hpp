@@ -18306,6 +18306,98 @@ void qwen4_hc_down_inject_q8_rows(
 
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
+// The up projection and mix for up to four streams and low_rank up to 256, for
+// one row or up to eight. silu(low / divisor) goes to int8 a 32-value group at
+// a time, as every other Q8_0 projection reads its input, so a weight group's
+// dot is exact integer arithmetic and needs no per-row float conversion. Lane
+// 8 * stream + group holds one weight group and dots it with every row; it
+// also loads the normed value of row `group`, because recursive halving over
+// the groups leaves row r's sum in lane r. The additions pair the same groups
+// whatever the batch, so a row's bits do not depend on the rows beside it.
+template <int kRows>
+__device__ __forceinline__ void qwen4_hc_up_mix_q8_groups(
+    const float* low, const unsigned char* up, const float* normed,
+    float* block_input, const int hc, const int hidden_size,
+    const int low_rank, const float divisor, const int batch,
+    signed char* codes
+) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int i = blockIdx.x * 8 + warp;
+    const int groups = low_rank >> 5;
+    const int group = lane & 7;
+    const int stream = lane >> 3;
+    const bool live = i < hidden_size && stream < hc;
+    float* scales = (float*)(codes + batch * low_rank);
+    // Neither load depends on the activation: they go out before the barrier.
+    int words[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float d = 0.0f, unused = 0.0f, normed_value = 0.0f;
+    if (live && group < groups)
+        q80_q8_decode(up, (int)(((long long)stream * hidden_size + i) * groups + group),
+                      words, &d, &unused);
+    if (live && group < batch)
+        normed_value = normed[((long long)group * hc + stream) * hidden_size + i];
+    #pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        if (r >= batch || warp >= groups) break;
+        const int at = r * low_rank + warp * 32 + lane;
+        const float x = low[at] / divisor;
+        const float value = x / (1.0f + expf(-x));
+        float maximum = fabsf(value);
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
+        const float scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+        codes[at] = (signed char)max(-127, min(127, __float2int_rn(value / scale)));
+        // Through half, as quantize_q8_blocks stores it.
+        if (lane == 0) scales[r * groups + warp] = __half2float(__float2half(scale));
+    }
+    __syncthreads();
+    if (i >= hidden_size) return;
+    float v[kRows];
+    #pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        v[r] = 0.0f;
+        if (r < batch && group < groups) {
+            const int* x = (const int*)(codes + r * low_rank + group * 32);
+            int dot_low = 0, dot_high = 0;
+            #pragma unroll
+            for (int quad = 0; quad < 4; ++quad) {
+                dot_low = __dp4a(words[quad], x[quad], dot_low);
+                dot_high = __dp4a(words[quad + 4], x[quad + 4], dot_high);
+            }
+            // q80_q8_group's arithmetic, so this matches the unfused chain.
+            v[r] = ((float)dot_low * d + (float)dot_high * d) * scales[r * groups + group];
+        }
+    }
+    #pragma unroll
+    for (int half = 4; half > 0; half >>= 1) {
+        if (kRows == 1) {
+            v[0] += __shfl_xor_sync(0xffffffff, v[0], half);
+            continue;
+        }
+        const bool upper = (lane & half) != 0;
+        #pragma unroll
+        for (int j = 0; j < half; ++j) {
+            const float other = __shfl_xor_sync(
+                0xffffffff, upper ? v[j] : v[(half + j) % kRows], half);
+            v[j] = (upper ? v[(half + j) % kRows] : v[j]) + other;
+        }
+    }
+    // Lane 8 * stream + r: row r's logit for this stream and its normed value.
+    // The streams add as in qwen4_hc_mix, in one lane, so that the compiler
+    // contracts the product and the sum here as it does there.
+    const float gate = 1.0f / (1.0f + expf(-v[0]));
+    float total = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float stream_gate = __shfl_sync(0xffffffff, gate, k * 8 + group);
+        const float value = __shfl_sync(0xffffffff, normed_value, k * 8 + group);
+        if (k < hc) total += stream_gate * value;
+    }
+    if (lane < batch) block_input[(long long)lane * hidden_size + i] = total / (float)hc;
+}
+
 // A warp per hidden index, as in qwen4_hc_up_mix. Its up rows are only
 // low_rank/32 groups (8 at low_rank 256, 272 bytes), so four lanes share a
 // group, eight values each, and the warp issues the loads of up to four
@@ -18324,56 +18416,9 @@ void qwen4_hc_up_mix_q8(
     const int i = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int groups = low_rank >> 5;
     const long long row_bytes = (long long)groups * 34;
-    // The common shape (low_rank 256: one unit a lane, at most four streams):
-    // the weights do not depend on the activation, so their loads go out
-    // before the silu and its barrier instead of after them, and the two
-    // memory latencies overlap. Same products in the same order as below.
-    if (groups == 8 && hc <= 4) {
-        const int group = lane >> 2;
-        const int quarter = lane & 3;
-        float d[4];
-        unsigned short bits[4][4];
-        if (i < hidden_size) {
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                if (k >= hc) break;
-                const long long row = (long long)k * hidden_size + i;
-                const unsigned char* base = up + row * row_bytes + (long long)group * 34;
-                d[k] = __half2float(*(const __half*)base);
-                const unsigned short* quants =
-                    (const unsigned short*)(base + 2 + quarter * 8);
-                #pragma unroll
-                for (int pair = 0; pair < 4; ++pair) bits[k][pair] = quants[pair];
-            }
-        }
-        for (int j = threadIdx.x; j < low_rank; j += blockDim.x) {
-            const float x = low[j] / divisor;
-            activated[j] = x / (1.0f + expf(-x));
-        }
-        __syncthreads();
-        if (i >= hidden_size) return;
-        const float* values = activated + group * 32 + quarter * 8;
-        float total = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            if (k >= hc) break;
-            float sum = 0.0f;
-            #pragma unroll
-            for (int pair = 0; pair < 4; ++pair) {
-                const unsigned short b = bits[k][pair];
-                sum += (float)(signed char)(b & 0xff) * values[2 * pair]
-                     + (float)(signed char)(b >> 8) * values[2 * pair + 1];
-            }
-            float value = 0.0f + sum * d[k];
-            for (int offset = 16; offset > 0; offset >>= 1)
-                value += __shfl_down_sync(0xffffffff, value, offset);
-            if (lane == 0) {
-                const long long row = (long long)k * hidden_size + i;
-                const float gate = 1.0f / (1.0f + expf(-value));
-                total += gate * normed[row];
-            }
-        }
-        if (lane == 0) block_input[i] = total / (float)hc;
+    if (groups <= 8 && hc <= 4) {
+        qwen4_hc_up_mix_q8_groups<1>(low, up, normed, block_input, hc, hidden_size,
+                                     low_rank, divisor, 1, (signed char*)activated);
         return;
     }
     for (int j = threadIdx.x; j < low_rank; j += blockDim.x) {
@@ -18424,12 +18469,9 @@ void qwen4_hc_up_mix_q8(
     if (lane == 0) block_input[i] = total / (float)hc;
 }
 
-// Its rows twin for up to four streams and low_rank up to 256, where a lane
-// holds one unit of each stream's up row: the weights are loaded once, then
-// the batch goes two rows at a time, eight sums to a warp. The sums are
-// reduced together by recursive halving (nine shuffles, against five for each
-// of them alone); every addition pairs the operands the one-row kernel pairs,
-// so the bits are the same.
+// Its rows twin, for up to eight rows of the shapes qwen4_hc_up_mix_q8_groups
+// takes. The launch's low_rank floats of shared memory a row hold the row's
+// int8 activation and its group scales.
 extern "C" __global__ __launch_bounds__(256, 6)
 void qwen4_hc_up_mix_q8_rows(
     const float* low, const unsigned char* up, const float* normed,
@@ -18437,86 +18479,8 @@ void qwen4_hc_up_mix_q8_rows(
     const int low_rank, const float divisor, const int batch
 ) {
     extern __shared__ float activated[];
-    const int lane = threadIdx.x & 31;
-    const int i = blockIdx.x * 8 + (threadIdx.x >> 5);
-    const int groups = low_rank >> 5;
-    const int group = lane >> 2;
-    const int quarter = lane & 3;
-    const bool live = i < hidden_size && group < groups;
-    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    unsigned int bits[4][2] = {{0u, 0u}, {0u, 0u}, {0u, 0u}, {0u, 0u}};
-    if (live) {
-        const unsigned char* base = up
-            + ((long long)i * groups + group) * 34;
-        const long long stream_bytes = (long long)hidden_size * groups * 34;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            if (k >= hc) break;
-            const unsigned char* unit = base + k * stream_bytes;
-            d[k] = __half2float(*(const __half*)unit);
-            const unsigned short* quants = (const unsigned short*)(unit + 2 + quarter * 8);
-            bits[k][0] = (unsigned int)quants[0] | ((unsigned int)quants[1] << 16);
-            bits[k][1] = (unsigned int)quants[2] | ((unsigned int)quants[3] << 16);
-        }
-    }
-    for (int j = threadIdx.x; j < batch * low_rank; j += blockDim.x) {
-        const float x = low[j] / divisor;
-        activated[j] = x / (1.0f + expf(-x));
-    }
-    __syncthreads();
-    if (i >= hidden_size) return;
-    for (int r = 0; r < batch; r += 2) {
-        float v[8];
-        #pragma unroll
-        for (int which = 0; which < 2; ++which) {
-            const bool present = live && r + which < batch;
-            const float* values = activated + (r + which) * low_rank
-                + group * 32 + quarter * 8;
-            float x[8];
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) x[e] = present ? values[e] : 0.0f;
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                float sum = 0.0f;
-                #pragma unroll
-                for (int pair = 0; pair < 4; ++pair) {
-                    const unsigned int b = bits[k][pair >> 1] >> ((pair & 1) * 16);
-                    sum += (float)(signed char)(b & 0xff) * x[2 * pair]
-                         + (float)(signed char)((b >> 8) & 0xff) * x[2 * pair + 1];
-                }
-                v[which * 4 + k] = 0.0f + sum * d[k];
-            }
-        }
-        #pragma unroll
-        for (int half = 4; half > 0; half >>= 1) {
-            const bool upper = (lane & (half * 4)) != 0;
-            #pragma unroll
-            for (int j = 0; j < half; ++j) {
-                const float other = __shfl_xor_sync(
-                    0xffffffff, upper ? v[j] : v[half + j], half * 4);
-                v[j] = (upper ? v[half + j] : v[j]) + other;
-            }
-        }
-        v[0] += __shfl_xor_sync(0xffffffff, v[0], 2);
-        v[0] += __shfl_xor_sync(0xffffffff, v[0], 1);
-        // Lanes 0, 4, 8, 12 now hold the first row's four streams, lanes 16
-        // to 28 the second's.
-        const int row = r + (lane >> 4);
-        const int stream = (lane >> 2) & 3;
-        float mixed = 0.0f;
-        if (quarter == 0 && row < batch && stream < hc) {
-            const float gate = 1.0f / (1.0f + expf(-v[0]));
-            mixed = gate * normed[((long long)row * hc + stream) * hidden_size + i];
-        }
-        float total = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            if (k >= hc) break;
-            total += __shfl_sync(0xffffffff, mixed, (lane & 16) | (k << 2));
-        }
-        if ((lane & 15) == 0 && row < batch)
-            block_input[(long long)row * hidden_size + i] = total / (float)hc;
-    }
+    qwen4_hc_up_mix_q8_groups<8>(low, up, normed, block_input, hc, hidden_size,
+                                 low_rank, divisor, batch, (signed char*)activated);
 }
 
 // block_input = mean over streams of sigmoid(up_out) * normed.

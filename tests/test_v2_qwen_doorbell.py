@@ -242,6 +242,7 @@ class DoorbellReleaseShapeTests(_DoorbellCases, unittest.TestCase):
     spec = dict(SPEC, heads=16, kv_heads=2, head_dim=256, hc_low_rank=256)
     mixers = {f"hc_{kind}_{role}.weight": GGML_Q8_0
               for kind in ("attn", "ffn") for role in ("down", "up", "inject")}
+    mixers["nextn.eh_proj.weight"] = GGML_Q8_0
     options = dict(context_limit=4096, cache_type_k="q8_0", cache_type_v="q8_0")
     extra_mib = 194
 
@@ -252,6 +253,25 @@ class DoorbellReleaseShapeTests(_DoorbellCases, unittest.TestCase):
                     self._run(True, 90, 16, self.draft_path, drafts=drafts),
                     self._run(True, 90, 16, self.draft_path, drafts=drafts,
                               FLYWEIGHT_VERIFY_ATTENTION_ROWS="0"))
+
+    def test_the_fused_draft_block_guesses_like_the_float_chain(self) -> None:
+        # Every expert is resident, so a guess moves no expert and the reply
+        # cannot depend on it. That also hides a drafter that guesses
+        # nonsense; the confidence gate shows it, through how many drafts it
+        # lets pass. The int8 activations move a few across the line.
+        for min_p in ("0", "0.05"):
+            with self.subTest(min_p=min_p):
+                fused = self._run(True, 90, 16, self.draft_path, drafts=3, warm=8,
+                                  FLYWEIGHT_MTP_MIN_P=min_p)
+                counts = self.draft_counts
+                chain = self._run(True, 90, 16, self.draft_path, drafts=3, warm=8,
+                                  FLYWEIGHT_MTP_MIN_P=min_p, FLYWEIGHT_MTP_FUSED="0")
+                self.assertGreater(counts["mtp_draft_tokens"], 0)
+                if min_p == "0":
+                    self.assertEqual(fused, chain)
+                self.assertAlmostEqual(
+                    counts["mtp_draft_tokens"], self.draft_counts["mtp_draft_tokens"],
+                    delta=0.15 * self.draft_counts["mtp_draft_tokens"])
 
 
 @unittest.skipUnless(_gpu_present(), "needs a GPU")

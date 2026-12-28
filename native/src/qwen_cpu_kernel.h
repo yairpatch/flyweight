@@ -338,6 +338,14 @@ void qwen_quantize_q8_k_avx2(
     QwenQ8KBlock* output
 );
 
+// Router logits for a guess at the next layer's experts: rows [first, last) of
+// an int8 router with one scale a row, on `tokens` quantized inputs of
+// elements / 256 blocks each. scores[token * experts + row].
+void qwen_router_scores_avx2(
+    const signed char* codes, const float* scales, int experts, int first, int last,
+    const QwenQ8KBlock* inputs, int tokens, int elements, float* scores
+);
+
 float qwen_quant_dot_q8_k_avx2(
     const std::uint8_t* packed,
     std::uint32_t type,

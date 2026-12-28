@@ -36,8 +36,9 @@ from tests.qwen4exp_gguf_fixture import (
 
 PROMPT = [(7 * i + 3) % 88 + 6 for i in range(40)]
 GENERATED = 16
-# The fused kernels need whole 32-value groups on both sides of the mixer.
-SPEC = dict(hc_low_rank=32)
+# The release's low rank. Both chains round the low-rank vector to int8 there;
+# below 256 values the generic one runs the float matvec instead.
+SPEC = dict(hc_low_rank=256)
 MIXERS = {
     f"hc_{kind}_{role}.weight": GGML_Q8_0
     for kind in ("attn", "ffn")
