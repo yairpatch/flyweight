@@ -15,7 +15,10 @@
 //  * the role-scale tables (weight_scale_2) reach gate and up before the
 //    SiLU, indexed by the route, and are not applied by the down kernel;
 //  * rows whose width is not a multiple of 256 (q8_weight_row's tail is half
-//    a 36-byte block).
+//    a 36-byte block);
+//  * a verify pass's shared form: the lists qwen_doorbell_publish_rows makes of
+//    the cached experts, and nvfp4_q8_shared_swiglu reading each one once, on
+//    any grid, against nvfp4_q8_grouped_swiglu reading it for every word.
 // The float kernel runs on the same inputs at the float tolerance, which keeps
 // the reference decoder here honest about the format.
 //
@@ -25,6 +28,7 @@
 #include <flyweight_cpu_kernels_api.hpp>
 #include <flyweight_cpu_shim_geometry.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -236,6 +240,134 @@ int check(int hidden, int intermediate, int experts, std::uint32_t seed) {
     return failures;
 }
 
+// `rows` words routed among `experts` experts, of which a share is cached:
+// publish splits them, then the grouped kernel (once per word) and the shared
+// one (once per expert) must fill the same entries with the same values.
+int check_shared(int hidden, int intermediate, int rows, int top_k, int experts,
+                 double cached, std::uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> real(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> positive(0.25f, 4.0f);
+    const int routes = rows * top_k;
+    const std::size_t row_bytes = static_cast<std::size_t>(hidden) / kBlockValues * kBlockBytes;
+    const std::size_t role_bytes = row_bytes * intermediate;
+    const std::size_t down_bytes =
+        static_cast<std::size_t>(intermediate) / kBlockValues * kBlockBytes * hidden;
+    const std::size_t slot_size = 2 * role_bytes + down_bytes;
+    // The cached experts, in slots of their own order.
+    std::vector<std::int32_t> table(experts, -1), order(experts);
+    for (int e = 0; e < experts; ++e) order[e] = e;
+    std::shuffle(order.begin(), order.end(), rng);
+    const int slots = static_cast<int>(cached * experts);
+    for (int slot = 0; slot < slots; ++slot) table[order[slot]] = slot;
+    std::vector<std::uint8_t> cache(slot_size * std::max(1, slots));
+    fill_nvfp4(rng, cache);
+    std::vector<std::int32_t> ids(routes);
+    for (int row = 0; row < rows; ++row) {
+        std::shuffle(order.begin(), order.end(), rng);
+        for (int rank = 0; rank < top_k; ++rank) ids[row * top_k + rank] = order[rank];
+    }
+    std::vector<float> weights(routes), input(static_cast<std::size_t>(rows) * hidden),
+        role_scales(2 * experts);
+    for (auto& v : weights) v = positive(rng);
+    for (auto& v : input) v = real(rng);
+    for (auto& v : role_scales) v = positive(rng);
+
+    // qwen_doorbell_publish_rows, as qwen_doorbell_publish_layer launches it.
+    std::vector<unsigned long long> gate_ptrs(64), up_ptrs(64), down_ptrs(64);
+    std::vector<float> hit_weights(64), gate_scales(64), up_scales(64), host_weights(64),
+        host_input(input.size());
+    std::vector<std::int32_t> counts(8), host_ids(64), host_slots(64), start(65, -1), entries(64, -1);
+    std::uint32_t host_seq = 0, seq = 0;
+    std::int32_t distinct = -1;
+    {
+        const std::int32_t *id = ids.data(), *tb = table.data();
+        const float *w = weights.data(), *in = input.data(), *rs = role_scales.data();
+        unsigned long long base = reinterpret_cast<unsigned long long>(cache.data()),
+            stride = slot_size, up_at = role_bytes, down_at = 2 * role_bytes;
+        unsigned long long *g = gate_ptrs.data(), *u = up_ptrs.data(), *d = down_ptrs.data();
+        float *hw = hit_weights.data(), *out_w = host_weights.data(), *out_in = host_input.data(),
+              *gs = gate_scales.data(), *us = up_scales.data();
+        std::int32_t *c = counts.data(), *out_id = host_ids.data(), *out_slot = host_slots.data(),
+                     *st = start.data(), *en = entries.data(), *n = &distinct;
+        std::uint32_t *hs = &host_seq, *sq = &seq;
+        int tk = top_k, hd = hidden, ex = experts, rw = rows;
+        void* args[] = {&id, &w, &in, &tb, &base, &stride, &up_at, &down_at, &g, &u, &d, &hw, &c,
+                        &out_id, &out_w, &out_slot, &out_in, &hs, &sq, &tk, &hd, &ex, &rs, &gs, &us,
+                        &rw, &st, &en, &n};
+        flyweight_cpu_launch_named("qwen_doorbell_publish_rows", 1, 1, 256, 0, 0, args);
+    }
+    int failures = 0;
+    char label[96];
+    // The lists: every cached route once, beside the others of its expert.
+    {
+        int wrong = distinct < 0 || distinct > routes ? 1 : 0, hits = 0;
+        for (const int count : counts) hits += count;
+        std::vector<int> seen(64, 0);
+        std::vector<unsigned long long> experts_seen;
+        if (!wrong) wrong += start[0] != 0 || start[distinct] != hits;
+        for (int e = 0; !wrong && e < distinct; ++e) {
+            if (start[e + 1] <= start[e]) { ++wrong; break; }
+            const auto expert = gate_ptrs[entries[start[e]]];
+            for (const auto other : experts_seen) wrong += other == expert;
+            experts_seen.push_back(expert);
+            for (int at = start[e]; at < start[e + 1]; ++at) {
+                const int entry = entries[at];
+                if (entry < 0 || entry >= routes || entry % top_k >= counts[entry / top_k]) { ++wrong; break; }
+                wrong += seen[entry]++ != 0 || gate_ptrs[entry] != expert;
+            }
+        }
+        std::snprintf(label, sizeof label, "experts of %d words, %d of %d cached", rows, slots, experts);
+        failures += report(label, wrong, 0);
+    }
+
+    std::vector<std::int8_t> q8(input.size());
+    const int scale_stride = (hidden / 32) * 2;
+    std::vector<std::uint16_t> q8_scales(static_cast<std::size_t>(rows) * scale_stride);
+    {
+        const float* in = input.data();
+        std::int8_t* q = q8.data();
+        std::uint16_t* qs = q8_scales.data();
+        int width = hidden, stride = scale_stride;
+        void* args[] = {&in, &q, &qs, &width, &stride};
+        flyweight_cpu_launch_named("quantize_q8_blocks_rows", (hidden + 255) / 256, rows, 256, 0, 0, args);
+    }
+    const std::uint32_t block = static_cast<std::uint32_t>(
+        std::min(128, std::max(32, (hidden / 32 + 31) / 32 * 32)));
+    const float untouched = -7.0f;
+    std::vector<float> grouped(static_cast<std::size_t>(routes) * intermediate, untouched);
+    const unsigned long long *g = gate_ptrs.data(), *u = up_ptrs.data();
+    const std::int8_t* v = q8.data();
+    const std::uint16_t* vs = q8_scales.data();
+    const float *gs = gate_scales.data(), *us = up_scales.data();
+    int in = hidden, on = intermediate, tk = top_k, rw = rows, stride = scale_stride, no_experts = 0;
+    {
+        float* out = grouped.data();
+        const std::int32_t* c = counts.data();
+        void* args[] = {&g, &u, &v, &vs, &out, &in, &on, &no_experts, &c, &tk, &rw, &stride, &gs, &us};
+        flyweight_cpu_launch_named("nvfp4_q8_grouped_swiglu", intermediate, routes, block, 0, 0, args);
+    }
+    for (const std::uint32_t blocks : {1u, 37u, 4096u}) {
+        std::vector<float> shared(grouped.size(), untouched);
+        float* out = shared.data();
+        const std::int32_t *st = start.data(), *en = entries.data(), *n = &distinct;
+        void* args[] = {&g, &u, &st, &en, &n, &v, &vs, &out, &in, &on, &tk, &stride, &gs, &us};
+        flyweight_cpu_launch_named("nvfp4_q8_shared_swiglu", blocks, 1, block, 0, 0, args);
+        double worst = 0;
+        for (std::size_t k = 0; k < grouped.size(); ++k) {
+            const bool empty = grouped[k] == untouched;
+            worst = std::fmax(worst, empty != (shared[k] == untouched) ? 1.0
+                : std::fabs(shared[k] - grouped[k]) / std::fmax(1.0, std::fabs(grouped[k])));
+        }
+        std::snprintf(label, sizeof label, "nvfp4_q8_shared_swiglu %dx%d, %d words, grid %u",
+                      hidden, intermediate, rows, blocks);
+        // The device gives the same bits; a host compiler may fuse a
+        // multiply-add in one kernel and not in the other.
+        failures += report(label, worst, 1e-4);
+    }
+    return failures;
+}
+
 }  // namespace
 
 int main() {
@@ -245,6 +377,12 @@ int main() {
     failures += check(512, 256, 3, 20261214);
     // Rows with a tail: 320 = 256 + 64 and 192 = three blocks, no full 256.
     failures += check(320, 192, 4, 20261215);
+    // A verify pass. Eight words over ten experts put more than four words on
+    // one, which the kernel takes in turns; then nothing cached at all.
+    failures += check_shared(512, 64, 2, 8, 24, 0.7, 20261228);
+    failures += check_shared(320, 192, 5, 4, 12, 0.6, 20261229);
+    failures += check_shared(2048, 32, 8, 8, 10, 0.8, 20261230);
+    failures += check_shared(512, 64, 3, 8, 24, 0.0, 20261231);
     if (failures) std::printf("%d check(s) failed\n", failures);
     return failures ? 1 : 0;
 }

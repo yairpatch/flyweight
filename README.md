@@ -630,7 +630,7 @@ which, listing sizes and marking cached ones; `--quant` or
 
 | Family | Mechanism |
 | --- | --- |
-| Qwen (all) | `--mtp-drafts N` with the checkpoint's draft block or a `--mtp-model` overlay. Drafting is on from the first token, timed against plain decode now and then, and paused where it turns out slower. `1` measured fastest on Qwen4-35B-A3B NVFP4. The draft block takes its memory from the expert cache, which that timing cannot see: with a small `--gpu-cache-mib`, compare against a run without it. On Qwen3.8-Flash-Next the chain stops at the first draft the draft head gives less than 0.5 probability, and a round whose first draft is that unsure runs as a plain decode step (`FLYWEIGHT_MTP_MIN_P`, `0` drafts every round in full) |
+| Qwen (all) | `--mtp-drafts N` with the checkpoint's draft block or a `--mtp-model` overlay. Drafting is on from the first token, timed against plain decode now and then, and paused where it turns out slower. `N` is a limit, not a target: on Qwen4-35B-A3B and Qwen3.8-Flash-Next a chain of drafts ends where the chance that all of it is right falls below 0.35 (`FLYWEIGHT_MTP_MIN_CHANCE`), and a round whose first draft already does runs as a plain decode step. On Qwen4-35B-A3B NVFP4 `7` measured fastest with the MTP weights Qwen published on 2026-12-07; with the original ones more than `1` gains little. The draft block takes its memory from the expert cache, which that timing cannot see: with a small `--gpu-cache-mib`, compare against a run without it. |
 | DeepSeek-V4-Flash | `--mtp-model` pointing at the DSpark draft GGUF |
 | BailingMoE3 | draft block loads; the server does not drive it yet |
 | Qwen without a draft block | `FLYWEIGHT_LOOKUP_DRAFTS=N` (up to 7): prompt-lookup self-speculation, worth 10-15% on code, neutral on prose |
@@ -673,7 +673,9 @@ holding both what the client sent and what the model saw.
 | `FLYWEIGHT_HF_CACHE` | where packed safetensors go; `off` disables the cache |
 | `FLYWEIGHT_TRANSCRIPT_DUMP`, `FLYWEIGHT_TRANSCRIPT_PROMPT=0` | request recording for `transcript-audit`; `=0` stores a digest instead of the prompt |
 | `FLYWEIGHT_LOOKUP_DRAFTS` | prompt-lookup speculation, above |
-| `FLYWEIGHT_MTP_MIN_P` | Flash-Next draft confidence cut, above (default 0.5) |
+| `FLYWEIGHT_MTP_MIN_CHANCE` | how likely a whole chain of Qwen4 or Flash-Next drafts must be, above (default 0.35) |
+| `FLYWEIGHT_MTP_MIN_P` | instead, end a chain at the first draft whose own probability is below this; `0` drafts every round in full |
+| `FLYWEIGHT_SHARED_EXPERTS=0` | when checking drafts, read an expert again for every word that uses it. Replies do not change |
 | `FLYWEIGHT_MTP_DRAFT_VOCAB` | how many of the first vocabulary tokens a Qwen4 or Flash-Next draft scores (default 65536; `0` scores all). Replies do not change, only how many drafts are accepted, and text mostly outside the list, such as Hebrew or Chinese, goes back to the whole vocabulary by itself |
 | `FLYWEIGHT_MTP_FUSED=0` | run a Qwen4 draft block on the separate kernels it used before 0.56.6 |
 | `FLYWEIGHT_MISS_PREFETCH` | how many experts per layer the CPU reads ahead of the GPU's routes, by a guess from the previous layer (default 3, `0` is off). Replies do not change |

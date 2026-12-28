@@ -186,6 +186,21 @@ class _DoorbellCases:
         for _ in range(2):
             self.assertEqual(self._run(True, 50, 4, self.draft_path, drafts=3), first)
 
+    def test_reading_each_expert_once_keeps_the_tokens(self) -> None:
+        # A verify pass reads a cached expert once for all its words on the
+        # GPU (NVFP4) and a missing one once on the CPU. Both give the bits of
+        # an expert read again for every word, so turning them off changes
+        # nothing, with every expert cached or a third of them missing. Seven
+        # drafts put an expert in up to eight words.
+        for drafts in (1, 3, 7):
+            for budget_mib, seed in ((90, 16), (50, 4)):
+                with self.subTest(drafts=drafts, budget_mib=budget_mib):
+                    once = self._run(True, budget_mib, seed, self.draft_path, drafts=drafts)
+                    self.assertGreater(self.draft_counts["mtp_draft_tokens"], 0)
+                    self.assertEqual(once, self._run(
+                        True, budget_mib, seed, self.draft_path, drafts=drafts,
+                        FLYWEIGHT_SHARED_EXPERTS="0"))
+
 
 @unittest.skipUnless(_gpu_present(), "needs a GPU")
 class DoorbellIq4NlTests(_DoorbellCases, unittest.TestCase):
@@ -211,6 +226,22 @@ class DoorbellNvfp4ScaledTests(_DoorbellCases, unittest.TestCase):
             "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")}
         build_qwen4exp_gguf(folded, Qwen4ExpSpec(**SPEC), quantize=quantize)
         self.assertEqual(self._run(True, 45, 4), self._run(True, 45, 4, folded))
+
+    def test_a_batch_of_copies_may_outgrow_the_last(self) -> None:
+        # The copies a pass may start follow the words it checked: behind a
+        # plain step's sixteen can come sixty-four. Where the file is not
+        # pinned they go through a staging buffer, which has to grow with
+        # them. How an expert travels changes no token.
+        wide = Path(self._dir.name) / "wide-mtp.gguf"
+        quantize = {name: GGML_NVFP4 for name in (
+            "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")}
+        build_qwen4exp_gguf(wide, Qwen4ExpSpec(**dict(SPEC, experts=48)), quantize=quantize,
+                            mtp=True, nvfp4_expert_scales=True)
+        runs = []
+        for paging in ("staged", "auto"):
+            self.options = dict(expert_paging=paging)
+            runs.append(self._run(True, 50, 4, wide, drafts=7, FLYWEIGHT_MTP_MIN_P="0.1"))
+        self.assertEqual(*runs)
 
     def test_drafts_apply_the_expert_scales(self) -> None:
         # Drafts are verified, so a drafter that skips its experts' scales

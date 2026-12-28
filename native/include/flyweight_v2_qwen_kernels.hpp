@@ -1351,8 +1351,10 @@ void qwen_doorbell_publish(
     float* hit_up_scales
 ) {
     // The input copy first: its stores drain over the bus during the lookups.
-    for (int index = threadIdx.x; index < hidden; index += blockDim.x)
-        host_input[index] = input[index];
+    // Four values a thread, as every turn of the loop waits for its load; the
+    // hidden sizes the grouped kernels take are multiples of 32.
+    for (int index = threadIdx.x; index < hidden >> 2; index += blockDim.x)
+        ((float4*)host_input)[index] = ((const float4*)input)[index];
     // One thread per route. A single thread walking them paid each lookup's
     // latency in turn, which was most of this kernel's 11 us.
     __shared__ int route_slots[64];
@@ -1411,7 +1413,9 @@ void qwen_doorbell_publish(
 // qwen_doorbell_publish for the small row batch of a speculative verify pass:
 // `rows` rows of `top_k` routes (64 in all at most), one ring for the batch.
 // The hits are compacted within each row, at [row * top_k], with a count per
-// row, which is how the grouped kernels address a batch.
+// row, which is how the grouped kernels address a batch. `group_start`, when
+// set, gets the same hits by expert for nvfp4_q8_shared_swiglu: the experts in
+// the order the batch first names them, each one's entries in route order.
 extern "C" __global__
 void qwen_doorbell_publish_rows(
     const int* ids,
@@ -1439,10 +1443,13 @@ void qwen_doorbell_publish_rows(
     const float* role_scales,
     float* hit_gate_scales,
     float* hit_up_scales,
-    const int rows
+    const int rows,
+    int* group_start,
+    int* group_entry,
+    int* group_count
 ) {
-    for (int index = threadIdx.x; index < rows * hidden; index += blockDim.x)
-        host_input[index] = input[index];
+    for (int index = threadIdx.x; index < rows * hidden >> 2; index += blockDim.x)
+        ((float4*)host_input)[index] = ((const float4*)input)[index];
     __shared__ int route_slots[64];
     const int route = threadIdx.x;
     const bool routed = route < rows * top_k;
@@ -1470,6 +1477,7 @@ void qwen_doorbell_publish_rows(
         *(volatile unsigned int*)host_seq = target;
         __threadfence_system();
     }
+    int entry = 0;
     if (routed) {
         const int row = route / top_k;
         const int base = row * top_k;
@@ -1480,7 +1488,7 @@ void qwen_doorbell_publish_rows(
             if (other < route) ++before;
         }
         if (slot >= 0) {
-            const int entry = base + before;
+            entry = base + before;
             const unsigned long long bundle =
                 cache_base + (unsigned long long)slot * slot_bytes;
             gate_ptrs[entry] = bundle;
@@ -1494,10 +1502,43 @@ void qwen_doorbell_publish_rows(
         }
         if (route == base) hit_counts[row] = count;
     }
+    if (!group_start) return;
+    // The first route on this route's slot, or 64 for a miss.
+    __shared__ int leads[64];
+    int lead = 64;
+    if (routed) {
+        if (slot >= 0)
+            for (int other = route; other >= 0; --other)
+                if (route_slots[other] == slot) lead = other;
+        leads[route] = lead;
+    }
+    __syncthreads();
+    if (routed && slot >= 0) {
+        int expert = 0, start = 0, place = 0;
+        for (int other = 0; other < rows * top_k; ++other) {
+            const int theirs = leads[other];
+            if (theirs == other && other < lead) ++expert;
+            if (theirs < lead) ++start;
+            if (theirs == lead && other < route) ++place;
+        }
+        group_entry[start + place] = entry;
+        if (lead == route) group_start[expert] = start;
+    }
+    if (threadIdx.x == 0) {
+        int distinct = 0, hits = 0;
+        for (int other = 0; other < rows * top_k; ++other) {
+            if (leads[other] == other) ++distinct;
+            if (leads[other] < 64) ++hits;
+        }
+        group_start[distinct] = hits;
+        *group_count = distinct;
+    }
 }
 
 // qwen_flag_wait_add for the doorbell: waits for the flag to reach the GPU's
 // own sequence count, which qwen_doorbell_publish advanced for this layer.
+// `count` is a multiple of four: a turn of the loop is a round trip to host
+// memory, which one value a thread took twice for every word of a pass.
 extern "C" __global__
 void qwen_doorbell_wait_add(
     const unsigned int* flag,
@@ -1513,12 +1554,17 @@ void qwen_doorbell_wait_add(
     }
     __syncthreads();
     __threadfence();
-    for (int index = threadIdx.x; index < count; index += blockDim.x)
+    for (int index = threadIdx.x; index < count >> 2; index += blockDim.x) {
 #if defined(__CUDA_ARCH__)
-        out[index] += __ldcv(values + index);
+        const float4 value = __ldcv((const float4*)values + index);
 #else
-        out[index] += *(volatile const float*)(values + index);
+        const volatile float* from = values + (long long)index * 4;
+        const float4 value = make_float4(from[0], from[1], from[2], from[3]);
 #endif
+        const float4 sum = ((const float4*)out)[index];
+        ((float4*)out)[index] = make_float4(sum.x + value.x, sum.y + value.y,
+                                            sum.z + value.z, sum.w + value.w);
+    }
 }
 
 // Writes (index, value) pairs into the device residency table. The host
@@ -11821,25 +11867,58 @@ R"FLYWEIGHT_CUDA(
 __device__ const signed char kFp4E2m1x2[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
+// Four codes, the nibbles of the low 16 bits of `codes` lowest first, as four
+// bytes holding 12 plus twice their value: 0 to 24, never negative.
+//
+// A table load per code was a third of the expert kernels' time. prmt.b32
+// looks four nibbles up in eight bytes at once. The top bit of a nibble asks
+// for the sign of the byte it picks, replicated, which is 0 for every byte
+// here: each lookup answers for the codes of one sign and leaves 0 for the
+// rest. __byte_perm masks that bit off, hence the PTX.
+__device__ __forceinline__ unsigned int nvfp4_x2_biased(const unsigned int codes) {
+#if defined(__CUDA_ARCH__)
+    unsigned int positive, negative;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(positive)
+        : "r"(0x0F0E0D0Cu), "r"(0x18141210u), "r"(codes));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(negative)
+        : "r"(0x090A0B0Cu), "r"(0x00040608u), "r"(codes ^ 0x8888u));
+    return positive | negative;
+#else
+    unsigned int bytes = 0;
+    #pragma unroll
+    for (int code = 0; code < 4; ++code)
+        bytes |= (unsigned int)(12 + kFp4E2m1x2[(codes >> (4 * code)) & 15]) << (8 * code);
+    return bytes;
+#endif
+}
+
 // Four bytes of codes, one nibble of each (shift 0 the low, 4 the high),
 // as four packed int8 in byte order.
 __device__ __forceinline__ int nvfp4_x2_word(const unsigned int bytes, const int shift) {
+#if defined(__CUDA_ARCH__)
+    unsigned int codes = (bytes >> shift) & 0x0F0F0F0Fu;
+    codes = __byte_perm(codes | (codes >> 4), 0u, 0x4420u);  // side by side
+    return (int)(((nvfp4_x2_biased(codes) | 0x80808080u) - 0x0C0C0C0Cu) ^ 0x80808080u);
+#else
     return ((int)(unsigned char)kFp4E2m1x2[(bytes >> shift) & 15])
         | ((int)(unsigned char)kFp4E2m1x2[(bytes >> (shift + 8)) & 15] << 8)
         | ((int)(unsigned char)kFp4E2m1x2[(bytes >> (shift + 16)) & 15] << 16)
         | ((int)(unsigned char)kFp4E2m1x2[(bytes >> (shift + 24)) & 15] << 24);
+#endif
 }
 
+// A block is 36 bytes and a row a whole number of them, so the codes are read
+// as words: memcpy from a byte pointer becomes four loads.
 __device__ __forceinline__ void nvfp4_q8_decode(
     const unsigned char* row_data, const int linear_group,
     int* words, float* scale_low, float* scale_high) {
     const unsigned char* base = row_data + (linear_group >> 1) * 36;
+    const unsigned int* codes = (const unsigned int*)(base + 4);
     const int first = (linear_group & 1) * 2;
     #pragma unroll
     for (int half = 0; half < 2; ++half) {
-        unsigned int low_bytes, high_bytes;
-        memcpy(&low_bytes, base + 4 + (first + half) * 8, 4);
-        memcpy(&high_bytes, base + 8 + (first + half) * 8, 4);
+        const unsigned int low_bytes = codes[(first + half) * 2];
+        const unsigned int high_bytes = codes[(first + half) * 2 + 1];
         words[half * 4 + 0] = nvfp4_x2_word(low_bytes, 0);   // elements 0..3
         words[half * 4 + 1] = nvfp4_x2_word(high_bytes, 0);  // 4..7
         words[half * 4 + 2] = nvfp4_x2_word(low_bytes, 4);   // 8..11
@@ -11864,6 +11943,227 @@ R"FLYWEIGHT_CUDA(
 // block, 18 bytes. weight_scale_2 rides in the swiglu's role-scale tables.
 FLYWEIGHT_Q8_GROUPED_SWIGLU_SCALED(nvfp4_q8_grouped_swiglu, nvfp4_q8_decode, 144)
 
+// Gate and up for a verify pass, reading each expert once. The words of a
+// pass share experts -- 28% of the cached routes at two words, 44% at four --
+// and nvfp4_q8_grouped_swiglu reads and decodes an expert again for every word
+// that picked it. Here a block takes two rows of one expert and runs them
+// against up to four words at a time.
+//
+// qwen_doorbell_publish_rows lists the experts: expert e's routes are
+// group_entry[group_start[e] .. group_start[e + 1]), and everything indexed by
+// route (pointers, role scales, `activated`) keeps the grouped kernel's form.
+// So do the sums: lanes, then warps, in its order, for the same bits.
+// blockDim.x is the grouped kernel's. The grid is free, and fixed because the
+// launch sits in a captured graph: its blocks walk the (expert, two rows)
+// items. RTX 5070 Ti laptop, a layer's real routes, both kernels on the lookup
+// above: 21.8 -> 15.4 us at two words, 50.7 -> 27.3 at five.
+struct Nvfp4Codes {
+    unsigned int bytes[8];
+    float scale[2];
+};
+struct Nvfp4Activation {
+    int bytes[8];
+    int bias[2];  // 12 times each half's sum: what nvfp4_x2_biased adds
+    float scale;
+};
+
+// Bytes 0 and 1 (upper 0) or 2 and 3 (upper 1) of two words, interleaved.
+__device__ __forceinline__ int nvfp4_pair_bytes(const int first, const int second, const int upper) {
+#if defined(__CUDA_ARCH__)
+    return (int)__byte_perm((unsigned int)first, (unsigned int)second, upper ? 0x7362u : 0x5140u);
+#else
+    const unsigned int a = (unsigned int)first >> (16 * upper), b = (unsigned int)second >> (16 * upper);
+    return (int)((a & 0xffu) | (b & 0xffu) << 8 | (a & 0xff00u) << 8 | (b & 0xff00u) << 16);
+#endif
+}
+
+// A Q8 group's 32 codes. A byte of codes holds elements j and j + 8 of its
+// sub-block, so they decode in that order, and nvfp4_load_activation deals the
+// other operand the same way: cheaper than sorting the codes of every row.
+__device__ __forceinline__ void nvfp4_load_codes(
+    const unsigned char* row_data, const int linear_group, Nvfp4Codes& out) {
+    const unsigned char* base = row_data + (linear_group >> 1) * 36;
+    const int first = (linear_group & 1) * 2;
+    const unsigned int* codes = (const unsigned int*)(base + 4) + first * 2;
+    #pragma unroll
+    for (int quad = 0; quad < 4; ++quad) {
+        const unsigned int eight = codes[quad];
+        out.bytes[quad * 2] = nvfp4_x2_biased(eight);
+        out.bytes[quad * 2 + 1] = nvfp4_x2_biased(eight >> 16);
+    }
+    out.scale[0] = 0.5f * ue4m3_to_float(base[first]);
+    out.scale[1] = 0.5f * ue4m3_to_float(base[first + 1]);
+}
+
+__device__ __forceinline__ void nvfp4_load_activation(
+    const signed char* values, const float scale, Nvfp4Activation& out) {
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int4 v = ((const int4*)values)[half];
+        out.bytes[half * 4 + 0] = nvfp4_pair_bytes(v.x, v.z, 0);
+        out.bytes[half * 4 + 1] = nvfp4_pair_bytes(v.x, v.z, 1);
+        out.bytes[half * 4 + 2] = nvfp4_pair_bytes(v.y, v.w, 0);
+        out.bytes[half * 4 + 3] = nvfp4_pair_bytes(v.y, v.w, 1);
+        const int twelves = 0x0C0C0C0C;
+        out.bias[half] = __dp4a(v.x, twelves, __dp4a(v.y, twelves,
+            __dp4a(v.z, twelves, __dp4a(v.w, twelves, 0))));
+    }
+    out.scale = scale;
+}
+
+__device__ __forceinline__ float nvfp4_codes_dot(
+    const Nvfp4Codes& codes, const Nvfp4Activation& activation) {
+    int dot_low = -activation.bias[0], dot_high = -activation.bias[1];
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        dot_low = __dp4a((int)codes.bytes[step], activation.bytes[step], dot_low);
+        dot_high = __dp4a((int)codes.bytes[4 + step], activation.bytes[4 + step], dot_high);
+    }
+    return (float)dot_low * codes.scale[0] + (float)dot_high * codes.scale[1];
+}
+
+// COUNT sums over a warp at once, COUNT a power of two. The lanes 16 apart add
+// first, then 8, 4, 2 and 1, as when a kernel sums one value. While there is
+// more than one, half the lanes take over half the values each step, so eight
+// sums cost under three. nvfp4_sum_slot says which one a lane ends up with, or
+// -1 where it holds a copy.
+template <int COUNT>
+__device__ __forceinline__ void nvfp4_warp_sums(float (&values)[COUNT]) {
+    const int lane = threadIdx.x & 31;
+    int held = COUNT;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        if (held == 1) {
+            values[0] += __shfl_xor_sync(0xffffffffu, values[0], offset);
+            continue;
+        }
+        const bool upper = (lane & offset) != 0;
+        held >>= 1;
+        #pragma unroll
+        for (int i = 0; i < COUNT / 2; ++i) {
+            if (i >= held) break;
+            const float even = values[2 * i], odd = values[2 * i + 1];
+            values[i] = (upper ? odd : even)
+                + __shfl_xor_sync(0xffffffffu, upper ? even : odd, offset);
+        }
+    }
+}
+template <int COUNT>
+__device__ __forceinline__ int nvfp4_sum_slot() {
+    const int lane = threadIdx.x & 31;
+    int slot = 0, used = 0;
+    #pragma unroll
+    for (int bit = 0; (1 << bit) < COUNT; ++bit) {
+        const int offset = 16 >> bit;
+        used |= offset;
+        if (lane & offset) slot |= 1 << bit;
+    }
+    return (lane & ~used) ? -1 : slot;
+}
+
+template <int WORDS>
+__device__ __forceinline__ void nvfp4_shared_rows(
+    const unsigned long long* gate_ptrs, const unsigned long long* up_ptrs,
+    const int* entries, const int words, const int row,
+    const signed char* vectors, const __half* vector_scales, float* activated,
+    const int input_size, const int output_size, const int top_k,
+    const int scale_stride, const float* gate_scales, const float* up_scales,
+    float (*warp_sums)[32][2]
+) {
+    const unsigned char* gate_rows = (const unsigned char*)gate_ptrs[entries[0]];
+    const unsigned char* up_rows = (const unsigned char*)up_ptrs[entries[0]];
+    const int groups = input_size >> 5;
+    float gate[2 * WORDS], up[2 * WORDS];
+    #pragma unroll
+    for (int i = 0; i < 2 * WORDS; ++i) gate[i] = up[i] = 0.0f;
+    for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+        Nvfp4Activation acts[WORDS];
+        #pragma unroll
+        for (int k = 0; k < WORDS; ++k) {
+            const long long word = entries[k < words ? k : 0] / top_k;
+            nvfp4_load_activation(vectors + word * input_size + (long long)g * 32,
+                __half2float(vector_scales[word * scale_stride + g]), acts[k]);
+        }
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            Nvfp4Codes codes;
+            nvfp4_load_codes(q8_weight_row(gate_rows, row + r, input_size, 144), g, codes);
+            #pragma unroll
+            for (int k = 0; k < WORDS; ++k)
+                gate[r * WORDS + k] += nvfp4_codes_dot(codes, acts[k]) * acts[k].scale;
+            nvfp4_load_codes(q8_weight_row(up_rows, row + r, input_size, 144), g, codes);
+            #pragma unroll
+            for (int k = 0; k < WORDS; ++k)
+                up[r * WORDS + k] += nvfp4_codes_dot(codes, acts[k]) * acts[k].scale;
+        }
+    }
+    nvfp4_warp_sums<2 * WORDS>(gate);
+    nvfp4_warp_sums<2 * WORDS>(up);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int slot = nvfp4_sum_slot<2 * WORDS>();
+    if (warp != 0) {
+        warp_sums[warp][lane][0] = gate[0];
+        warp_sums[warp][lane][1] = up[0];
+    }
+    __syncthreads();
+    if (warp == 0 && slot >= 0 && slot % WORDS < words) {
+        const int warps = (int)(blockDim.x >> 5);
+        float g = gate[0], u = up[0];
+        if (warps > 2) {
+            g += warp_sums[2][lane][0];
+            u += warp_sums[2][lane][1];
+        }
+        if (warps > 1) {
+            float g_odd = warp_sums[1][lane][0], u_odd = warp_sums[1][lane][1];
+            if (warps > 3) {
+                g_odd += warp_sums[3][lane][0];
+                u_odd += warp_sums[3][lane][1];
+            }
+            g += g_odd;
+            u += u_odd;
+        }
+        const int entry = entries[slot % WORDS];
+        if (gate_scales) g *= gate_scales[entry];
+        if (up_scales) u *= up_scales[entry];
+        activated[(long long)entry * output_size + row + slot / WORDS] =
+            (g / (1.0f + expf(-fminf(80.0f, fmaxf(-80.0f, g))))) * u;
+    }
+    __syncthreads();
+}
+
+extern "C" __global__
+void nvfp4_q8_shared_swiglu(
+    const unsigned long long* gate_ptrs, const unsigned long long* up_ptrs,
+    const int* group_start, const int* group_entry, const int* group_count,
+    const signed char* vectors, const __half* vector_scales, float* activated,
+    const int input_size, const int output_size, const int top_k,
+    const int scale_stride, const float* gate_scales, const float* up_scales
+) {
+    __shared__ float warp_sums[4][32][2];
+    const int pairs = output_size >> 1;
+    const int items = *group_count * pairs;
+    for (int item = blockIdx.x; item < items; item += gridDim.x) {
+        const int expert = item / pairs;
+        const int row = (item - expert * pairs) * 2;
+        const int end = group_start[expert + 1];
+        for (int at = group_start[expert]; at < end; at += 4) {
+            const int words = min(4, end - at);
+#define FLYWEIGHT_NVFP4_SHARED_ROWS(WORDS)                                      \
+            nvfp4_shared_rows<WORDS>(gate_ptrs, up_ptrs, group_entry + at,      \
+                words, row, vectors, vector_scales, activated, input_size,      \
+                output_size, top_k, scale_stride, gate_scales, up_scales,       \
+                warp_sums)
+            if (words == 1) FLYWEIGHT_NVFP4_SHARED_ROWS(1);
+            else if (words == 2) FLYWEIGHT_NVFP4_SHARED_ROWS(2);
+            else FLYWEIGHT_NVFP4_SHARED_ROWS(4);
+#undef FLYWEIGHT_NVFP4_SHARED_ROWS
+        }
+    }
+}
+
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // The down projection, four output rows to a block. FLYWEIGHT_Q8_GROUPED_DOWN
 // runs a 32-thread block per row: 2048 blocks of which half the threads sit
 // idle, each reloading the same activations. Here a thread takes one (expert,

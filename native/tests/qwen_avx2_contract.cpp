@@ -407,6 +407,32 @@ bool half_oct_contract(bool bf16){
 
 } // namespace
 
+// A verify pass runs an NVFP4 row against several words at once and must give
+// each the bits of the one-word kernel: a reply cannot depend on its drafts.
+bool nvfp4_words_contract(){
+    for(const int elements:{64,320,512,2048}){
+        const int rows=3,row_bytes=elements/64*36;
+        std::vector<std::uint8_t>packed(static_cast<std::size_t>(rows)*row_bytes);
+        std::uint32_t seed=static_cast<std::uint32_t>(elements)*2654435761u+7u;
+        const auto next=[&]{seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;return seed;};
+        for(std::size_t at=0;at<packed.size();++at)
+            packed[at]=static_cast<std::uint8_t>(at%36<4?0x18u+next()%0x30u:next());
+        std::vector<float>values(static_cast<std::size_t>(4)*elements);
+        for(auto&value:values)value=static_cast<float>(static_cast<std::int32_t>(next()))/1.5e9f;
+        const float*inputs[4];
+        for(int word=0;word<4;++word)inputs[word]=values.data()+static_cast<std::size_t>(word)*elements;
+        for(int words=1;words<=4;++words)for(int row=0;row<rows;++row){
+            float together[4]{};
+            qwen_nvfp4_dot_words_avx512(packed.data(),inputs,words,elements,row,together);
+            for(int word=0;word<words;++word){
+                const float alone=qwen_quant_dot_avx512(packed.data(),40,inputs[word],elements,row);
+                if(alone==0.0f||std::memcmp(&alone,&together[word],sizeof(alone))!=0)return false;
+            }
+        }
+    }
+    return true;
+}
+
 int main(){
 #if defined(__x86_64__) || defined(_M_X64)
 #if !defined(_MSC_VER)
@@ -426,6 +452,7 @@ int main(){
        !require(iq_q8_contract(17,74),"IQ2_XS x Q8_K")||
        !require(iq_q8_contract(18,98),"IQ3_XXS x Q8_K")||
        !require(quant_contract(40,4*36,avx512),"NVFP4")||
+       (avx512&&!require(nvfp4_words_contract(),"NVFP4 several words"))||
        !require(quant_contract(8,8*34,avx512),"Q8_0")||
        !require(q40_contract(avx512),"Q4_0")||
        !require(f32_contract(),"F32")||
