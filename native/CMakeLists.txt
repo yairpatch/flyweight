@@ -769,6 +769,9 @@ if(OpenMP_CXX_FOUND)
 endif()
 
 if(MSVC)
+    # One translation unit holds most of the runtime: past the 65,279 sections
+    # a COFF object can name without this (C1128).
+    set_source_files_properties(src/v2_runtime.cpp PROPERTIES COMPILE_OPTIONS "/bigobj")
     set_source_files_properties(src/q4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/q4_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/qwen_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")

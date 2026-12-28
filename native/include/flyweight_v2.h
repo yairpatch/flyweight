@@ -282,7 +282,7 @@ typedef struct FlyweightV2QwenRuntimeOptions {
 
 /* Where a prepared runtime put its weights and arenas, read back after
    prepare. Every device figure is an allocation prepare made; what the card
-   lost beyond their sum (CUDA context, a vision tower or image model) is the
+   lost beyond their sum (CUDA context, an image model) is the
    caller's to measure. Host figures are RAM the runtime holds or maps. */
 typedef struct FlyweightV2PlacementPlan {
     uint64_t gpu_total_bytes;          /* probed when the plan is read; 0 on the CPU backend */
@@ -322,6 +322,7 @@ typedef struct FlyweightV2PlacementPlan {
     int32_t cache_type_k;
     int32_t cache_type_v;
     uint64_t host_kv_state_bytes;      /* KV and recurrent state kept in host RAM */
+    uint64_t vision_weight_bytes;      /* the vision tower's weights: on the device, outside gpu_budget_bytes */
 } FlyweightV2PlacementPlan;
 
 typedef struct FlyweightV2QwenRuntimeInfo {

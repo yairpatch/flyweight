@@ -360,6 +360,7 @@ class _PlacementPlan(ctypes.Structure):
         ("cache_type_k", ctypes.c_int32),
         ("cache_type_v", ctypes.c_int32),
         ("host_kv_state_bytes", ctypes.c_uint64),
+        ("vision_weight_bytes", ctypes.c_uint64),
     ]
 
 
