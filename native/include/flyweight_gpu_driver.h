@@ -240,6 +240,19 @@ FLYWEIGHT_API int flyweight_gpu_q4_moe(
 FLYWEIGHT_API int flyweight_gpu_sync();
 FLYWEIGHT_API int flyweight_gpu_alloc(std::uint64_t bytes, std::uint64_t* pointer);
 FLYWEIGHT_API int flyweight_gpu_free(std::uint64_t pointer);
+
+// Address ranges whose memory comes and goes in pages. page_bytes is the
+// smallest page, or 0 where the backend has none of this (ROCm, the CPU
+// backend, an old driver); callers then use flyweight_gpu_alloc. Nothing on the
+// device may still use a page that is being unmapped.
+FLYWEIGHT_API std::uint64_t flyweight_gpu_page_bytes(void);
+FLYWEIGHT_API int flyweight_gpu_range_reserve(std::uint64_t bytes, std::uint64_t* address);
+FLYWEIGHT_API int flyweight_gpu_range_release(std::uint64_t address, std::uint64_t bytes);
+FLYWEIGHT_API int flyweight_gpu_page_create(std::uint64_t bytes, std::uint64_t* page);
+FLYWEIGHT_API int flyweight_gpu_page_destroy(std::uint64_t page);
+FLYWEIGHT_API int flyweight_gpu_page_map(
+    std::uint64_t address, std::uint64_t bytes, std::uint64_t page);
+FLYWEIGHT_API int flyweight_gpu_page_unmap(std::uint64_t address, std::uint64_t bytes);
 // Windows (WDDM) only: this process's dedicated video memory budget and use.
 FLYWEIGHT_API int flyweight_gpu_memory_budget(std::uint64_t* budget, std::uint64_t* usage);
 FLYWEIGHT_API void flyweight_gpu_memory_budget_pretend(std::uint64_t budget, std::uint64_t usage);
