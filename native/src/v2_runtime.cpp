@@ -31615,6 +31615,12 @@ static void qwen_doorbell_settle(
         std::uint64_t bundle = 0;
         for (int role = 0; role < 3; ++role)
             bundle += runtime.model->tensors[plan.expert_tensors[role]].size / experts;
+        // Publishing the batch these bundles last carried only made the decode
+        // stream wait for its copies: this token can be enqueued before the GPU
+        // reaches that wait, with a copy still reading the bundle.
+        if (staged == 0 && batch.staging && batch.event &&
+            flyweight_gpu_event_sync(batch.event) != 0)
+            throw std::runtime_error("native doorbell: admission fence failed");
         if (staged + bundle > batch.staging_bytes) {
             // Sized for the cap on first need; a batch never outgrows it.
             if (staged != 0)
