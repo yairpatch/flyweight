@@ -2493,9 +2493,17 @@ extern "C" int flyweight_gpu_upload_sync(
 
     if (destination == 0 || source == nullptr || bytes == 0 || !driver_ready())
         return -1;
+    // cuMemcpyHtoD returns once pageable memory is staged, with the copy to the
+    // device still queued on the default stream. The runtimes' own streams are
+    // non-blocking and do not wait for that one, so a first token could compute
+    // from weights still on their way: 2% of small uploads read back stale on
+    // an idle GPU, half of them on a busy one.
+    const auto landed = [] {
+        return g_api.cuStreamSynchronize(nullptr) == 0 ? 0 : -2;
+    };
     const CUresult direct = g_api.cuMemcpyHtoD(
         static_cast<CUdeviceptr>(destination), source, static_cast<size_t>(bytes));
-    if (direct == 0) return 0;
+    if (direct == 0) return landed();
     // A source that straddles the edge of a page-locked range is refused
     // (CUDA_ERROR_INVALID_VALUE). That happens when another runtime on the
     // same model has registered its expert spans for direct paging: a static
@@ -2512,7 +2520,7 @@ extern "C" int flyweight_gpu_upload_sync(
                                bounce.data(), static_cast<size_t>(chunk)) != 0)
             return -2;
     }
-    return 0;
+    return landed();
 }
 
 extern "C" int flyweight_gpu_download(

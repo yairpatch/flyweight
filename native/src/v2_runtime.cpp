@@ -1295,6 +1295,18 @@ struct FlyweightV2QwenRuntime {
     // arena and the draft's MoE runs on the GPU (FLYWEIGHT_MTP_GPU_EXPERTS=0
     // keeps the host path).
     bool mtp_gpu_experts = false;
+    // Those experts sit behind the last expert slot rather than in the static
+    // arena when a wide prompt chunk may run: the chunk borrows their bytes
+    // with the slots before them, and the next draft uploads them again.
+    std::uint64_t mtp_tail_bytes = 0;
+    bool mtp_tail_overwritten = false;
+    // Whole slots' worth of them.
+    std::uint64_t mtp_tail_slots() const {
+        return expert_slot_bytes ? mtp_tail_bytes / expert_slot_bytes : 0;
+    }
+    // Share of the recent tokens the draft's short word list lacks; see
+    // qwen4exp_mtp_scored_rows.
+    float mtp_unlisted_share = 0.0f;
     std::uint32_t scratch_elements = 0;
     std::uint32_t moe_intermediate = 0;
     std::vector<std::uint64_t> device_tensors;
@@ -23893,6 +23905,8 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             }
         }
         runtime->mtp_gpu_experts=false;
+        runtime->mtp_tail_bytes=0;
+        runtime->mtp_tail_overwritten=false;
         if(runtime->options.mtp_drafts){
             for(auto tensor:runtime->mtp_layer_plan.static_tensors){persistent[tensor]=true;preserve_bf16[tensor]=true;}
             for(auto tensor:runtime->mtp_special_tensors){persistent[tensor]=true;preserve_bf16[tensor]=true;}
@@ -24994,7 +25008,22 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         }
         // A dense model routes nothing, so the expert staging arena is empty --
         // and a zero-byte CUDA allocation is an error, not a no-op.
-        if(flyweight_gpu_alloc(runtime->static_arena_bytes,&runtime->static_arena)!=0||
+        // The budget above counted the draft's experts as static weights; where
+        // they live does not change the total.
+        if(runtime->mtp_gpu_experts&&runtime->wide_chunk_rows&&
+           runtime->expert_cache_bytes&&!persistent_nvfp4_requested&&
+           runtime->whole_expert_layer_slots.empty()){
+            std::uint64_t bytes=0;
+            bool plain=true;
+            for(int role=0;role<3;++role){
+                const auto index=runtime->mtp_layer_plan.expert_tensors[role];
+                plain=plain&&!qwen_alias_static_tensor(*runtime,index)&&
+                    qwen_device_type(*runtime,index)==runtime->model->tensors[index].type;
+                bytes+=device_align(runtime->model->tensors[index].size);
+            }
+            if(plain)runtime->mtp_tail_bytes=bytes;
+        }
+        if(flyweight_gpu_alloc(runtime->static_arena_bytes-runtime->mtp_tail_bytes,&runtime->static_arena)!=0||
            flyweight_gpu_alloc(runtime->workspace_bytes,&runtime->workspace)!=0||
            (runtime->expert_staging_bytes&&flyweight_gpu_alloc(runtime->expert_staging_bytes,&runtime->expert_staging)!=0)||
            (runtime->prefill_stream_bytes&&!runtime->prefill_stream_lent&&flyweight_gpu_alloc(runtime->prefill_stream_bytes,&runtime->prefill_stream_arena)!=0)||
@@ -25111,7 +25140,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         runtime->state=runtime->sequences[0].state;
         runtime->active_sequence=0;
         qwen_apply_geometry(*runtime,runtime->sequences[0].geometry);
-        if(runtime->expert_cache_bytes&&flyweight_gpu_alloc(runtime->expert_cache_bytes,&runtime->expert_cache)!=0)throw std::runtime_error("failed to allocate native Qwen expert cache");
+        if(runtime->expert_cache_bytes&&flyweight_gpu_alloc(device_align(runtime->expert_cache_bytes)+runtime->mtp_tail_bytes,&runtime->expert_cache)!=0)throw std::runtime_error("failed to allocate native Qwen expert cache");
         if(runtime->expert_cache_bytes&&persistent_nvfp4_requested){
             runtime->expert_native_cache_bytes=runtime->expert_cache_bytes;
             if(flyweight_gpu_alloc(runtime->expert_native_cache_bytes,
@@ -25269,7 +25298,10 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     2*runtime->wide_chunk_scratch_span;
                 need=runtime->expert_slot_bytes
                     ?(total+runtime->expert_slot_bytes-1)/runtime->expert_slot_bytes:0;
-                return runtime->prefill_lend_slots&&need&&need*100<=slots*85;
+                // The draft's experts behind the slots are lent too, and come
+                // back whole, so only the slots count against the ceiling.
+                const auto lent=need-std::min(need,runtime->mtp_tail_slots());
+                return runtime->prefill_lend_slots&&need&&lent*100<=slots*85;
             };
             bool fits=place();
             if(!fits&&runtime->wide_chunk_core_rows>runtime->prefill_core_rows){
@@ -25289,7 +25321,8 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     "to %u (%u-row sub-spans) with every expert on the GPU, lending "
                     "%zu of %zu expert slots (%llu MiB)\n",runtime->wide_chunk_min_rows,
                     runtime->wide_chunk_rows,runtime->wide_chunk_core_rows,
-                    runtime->wide_chunk_slots,slots,
+                    runtime->wide_chunk_slots,
+                    slots+static_cast<std::size_t>(runtime->mtp_tail_slots()),
                     static_cast<unsigned long long>(need*runtime->expert_slot_bytes/(1024ull*1024)));
             }else{
                 runtime->wide_chunk_rows=0;
@@ -25426,7 +25459,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 : 0,
             QwenExpertHistory{});
         runtime->device_tensors.assign(runtime->model->tensors.size(),0);
-        std::uint64_t cursor=0;
+        std::uint64_t cursor=0,tail_cursor=0;
         std::vector<float> widened;
         std::vector<std::uint8_t> packed;
         for(std::uint64_t index=0;index<persistent.size();++index){
@@ -25442,7 +25475,12 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 runtime->aliased_tensor_bytes+=device_bytes;
                 continue;
             }
-            runtime->device_tensors[index]=runtime->static_arena+cursor;
+            const auto&draft_experts=runtime->mtp_layer_plan.expert_tensors;
+            const bool in_tail=runtime->mtp_tail_bytes&&
+                (index==draft_experts[0]||index==draft_experts[1]||index==draft_experts[2]);
+            runtime->device_tensors[index]=in_tail
+                ?runtime->expert_cache+device_align(runtime->expert_cache_bytes)+tail_cursor
+                :runtime->static_arena+cursor;
             if(qwen_device_type(*runtime,index)==8&&t.type!=8){
                 const std::uint64_t elements=device_bytes/kQ8BlockSize*32;
                 widened.resize(elements);
@@ -25476,7 +25514,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     widened[i]=tensor_value(source,t.type,i);
                 if(flyweight_gpu_upload_sync(runtime->device_tensors[index],widened.data(),device_bytes)!=0)throw std::runtime_error("failed to upload widened native Qwen static tensor");
             }else if(flyweight_gpu_upload_sync(runtime->device_tensors[index],tensor_data(*runtime->model,t),t.size)!=0)throw std::runtime_error("failed to upload native Qwen static tensor");
-            cursor+=device_align(device_bytes);
+            (in_tail?tail_cursor:cursor)+=device_align(device_bytes);
         }
         if(runtime->aliased_tensors)
             std::fprintf(stderr,
@@ -26851,6 +26889,55 @@ void qwen_mtp_dense_projection(
     throw std::runtime_error("native MTP dense projection failed");
 }
 
+// Puts the draft's experts back after a wide prompt chunk used their memory.
+static void qwen4exp_mtp_restore_experts(FlyweightV2QwenRuntime& runtime) {
+    if (!runtime.mtp_tail_overwritten) return;
+    if (flyweight_gpu_stream_sync(runtime.stream) != 0 ||
+        (runtime.prefetch_stream && flyweight_gpu_stream_sync(runtime.prefetch_stream) != 0))
+        throw std::runtime_error("native qwen4exp MTP expert restore fence failed");
+    for (int role = 0; role < 3; ++role) {
+        const auto index = runtime.mtp_layer_plan.expert_tensors[role];
+        const auto& tensor = runtime.model->tensors[index];
+        if (flyweight_gpu_upload_sync(runtime.device_tensors[index],
+                                      tensor_data(*runtime.model, tensor), tensor.size) != 0)
+            throw std::runtime_error("native qwen4exp MTP expert restore failed");
+    }
+    runtime.mtp_tail_overwritten = false;
+}
+
+// A draft is only a guess, so it need not score the whole vocabulary: BPE
+// numbers its merges by how common they were, and the first 65,536 tokens of
+// Qwen's 248,320 are 98% of code, docs and JSON at a quarter of the head's
+// bytes. The verifier still scores every token, so a word the list lacks costs
+// a rejected draft and never a different reply. Text the list serves badly
+// (Hebrew and Chinese are mostly above it) goes back to the whole head.
+// FLYWEIGHT_MTP_DRAFT_VOCAB sets the length; 0 always scores everything.
+static int qwen4exp_mtp_draft_vocabulary(const FlyweightV2QwenRuntime& runtime) {
+    const char* setting = std::getenv("FLYWEIGHT_MTP_DRAFT_VOCAB");
+    const auto listed = setting ? std::strtoull(setting, nullptr, 10) : 65536ull;
+    const auto whole = runtime.model->config.vocabulary_size;
+    return static_cast<int>(listed && listed < whole ? listed : whole);
+}
+
+static int qwen4exp_mtp_scored_rows(const FlyweightV2QwenRuntime& runtime) {
+    // Scoring the rest costs a few percent of a round; an unlisted token costs
+    // a draft, worth several times that.
+    constexpr float kUnlistedLimit = 0.1f;
+    return runtime.mtp_unlisted_share > kUnlistedLimit
+        ? static_cast<int>(runtime.model->config.vocabulary_size)
+        : qwen4exp_mtp_draft_vocabulary(runtime);
+}
+
+// Every token a round commits, over a window of about 64.
+static void qwen4exp_mtp_note_tokens(
+    FlyweightV2QwenRuntime& runtime, const std::uint32_t* tokens, std::uint32_t count) {
+    if (!runtime.qwen4exp) return;
+    const auto listed = static_cast<std::uint32_t>(qwen4exp_mtp_draft_vocabulary(runtime));
+    for (std::uint32_t index = 0; index < count; ++index)
+        runtime.mtp_unlisted_share +=
+            ((tokens[index] >= listed ? 1.0f : 0.0f) - runtime.mtp_unlisted_share) / 64.0f;
+}
+
 // Keys of runtime.round_graphs, beside 1 + fold_rows * 16 + valid for a
 // rollback. The draft's and the append's first graphs read one of a few
 // hand-over slots, so each slot has its own.
@@ -27556,7 +27643,11 @@ std::uint32_t qwen4exp_mtp_draft(
     // allocates has to exist before a capture.
     auto* staging = static_cast<std::uint8_t*>(runtime.host_staging);
     int vocabulary = static_cast<int>(config.vocabulary_size);
-    if (runtime.mtp_gpu_experts) qwen4exp_mtp_role_scales(runtime);
+    int scored = qwen4exp_mtp_scored_rows(runtime);
+    if (runtime.mtp_gpu_experts) {
+        qwen4exp_mtp_role_scales(runtime);
+        qwen4exp_mtp_restore_experts(runtime);
+    }
     if (probability) {
         if (!runtime.mtp_draft_logits &&
             flyweight_gpu_alloc(static_cast<std::uint64_t>(vocabulary) * sizeof(float),
@@ -27767,23 +27858,23 @@ std::uint32_t qwen4exp_mtp_draft(
             void* matvec_args[] = {&lm_head, const_cast<std::uint64_t*>(&draft_q8),
                                    const_cast<std::uint64_t*>(&draft_q8_scales),
                                    &runtime.mtp_draft_logits,
-                                   const_cast<int*>(&hidden_size), &vocabulary};
+                                   const_cast<int*>(&hidden_size), &scored};
             projected = flyweight_gpu_launch_named("quantize_q8_blocks", (hidden_size + 31) / 32,
                                                    1, 32, 0, runtime.stream, quant_args);
             if (projected == 0)
-                projected = flyweight_gpu_launch_named(q8_matvec, static_cast<std::uint32_t>(vocabulary),
+                projected = flyweight_gpu_launch_named(q8_matvec, static_cast<std::uint32_t>(scored),
                                                        1, 128, 0, runtime.stream, matvec_args);
         }
         if (projected != 0)
             projected = runtime.lm_head_type == 30
                 ? flyweight_gpu_bf16_matvec_transposed(lm_head, normalized, runtime.mtp_draft_logits,
-                                                       hidden_size, vocabulary, runtime.stream)
+                                                       hidden_size, scored, runtime.stream)
                 : qwen_gpu_matvec_by_type(runtime.lm_head_type, lm_head, normalized,
-                                          runtime.mtp_draft_logits, hidden_size, vocabulary,
+                                          runtime.mtp_draft_logits, hidden_size, scored,
                                           runtime.stream);
         if (projected != 0)
             throw std::runtime_error("native qwen4exp MTP draft logits projection failed");
-        void* top_args[] = {&runtime.mtp_draft_logits, &vocabulary, &runtime.mtp_draft_top};
+        void* top_args[] = {&runtime.mtp_draft_logits, &scored, &runtime.mtp_draft_top};
         if (flyweight_gpu_launch_named("qwen_logits_top_prob", 1, 1, 1024,
                                        0, runtime.stream, top_args) != 0)
             throw std::runtime_error("native qwen4exp MTP draft confidence failed");
@@ -27804,17 +27895,18 @@ std::uint32_t qwen4exp_mtp_draft(
         void* lm_args[] = {&lm_head, const_cast<std::uint64_t*>(&draft_q8),
                            const_cast<std::uint64_t*>(&draft_q8_scales),
                            const_cast<std::uint64_t*>(&argmax_device),
-                           const_cast<int*>(&hidden_size), &vocabulary};
-        launch(lm_q8_kernel, (vocabulary + 7) / 8, 1, lm_args);
+                           const_cast<int*>(&hidden_size), &scored};
+        launch(lm_q8_kernel, (scored + 7) / 8, 1, lm_args);
     } else {
         void* argmax_args[] = {&lm_head, const_cast<std::uint64_t*>(&normalized),
                                const_cast<std::uint64_t*>(&argmax_device),
-                               const_cast<int*>(&hidden_size), &vocabulary};
-        launch(qwen_lm_head_argmax_kernel(runtime.lm_head_type), (vocabulary + 7) / 8, 1, argmax_args);
+                               const_cast<int*>(&hidden_size), &scored};
+        launch(qwen_lm_head_argmax_kernel(runtime.lm_head_type), (scored + 7) / 8, 1, argmax_args);
     }
     };
     if (runtime.mtp_gpu_experts)
-        qwen_replay_round_graph(runtime, kRoundDraftTail + (probability ? 1 : 0), finish);
+        qwen_replay_round_graph(
+            runtime, kRoundDraftTail + (probability ? 1 : 0) + (scored < vocabulary ? 2 : 0), finish);
     else
         finish();
     if (probability) {
@@ -28720,8 +28812,12 @@ static void qwen_lend_expert_cache_tail(FlyweightV2QwenRuntime& runtime, QwenLen
         flyweight_gpu_stream_sync(runtime.prefetch_stream) != 0)
         throw std::runtime_error("native Qwen prefill lend fence failed");
     const auto slots = runtime.expert_slots.size();
+    if (kind == QwenLendKind::wide && runtime.mtp_tail_bytes)
+        runtime.mtp_tail_overwritten = true;
     const auto first = slots -
-        (kind == QwenLendKind::wide ? runtime.wide_chunk_slots
+        (kind == QwenLendKind::wide
+             ? runtime.wide_chunk_slots -
+                   std::min<std::size_t>(runtime.wide_chunk_slots, runtime.mtp_tail_slots())
          : kind == QwenLendKind::rows ? runtime.prefill_lend_slots
          : kind == QwenLendKind::vision ? runtime.vision_borrow_slots
          : runtime.stream_lend_small_slots);
@@ -36909,6 +37005,7 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
         if(sampling&&sampling->active())
             produced=qwen_sample_last_logits(runtime,*sampling,produced);
         out[0]=produced;
+        qwen4exp_mtp_note_tokens(runtime,out,1);
         return 1;
     }
     rows=wanted+1;
@@ -37070,6 +37167,7 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
         valid=rows;
     }
     for(uint32_t index=0;index<valid;++index)out[index]=verified[index];
+    qwen4exp_mtp_note_tokens(runtime,out,valid);
     if(preset_drafts){
         static const bool trace=std::getenv("FLYWEIGHT_LOOKUP_TRACE")!=nullptr;
         if(trace)std::fprintf(stderr,"lookup round match=%zu wanted=%u valid=%u rejected=%d\n",
