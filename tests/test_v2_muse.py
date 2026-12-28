@@ -439,16 +439,16 @@ class MuseStreamingEndpointTests(unittest.TestCase):
 class MuseNativeTests(unittest.TestCase):
     """The plan and the decode path, on a fixture small enough to run here."""
 
-    def _runtime(self):
+    def _runtime(self, spec=None, context=64):
         if not V2Model.gpu_info()["available"]:
             raise unittest.SkipTest("native CUDA runtime is unavailable")
         workspace = tempfile.TemporaryDirectory(prefix="flyweight-muse-native-")
         self.addCleanup(workspace.cleanup)
         path = Path(workspace.name) / "muse.gguf"
-        spec = build_muse_gguf(path)
+        spec = build_muse_gguf(path, spec)
         model = V2Model(path)
         self.addCleanup(model.close)
-        runtime = model.native_runtime(context_limit=64, mtp_drafts=0)
+        runtime = model.native_runtime(context_limit=context, mtp_drafts=0)
         self.addCleanup(runtime.close)
         runtime.prepare()
         return runtime, spec
@@ -488,6 +488,21 @@ class MuseNativeTests(unittest.TestCase):
                 runtime.generate(prompt, 6, produced.append)
                 results[rows] = produced
         self.assertEqual(results["1"], results["8"])
+
+    def test_long_prompt_leaves_the_sliding_window_behind(self):
+        """Past 512 tokens the windowed layers run on the tensor cores, whose
+        softmax has to skip the tokens that left the window. The one-token
+        path masks nothing: it only ever scores the window itself.
+        """
+        prompt = [(index * 37) % 90 + 4 for index in range(700)]
+        results = {}
+        for rows in ("1", "256"):
+            with unittest.mock.patch.dict(os.environ, {"FLYWEIGHT_PREFILL_ROWS": rows}):
+                runtime, _ = self._runtime(MuseSpec(sliding_window=100), context=1024)
+                produced: list[int] = []
+                runtime.generate(prompt, 8, produced.append)
+                results[rows] = produced
+        self.assertEqual(results["1"], results["256"])
 
 
 @unittest.skipUnless(
