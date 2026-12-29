@@ -1416,8 +1416,7 @@ void qwen_doorbell_publish(
 // row, which is how the grouped kernels address a batch. `group_start`, when
 // set, gets the same hits by expert for nvfp4_q8_shared_swiglu: the experts in
 // the order the batch first names them, each one's entries in route order.
-extern "C" __global__
-void qwen_doorbell_publish_rows(
+__device__ __forceinline__ void qwen_doorbell_publish_rows_body(
     const int* ids,
     const float* weights,
     const float* input,
@@ -1448,8 +1447,9 @@ void qwen_doorbell_publish_rows(
     int* group_entry,
     int* group_count
 ) {
-    for (int index = threadIdx.x; index < rows * hidden >> 2; index += blockDim.x)
-        ((float4*)host_input)[index] = ((const float4*)input)[index];
+    if (input)
+        for (int index = threadIdx.x; index < rows * hidden >> 2; index += blockDim.x)
+            ((float4*)host_input)[index] = ((const float4*)input)[index];
     __shared__ int route_slots[64];
     const int route = threadIdx.x;
     const bool routed = route < rows * top_k;
@@ -1533,6 +1533,157 @@ void qwen_doorbell_publish_rows(
         group_start[distinct] = hits;
         *group_count = distinct;
     }
+}
+
+extern "C" __global__
+void qwen_doorbell_publish_rows(
+    const int* ids,
+    const float* weights,
+    const float* input,
+    const int* table,
+    const unsigned long long cache_base,
+    const unsigned long long slot_bytes,
+    const unsigned long long up_offset,
+    const unsigned long long down_offset,
+    unsigned long long* gate_ptrs,
+    unsigned long long* up_ptrs,
+    unsigned long long* down_ptrs,
+    float* hit_weights,
+    int* hit_counts,
+    int* host_ids,
+    float* host_weights,
+    int* host_slots,
+    float* host_input,
+    unsigned int* host_seq,
+    unsigned int* seq,
+    const int top_k,
+    const int hidden,
+    const int experts,
+    const float* role_scales,
+    float* hit_gate_scales,
+    float* hit_up_scales,
+    const int rows,
+    int* group_start,
+    int* group_entry,
+    int* group_count
+) {
+    qwen_doorbell_publish_rows_body(
+        ids, weights, input, table, cache_base,
+        slot_bytes, up_offset, down_offset, gate_ptrs, up_ptrs,
+        down_ptrs, hit_weights, hit_counts, host_ids, host_weights,
+        host_slots, host_input, host_seq, seq, top_k,
+        hidden, experts, role_scales, hit_gate_scales, hit_up_scales,
+        rows, group_start, group_entry, group_count);
+}
+
+// route_topk_select's picks and weights, ranks found all at once: an expert's
+// rank is how many beat it (a higher probability, or an equal one at a lower
+// index), counted by its own thread, where the serial version runs one
+// block-wide argmax a rank. Same probabilities, same order, same weights.
+// At most one expert a thread.
+__device__ __forceinline__ void route_topk_count(
+    const float* logits, int* selected, float* routing_weights,
+    const int experts, const int top_k, float* probabilities, float* best, int* picked
+) {
+    const int index = threadIdx.x;
+    const bool live = index < experts;
+    const float logit = live ? logits[index] : -3.402823466e+38F;
+    float maximum = block_reduce_max(fmaxf(-3.402823466e+38F, logit));
+    __shared__ float scalars[2];
+    if (index == 0) scalars[0] = maximum;
+    __syncthreads();
+    const float exponential = live ? expf(logit - scalars[0]) : 0.0f;
+    const float total = block_reduce_sum(exponential);
+    if (index == 0) scalars[1] = total;
+    __syncthreads();
+    const float probability = exponential / scalars[1];
+    if (live) probabilities[index] = probability;
+    __syncthreads();
+    if (live) {
+        int rank = 0;
+        for (int other = 0; other < experts; ++other) {
+            const float value = probabilities[other];
+            rank += value > probability || (value == probability && other < index);
+        }
+        if (rank < top_k) { best[rank] = probability; picked[rank] = index; }
+    }
+    __syncthreads();
+    if (index < top_k) {
+        float selected_total = 0.0f;
+        for (int rank = 0; rank < top_k; ++rank) selected_total += best[rank];
+        selected[index] = picked[index];
+        routing_weights[index] = best[index] / selected_total;
+    }
+}
+
+// route_topk_rows and qwen_doorbell_publish_rows in one launch: a block a row
+// copies the row's expert input to the host and picks its routes, and the
+// last block to finish publishes them all and rings. `arrivals` counts the
+// blocks in; the last one leaves it at zero for the next layer. No block
+// waits for another. 256 threads, at most 256 experts and 64 routes.
+extern "C" __global__
+void qwen_route_publish_rows(
+    const float* logits,
+    int* arrivals,
+    int* selected,
+    float* routing_weights,
+    const float* input,
+    const int* table,
+    const unsigned long long cache_base,
+    const unsigned long long slot_bytes,
+    const unsigned long long up_offset,
+    const unsigned long long down_offset,
+    unsigned long long* gate_ptrs,
+    unsigned long long* up_ptrs,
+    unsigned long long* down_ptrs,
+    float* hit_weights,
+    int* hit_counts,
+    int* host_ids,
+    float* host_weights,
+    int* host_slots,
+    float* host_input,
+    unsigned int* host_seq,
+    unsigned int* seq,
+    const int top_k,
+    const int hidden,
+    const int experts,
+    const float* role_scales,
+    float* hit_gate_scales,
+    float* hit_up_scales,
+    const int rows,
+    int* group_start,
+    int* group_entry,
+    int* group_count
+) {
+    __shared__ float probabilities[256];
+    __shared__ float best[64];
+    __shared__ int picked[64];
+    __shared__ bool last;
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const long long at = (long long)row * hidden;
+    for (int index = threadIdx.x; index < hidden >> 2; index += blockDim.x)
+        ((float4*)(host_input + at))[index] = ((const float4*)(input + at))[index];
+    route_topk_count(logits + (long long)row * experts, selected + row * top_k,
+                     routing_weights + row * top_k, experts, top_k,
+                     probabilities, best, picked);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        last = atomicAdd(arrivals, 1) == rows - 1;
+        if (last) *arrivals = 0;
+    }
+    __syncthreads();
+    if (!last) return;
+    // The other rows' routes were written on other multiprocessors.
+    __threadfence();
+    qwen_doorbell_publish_rows_body(
+        selected, routing_weights, nullptr, table, cache_base,
+        slot_bytes, up_offset, down_offset, gate_ptrs, up_ptrs,
+        down_ptrs, hit_weights, hit_counts, host_ids, host_weights,
+        host_slots, host_input, host_seq, seq, top_k,
+        hidden, experts, role_scales, hit_gate_scales, hit_up_scales,
+        rows, group_start, group_entry, group_count);
 }
 
 // qwen_flag_wait_add for the doorbell: waits for the flag to reach the GPU's
@@ -10916,6 +11067,77 @@ FLYWEIGHT_Q8_MMQ_ROUTED(q50_q8_mmq_routed, q50_q8_decode, 22, 5, 0)
 FLYWEIGHT_Q8_MMQ_ROUTED_SHAPED(q50_q8_mmq_routed_w, q50_q8_decode, 22, 5, 0, FLYWEIGHT_MOE_MMQ_WIDE_TOKEN_FRAGS)
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
+// A Q8_0 SwiGLU's gate and up projections and their product for the few rows
+// of a verify pass, one launch where there were three. Two output rows a
+// block of 256 threads: two warps a matrix row, one 32-weight group a lane,
+// each group read once and dotted with every token, in the arithmetic and
+// the order of q80_q8_matvec_transposed_rows (at its 64 threads) and
+// silu_mul. input_size is 2048, a group a lane.
+template <int kRows>
+__device__ __forceinline__ void q80_q8_swiglu_few(
+    const unsigned char* gate, const unsigned char* up, const signed char* vectors,
+    const __half* vector_scales, float* output, const int output_size,
+    const int rows, const int scale_stride
+) {
+    __shared__ float warp_sums[8][kRows];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int out = blockIdx.x * 2 + (warp >> 2);
+    if (blockIdx.x * 2 >= output_size) return;
+    const bool live = out < output_size;
+    const int group = (warp & 1) * 32 + lane;
+    int words[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float scale = 0.0f, unused = 0.0f;
+    if (live)
+        q80_q8_decode(((warp & 2) ? up : gate) + (long long)out * 2176, group,
+                      words, &scale, &unused);
+    #pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        float value = 0.0f;
+        if (live && r < rows) {
+            const int4* activation = (const int4*)(vectors + (long long)r * 2048 + group * 32);
+            const int4 low = activation[0], high = activation[1];
+            int dot_low = 0, dot_high = 0;
+            dot_low = __dp4a(words[0], low.x, dot_low);
+            dot_low = __dp4a(words[1], low.y, dot_low);
+            dot_low = __dp4a(words[2], low.z, dot_low);
+            dot_low = __dp4a(words[3], low.w, dot_low);
+            dot_high = __dp4a(words[4], high.x, dot_high);
+            dot_high = __dp4a(words[5], high.y, dot_high);
+            dot_high = __dp4a(words[6], high.z, dot_high);
+            dot_high = __dp4a(words[7], high.w, dot_high);
+            value = ((float)dot_low * scale + (float)dot_high * scale)
+                * __half2float(vector_scales[(long long)r * scale_stride + group]);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            value += __shfl_down_sync(0xffffffffu, value, offset);
+        if (lane == 0) warp_sums[warp][r] = value;
+    }
+    __syncthreads();
+    if ((warp & 3) == 0 && lane < rows && live) {
+        const float gated = warp_sums[warp][lane] + warp_sums[warp + 1][lane];
+        const float raised = warp_sums[warp + 2][lane] + warp_sums[warp + 3][lane];
+        const float exponential = gated >= 0.0f ? expf(-gated) : expf(gated);
+        const float sigmoid = gated >= 0.0f
+            ? 1.0f / (1.0f + exponential)
+            : exponential / (1.0f + exponential);
+        output[(long long)lane * output_size + out] = gated * sigmoid * raised;
+    }
+}
+#define FLYWEIGHT_Q80_SWIGLU_FEW(ROWS) \
+extern "C" __global__ void q80_q8_swiglu_few_##ROWS( \
+    const unsigned char* gate, const unsigned char* up, const signed char* vectors, \
+    const __half* vector_scales, float* output, const int output_size, \
+    const int rows, const int scale_stride) { \
+    q80_q8_swiglu_few<ROWS>(gate, up, vectors, vector_scales, output, output_size, \
+                            rows, scale_stride); \
+}
+FLYWEIGHT_Q80_SWIGLU_FEW(2)
+FLYWEIGHT_Q80_SWIGLU_FEW(4)
+FLYWEIGHT_Q80_SWIGLU_FEW(8)
+#undef FLYWEIGHT_Q80_SWIGLU_FEW
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // q80_q8_gemm: the dense Q8_0 x Q8 prefill GEMM, a drop-in for q80_q8_mmq
 // (same arguments), about 2x its throughput on qwen4exp's projections.
 //
@@ -19553,15 +19775,12 @@ R"FLYWEIGHT_CUDA(
 // chunk start reads its older raw keys from the ring the previous chunk left;
 // qsa_ring_rows refills the ring afterwards, as a separate launch, because a
 // straddling block reads ring rows the new tail may overwrite.
-extern "C" __global__
-void qsa_key_store_rows(
+__device__ __forceinline__ void qsa_key_store_block(
     const float* raw_keys, const float* ring, float* block_keys,
-    const float* norm_weights, const int base, const int rows,
+    const float* norm_weights, const int base, const int block,
     const int ratio, const int key_len, const int rotary_dim,
     const float theta, const float epsilon
 ) {
-    const int block = base / ratio + (int)blockIdx.x;
-    if (block >= (base + rows) / ratio) return;
     const int lane = threadIdx.x;
     float pooled = 0.0f;
     if (lane < key_len) {
@@ -19597,11 +19816,22 @@ void qsa_key_store_rows(
     __syncthreads();
     if (lane < key_len) out[lane] = value;
 }
+extern "C" __global__
+void qsa_key_store_rows(
+    const float* raw_keys, const float* ring, float* block_keys,
+    const float* norm_weights, const int base, const int rows,
+    const int ratio, const int key_len, const int rotary_dim,
+    const float theta, const float epsilon
+) {
+    const int block = base / ratio + (int)blockIdx.x;
+    if (block >= (base + rows) / ratio) return;
+    qsa_key_store_block(raw_keys, ring, block_keys, norm_weights, base, block, ratio,
+                        key_len, rotary_dim, theta, epsilon);
+}
 
 // The ring after the chunk: raw keys of the positions in its trailing
 // incomplete block. One thread block.
-extern "C" __global__
-void qsa_ring_rows(
+__device__ __forceinline__ void qsa_ring_store(
     const float* raw_keys, float* ring, const int base, const int rows,
     const int ratio, const int key_len
 ) {
@@ -19613,6 +19843,13 @@ void qsa_ring_rows(
         ring[(position % ratio) * key_len + lane] =
             raw_keys[(long long)(position - base) * key_len + lane];
     }
+}
+extern "C" __global__
+void qsa_ring_rows(
+    const float* raw_keys, float* ring, const int base, const int rows,
+    const int ratio, const int key_len
+) {
+    qsa_ring_store(raw_keys, ring, base, rows, ratio, key_len);
 }
 
 // qwen_attention_key for every row of the chunk: grid (heads, rows), row r
@@ -19807,8 +20044,7 @@ __device__ __forceinline__ int qsa_block_exclusive(int value, int* total, int* b
 // is the dense prefix the per-row loop attends. counts[r] = list length.
 // Radix select over the order key, 8 bits a pass; then one ordered pass marks
 // everything above the threshold plus the lowest-indexed ties it still needs.
-extern "C" __global__
-void qsa_select_rows(
+__device__ __forceinline__ void qsa_select_body(
     const float* scores, const int score_stride, int* slots,
     const int slot_stride, int* counts, const int base, const int ratio,
     const int budget_blocks
@@ -19927,6 +20163,101 @@ void qsa_select_rows(
         out[budget_blocks * ratio + (t - tail)] = t;
     if (threadIdx.x == 0) counts[row] = budget_blocks * ratio + (visible - tail);
 }
+extern "C" __global__
+void qsa_select_rows(
+    const float* scores, const int score_stride, int* slots,
+    const int slot_stride, int* counts, const int base, const int ratio,
+    const int budget_blocks
+) {
+    qsa_select_body(scores, score_stride, slots, slot_stride, counts, base, ratio,
+                    budget_blocks);
+}
+// The same with the position read from device memory, for a captured launch.
+extern "C" __global__
+void qsa_select_rows_at(
+    const float* scores, const int score_stride, int* slots,
+    const int slot_stride, int* counts, const int* position, const int ratio,
+    const int budget_blocks
+) {
+    qsa_select_body(scores, score_stride, slots, slot_stride, counts, *position, ratio,
+                    budget_blocks);
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// qsa_block_scores_rows for the two to eight rows of a verify pass, four
+// indexer heads of 128. A warp takes one block at a time: a lane holds its
+// four dimensions of every row's queries in registers, and one butterfly adds
+// up all rows and heads at once, so every warp works whatever the row count
+// (the tiled kernel above gave seven of eight warps nothing to do) and the key
+// store is read at DRAM speed. The heads add in qsa_block_scores' order; the
+// dimensions add in the butterfly's, so a score can differ in its last bits.
+// The grid is any number of blocks -- each warp strides over the store -- and
+// the position is read from device memory, so a captured launch stays valid as
+// the conversation grows.
+template <int kRows>
+__device__ __forceinline__ void qsa_block_scores_few(
+    const float* queries, const float* block_keys, float* scores,
+    const int score_stride, const int* position, const int rows, const int ratio
+) {
+    constexpr int kValues = kRows * 4, kStep = 32 / kValues;
+    const int lane = threadIdx.x & 31;
+    const int stride = gridDim.x * (blockDim.x >> 5);
+    const int base = *position, blocks = (base + rows) / ratio;
+    int block = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (block >= blocks) return;
+    float4 query[kValues];
+    #pragma unroll
+    for (int v = 0; v < kValues; ++v)
+        query[v] = ((const float4*)(queries + (v < rows * 4 ? v : 0) * 128))[lane];
+    // After the butterfly lane row * 4 * kStep holds the row's first head.
+    const int row = lane / (4 * kStep);
+    const bool writer = lane % (4 * kStep) == 0 && row < rows;
+    const int visible = writer ? (base + row + 1) / ratio : 0;
+    const float scale = rsqrtf(128.0f);
+    float4 next = ((const float4*)(block_keys + (long long)block * 128))[lane];
+    for (; block < blocks; block += stride) {
+        const float4 key = next;
+        if (block + stride < blocks)
+            next = ((const float4*)(block_keys + (long long)(block + stride) * 128))[lane];
+        float value[kValues];
+        #pragma unroll
+        for (int v = 0; v < kValues; ++v)
+            value[v] = key.x * query[v].x + key.y * query[v].y
+                + key.z * query[v].z + key.w * query[v].w;
+        // Recursive halving down to one value a lane, then plain sums.
+        int half = 16;
+        #pragma unroll
+        for (int count = kValues; count > 1; count >>= 1, half >>= 1) {
+            const bool upper = (lane & half) != 0;
+            #pragma unroll
+            for (int j = 0; j < count / 2; ++j) {
+                const float other = __shfl_xor_sync(
+                    0xffffffffu, upper ? value[j] : value[j + count / 2], half);
+                value[j] = (upper ? value[j + count / 2] : value[j]) + other;
+            }
+        }
+        #pragma unroll
+        for (int offset = kStep / 2; offset > 0; offset >>= 1)
+            value[0] += __shfl_xor_sync(0xffffffffu, value[0], offset);
+        const float head = fmaxf(value[0], 0.0f);
+        const float second = __shfl_down_sync(0xffffffffu, head, kStep);
+        const float third = __shfl_down_sync(0xffffffffu, head, 2 * kStep);
+        const float fourth = __shfl_down_sync(0xffffffffu, head, 3 * kStep);
+        if (block < visible)
+            scores[(long long)row * score_stride + block] =
+                (((head + second) + third) + fourth) * scale;
+    }
+}
+#define FLYWEIGHT_QSA_SCORES_FEW(ROWS) \
+extern "C" __global__ void qsa_block_scores_few_##ROWS( \
+    const float* queries, const float* block_keys, float* scores, \
+    const int score_stride, const int* position, const int rows, const int ratio) { \
+    qsa_block_scores_few<ROWS>(queries, block_keys, scores, score_stride, position, rows, ratio); \
+}
+FLYWEIGHT_QSA_SCORES_FEW(2)
+FLYWEIGHT_QSA_SCORES_FEW(4)
+FLYWEIGHT_QSA_SCORES_FEW(8)
+#undef FLYWEIGHT_QSA_SCORES_FEW
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(
 // QSA prefill attention over the union of a 16-row tile's selections. One

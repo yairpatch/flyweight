@@ -346,5 +346,42 @@ class DoorbellSparseAttentionTests(_DoorbellCases, unittest.TestCase):
                 self.assertEqual(runs[0], runs[2])
 
 
+@unittest.skipUnless(_gpu_present(), "needs a GPU")
+class DoorbellWholeLayerTests(_DoorbellCases, unittest.TestCase):
+    # The release's indexer too, four heads of 128: a sparse-attention layer
+    # replays as one graph that reads its position on the device.
+    expert_type = GGML_NVFP4
+    spec = dict(SPEC, heads=16, kv_heads=2, head_dim=256, indexer_top_k=64,
+                indexer_heads=4, indexer_key_dim=128)
+    options = dict(context_limit=4096, cache_type_k="q8_0", cache_type_v="q8_0")
+    extra_mib = 194
+
+    def test_the_whole_layer_graph_matches_separate_launches(self) -> None:
+        # Replayed at one position after another, the graph must read each
+        # pass's own; launched one by one the same kernels cannot go stale.
+        for drafts in (1, 3):
+            with self.subTest(drafts=drafts):
+                runs = []
+                for graphs in (True, False):
+                    settings = {} if graphs else {"FLYWEIGHT_MTP_GRAPHS": "0",
+                                                  "FLYWEIGHT_DOORBELL_GRAPH": "0"}
+                    runs.append(self._run(True, 90, 16, self.draft_path, graphs=graphs,
+                                          drafts=drafts, warm=8, FLYWEIGHT_QSA_TRACE="1",
+                                          **settings))
+                    self.assertIn("[qsa] whole layer", self.trace)
+                self.assertEqual(runs[0], runs[1])
+
+    def test_the_fused_small_steps_change_nothing(self) -> None:
+        # Routing with publishing, and the shared expert's gate, up and
+        # product: the separate launches' arithmetic in their order.
+        for drafts in (1, 3, 7):
+            with self.subTest(drafts=drafts):
+                self.assertEqual(
+                    self._run(True, 90, 16, self.draft_path, drafts=drafts,
+                              FLYWEIGHT_VERIFY_FUSED="3"),
+                    self._run(True, 90, 16, self.draft_path, drafts=drafts,
+                              FLYWEIGHT_VERIFY_FUSED="1"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1815,6 +1815,105 @@ void qwen_forward_rows(
     enum class CorePart{all,head,mixer,tail};
     CorePart core_part=CorePart::all;
     bool core_ple=true;
+    // FLYWEIGHT_VERIFY_FUSED: 1 the sparse-attention layers' single graph, 2
+    // the fused routing and shared-expert steps; 3, both, by default.
+    static const int verify_fused=[]{
+        const char*setting=std::getenv("FLYWEIGHT_VERIFY_FUSED");
+        return setting?std::atoi(setting):3;
+    }();
+    // Whether a doorbell pass can run this sparse-attention layer's mixer
+    // through qsa_verify_prepare: every row past the indexer budget on the
+    // row-tile path (see qsa_row_tile below), text only, in the shapes the
+    // kernels are written for. Returns the attention tile, 0 when it cannot.
+    auto qsa_whole_tile=[&](const QwenLayerPlan&layer)->int{
+        const auto&config=runtime.model->config;
+        if(!(verify_fused&1)||!bell_rows||flyweight_backend_is_cpu()||rows>kQ8RowBatch||
+           !qwen_qsa_layer(runtime,layer)||!runtime.image_spans.empty()||
+           runtime.options.cache_type_k!=3||runtime.options.cache_type_v!=3||
+           config.indexer_head_count!=4||config.indexer_key_length!=128||
+           runtime.position+static_cast<std::uint64_t>(rows)>layer.cache_capacity||
+           !qwen_qsa_selecting(runtime,layer,runtime.position)||
+           !flyweight_gpu_kernel_available("qsa_verify_prepare")||
+           !flyweight_gpu_kernel_available("qsa_attention_row_tiles_gqa_q8_256"))
+            return 0;
+        for(const char*name:{"FLYWEIGHT_VERIFY_ATTENTION_ROWS","FLYWEIGHT_QSA_BATCHED","FLYWEIGHT_ROPE_ROWS"}){
+            const char*setting=std::getenv(name);
+            if(setting&&setting[0]=='0')return 0;
+        }
+        const int heads=static_cast<int>(config.attention_heads);
+        const int kv_heads=static_cast<int>(config.attention_kv_heads);
+        const int head_dim=static_cast<int>(
+            runtime.model->tensors[layer.static_tensors[2]].shape[1]/kv_heads);
+        const int ratio=static_cast<int>(layer.qsa_ratio);
+        if(head_dim!=256||heads!=kv_heads*8)return 0;
+        return kv_q8x_rows_tile_tokens(runtime,
+            static_cast<int>(config.indexer_top_k)/ratio*ratio+ratio-1,
+            rows,head_dim,heads,kv_heads);
+    };
+    // That mixer: from the projections in `first`, `second`, `third` and the
+    // indexer's to the gated attention output in `third`, five launches whose
+    // arguments are the same every pass. The position is read from the
+    // doorbell's device memory.
+    auto qsa_whole_mixer=[&](const QwenLayerPlan&layer,int tile){
+        // FLYWEIGHT_QSA_TRACE=1: proof this path ran.
+        if(std::getenv("FLYWEIGHT_QSA_TRACE")){
+            static bool shown=false;
+            if(!shown){shown=true;
+                std::fprintf(stderr,"[qsa] whole layer: rows=%d\n",rows);}
+        }
+        const auto&config=runtime.model->config;
+        int heads=static_cast<int>(config.attention_heads);
+        int kv_heads=static_cast<int>(config.attention_kv_heads);
+        int head_dim=256,index_heads=4,key_len=128;
+        int rotary=static_cast<int>(config.rotary_dimension?config.rotary_dimension:head_dim);
+        int index_rotary=std::min(rotary,key_len);
+        int capacity=static_cast<int>(layer.cache_capacity),ratio=static_cast<int>(layer.qsa_ratio);
+        float theta=config.rope_freq_base?config.rope_freq_base:1000000.0f;
+        float scale=1.0f/std::sqrt(static_cast<float>(head_dim));
+        dense_rows(layer.indexer_q,normalized,qsa_query_base,hidden_size,index_heads*key_len);
+        std::uint64_t position=QwenDoorbellHits(runtime.doorbell.hits).position;
+        std::uint64_t projected_q=first,projected_k=second,projected_v=third;
+        std::uint64_t index_queries=qsa_query_base,raw=qsa_keys_base;
+        std::uint64_t qnorm=runtime.device_tensors[layer.static_tensors[5]];
+        std::uint64_t knorm=runtime.device_tensors[layer.static_tensors[6]];
+        std::uint64_t index_qnorm=runtime.device_tensors[layer.indexer_q_norm];
+        std::uint64_t index_knorm=runtime.device_tensors[layer.indexer_k_norm];
+        std::uint64_t queries=fourth;
+        std::uint64_t gates=fourth+static_cast<std::uint64_t>(rows)*heads*head_dim*sizeof(float);
+        std::uint64_t cache_keys=runtime.state+layer.state_first;
+        std::uint64_t cache_values=runtime.state+layer.state_second;
+        std::uint64_t ring=runtime.state+layer.qsa_ring,blocks=runtime.state+layer.qsa_blocks;
+        void*prepare_args[]={&position,&projected_q,&projected_k,&projected_v,&index_queries,&raw,
+            &qnorm,&knorm,&index_qnorm,&index_knorm,&queries,&gates,&cache_keys,&cache_values,
+            &ring,&blocks,&rows,&heads,&kv_heads,&index_heads,&key_len,&rotary,&index_rotary,
+            &capacity,&ratio,const_cast<float*>(&theta),const_cast<float*>(&epsilon)};
+        launch("qsa_verify_prepare",static_cast<std::uint32_t>(
+            rows*(heads+2*kv_heads+index_heads)+1),1,256,prepare_args);
+        std::uint64_t scores=qsa_scores_base,slots=qsa_slots_base;
+        int score_stride=static_cast<int>(layer.cache_capacity/ratio+1);
+        int budget_blocks=static_cast<int>(config.indexer_top_k)/ratio;
+        int slot_stride=budget_blocks*ratio+ratio-1;
+        std::uint64_t counts=slots+static_cast<std::uint64_t>(rows)*slot_stride*sizeof(std::int32_t);
+        // Two blocks a multiprocessor read the key store at DRAM speed.
+        static const auto scorers=static_cast<std::uint32_t>(
+            2*std::max(1,flyweight_gpu_multiprocessor_count()));
+        void*score_args[]={&index_queries,&blocks,&scores,&score_stride,&position,&rows,&ratio};
+        launch(rows<=2?"qsa_block_scores_few_2":rows<=4?"qsa_block_scores_few_4"
+                                                       :"qsa_block_scores_few_8",
+               scorers,1,256,score_args);
+        void*select_args[]={&scores,&score_stride,&slots,&slot_stride,&counts,&position,&ratio,
+            &budget_blocks};
+        launch("qsa_select_rows_at",static_cast<std::uint32_t>(rows),1,512,select_args);
+        int tile_count=(slot_stride+tile-1)/tile;
+        std::uint64_t records=attention_scores,output=third;
+        void*tile_args[]={&queries,&cache_keys,&cache_values,&slots,&slot_stride,&counts,&heads,
+            &kv_heads,&capacity,&scale,&records,&tile,&tile_count};
+        launch("qsa_attention_row_tiles_gqa_q8_256",static_cast<std::uint32_t>(kv_heads),
+               static_cast<std::uint32_t>(tile_count*rows),128,tile_args);
+        void*merge_args[]={&records,&gates,&output,&heads,&head_dim,&tile_count};
+        launch("kv_attention_fused_merge_gate_rows256",static_cast<std::uint32_t>(heads),
+               static_cast<std::uint32_t>(rows),256,merge_args);
+    };
     auto queue_core=[&](RowsSpan&span,std::uint32_t layer_number)->bool{
         install_span(span);
         if(runtime.cancelled)throw std::runtime_error("native Qwen runtime is cancelled");
@@ -3287,6 +3386,7 @@ void qwen_forward_rows(
         }
         dense(moe_base+1,normalized,router_logits,hidden_size,experts);
         phase(layer_number,"router");
+        bool route_with_publish=false;
         if(qwen_sigmoid_bias_router(runtime)){
             auto bias=layer.router_bias!=std::numeric_limits<std::uint64_t>::max()
                 ?runtime.device_tensors[layer.router_bias]:0;
@@ -3312,7 +3412,12 @@ void qwen_forward_rows(
                    static_cast<std::uint32_t>(2*experts*sizeof(float)));
         }else{
             void*route_args[]={const_cast<std::uint64_t*>(&router_logits),const_cast<std::uint64_t*>(&selected_device),const_cast<std::uint64_t*>(&route_weights),&rows,const_cast<int*>(&experts),const_cast<int*>(&top_k)};
-            launch("route_topk_rows",rows,1,256,route_args,experts*sizeof(float));
+            // A doorbell pass picks and publishes in one launch, below.
+            route_with_publish=bell_rows&&(verify_fused&2)&&rows>1&&experts<=256&&
+                hidden_size%4==0&&!flyweight_backend_is_cpu()&&
+                flyweight_gpu_kernel_available("qwen_route_publish_rows");
+            if(!route_with_publish)
+                launch("route_topk_rows",rows,1,256,route_args,experts*sizeof(float));
         }
         if(profile_prefill&&flyweight_gpu_event_record(runtime.prefill_router_end_event,runtime.stream)!=0)
             throw std::runtime_error("native Qwen prefill router profiling event failed");
@@ -3324,7 +3429,8 @@ void qwen_forward_rows(
             static_cast<std::uint64_t>(rows)*hidden_size*sizeof(float);
         if(bell_rows){
             qwen_doorbell_publish_layer(runtime,layer,layer_number,top_k,hidden_size,
-                intermediate,experts,selected_device,route_weights,normalized,launch,rows);
+                intermediate,experts,selected_device,route_weights,normalized,launch,rows,
+                route_with_publish?router_logits:0);
         }else if(!span.routes_deferred){
             if(flyweight_gpu_download(selected_host,selected_device,selected_bytes,runtime.stream)!=0||flyweight_gpu_download(weights_host,route_weights,weights_bytes,runtime.stream)!=0||flyweight_gpu_download(input_host,normalized,input_bytes,runtime.stream)!=0)
                 throw std::runtime_error("native Qwen rows forward route transfer failed");
@@ -3370,6 +3476,38 @@ void qwen_forward_rows(
             void*silu_args[]={const_cast<std::uint64_t*>(&first),const_cast<std::uint64_t*>(&second),&count};
             launch("silu_mul",(static_cast<std::uint32_t>(count)+255)/256,1,256,silu_args);
             nvfp4_rows(moe_base+4,second,shexp_out,intermediate,hidden_size,layer.shared_down_scale);
+        }else if(bell_rows&&(verify_fused&2)&&rows>1&&rows<=kQ8RowBatch&&shexp_type==8&&
+                 hidden_size==2048&&intermediate%32==0&&qwen_q8_head_enabled()&&
+                 qwen_device_type(runtime,layer.static_tensors.at(moe_base+3))==8&&
+                 !flyweight_backend_is_cpu()&&
+                 flyweight_gpu_kernel_available("q80_q8_swiglu_few_2")){
+            // Gate, up and their product in one launch. The down projection's
+            // Q8 input goes to the routed experts' buffer, free until their
+            // own down projection, so that `normalized` stays quantized for
+            // the routed experts behind this.
+            int scale_stride=(hidden_size/32)*2;
+            if(q8_cached_input!=normalized||q8_cached_width!=hidden_size){
+                std::uint64_t input=normalized;int width=hidden_size;
+                void*quant_args[]={&input,&small_q8,&small_q8_scales,&width,&scale_stride};
+                launch("quantize_q8_blocks_rows",(hidden_size+255)/256,
+                       static_cast<std::uint32_t>(rows),256,quant_args);
+            }
+            std::uint64_t gate=runtime.device_tensors[layer.static_tensors.at(moe_base+2)];
+            std::uint64_t up=runtime.device_tensors[layer.static_tensors.at(moe_base+3)];
+            std::uint64_t activated=second;int outputs=intermediate;
+            void*swiglu_args[]={&gate,&up,&small_q8,&small_q8_scales,&activated,&outputs,&rows,
+                &scale_stride};
+            launch(rows<=2?"q80_q8_swiglu_few_2":rows<=4?"q80_q8_swiglu_few_4"
+                                                        :"q80_q8_swiglu_few_8",
+                   (static_cast<std::uint32_t>(intermediate)+1)/2,1,256,swiglu_args);
+            const auto input_q8=std::exchange(small_q8,
+                workspace_layout.expert_q8.address(rows_workspace));
+            const auto input_scales=std::exchange(small_q8_scales,
+                workspace_layout.expert_q8_scales.address(rows_workspace));
+            q8_cached_input=0;q8_cached_width=0;
+            dense(moe_base+4,second,shexp_out,intermediate,hidden_size);
+            small_q8=input_q8;small_q8_scales=input_scales;
+            q8_cached_input=normalized;q8_cached_width=hidden_size;
         }else{
             dense(moe_base+2,normalized,first,hidden_size,intermediate);
             dense(moe_base+3,normalized,first+swiglu_elements*sizeof(float),hidden_size,intermediate);
@@ -5151,6 +5289,32 @@ void qwen_forward_rows(
             }
             enqueue();
         };
+        auto finish=[&](std::uint64_t next_norm){
+            hc_prenormed=hc_fused?next_norm:0;
+            qwen_doorbell_post(runtime,layer,layer_number,rows);
+            // WDDM holds launches until something submits them; see the decode
+            // step.
+            if(flyweight_gpu_wddm())(void)flyweight_gpu_stream_query(runtime.stream);
+            core_part=CorePart::all;
+            core_ple=true;
+            std::swap(span.hidden,span.residual);
+        };
+        if(const int tile=attention?qsa_whole_tile(layer):0){
+            const auto next_norm=following_norm(layer_number);
+            const auto prenormed=hc_prenormed;
+            replay(layer.verify_whole_graphs,layer.verify_whole_attempted,[&]{
+                hc_prenormed=prenormed;
+                core_part=CorePart::head;
+                queue_core(span,layer_number);
+                hc_prenormed=0;
+                qsa_whole_mixer(layer,tile);
+                core_part=CorePart::tail;
+                queue_core(span,layer_number);
+                bell_experts(span,layer,next_norm);
+            });
+            finish(next_norm);
+            return;
+        }
         if(attention){
             core_part=CorePart::head;
             const auto prenormed=hc_prenormed;
@@ -5171,14 +5335,7 @@ void qwen_forward_rows(
             queue_core(span,layer_number);
             bell_experts(span,layer,next_norm);
         });
-        hc_prenormed=hc_fused?next_norm:0;
-        qwen_doorbell_post(runtime,layer,layer_number,rows);
-        // WDDM holds launches until something submits them; see the decode
-        // step.
-        if(flyweight_gpu_wddm())(void)flyweight_gpu_stream_query(runtime.stream);
-        core_part=CorePart::all;
-        core_ple=true;
-        std::swap(span.hidden,span.residual);
+        finish(next_norm);
     };
     // The phase driver. Serial: one full-range span through core -> cpu ->
     // combine per layer, exactly the order the loop always ran. Pipelined:
@@ -5319,6 +5476,13 @@ void qwen_forward_rows(
         }
     }else if(bell_rows){
         qwen_doorbell_begin_token(runtime,top_k,hidden_size);
+        // Where the pass starts, for the launches that read it on the device.
+        // The driver takes its copy of the word before this returns.
+        const auto pass_position=static_cast<std::int32_t>(runtime.position);
+        if((verify_fused&1)&&
+           flyweight_gpu_upload(QwenDoorbellHits(runtime.doorbell.hits).position,
+                                &pass_position,sizeof(pass_position),runtime.stream)!=0)
+            throw std::runtime_error("native Qwen verify position upload failed");
         for(std::uint32_t layer_number=0;layer_number<runtime.layers.size();++layer_number)
             bell_layer(whole,layer_number);
     }else for(std::uint32_t layer_number=0;layer_number<runtime.layers.size();++layer_number){

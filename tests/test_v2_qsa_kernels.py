@@ -8,7 +8,10 @@ neighbouring rows overlap only partly, and every row has a tail.
 
 The decode scorer must match qsa_block_scores bit for bit, and the device
 selection must pick what the host's sort picks, ties and non-finite scores
-included, at every block size it is launched with.
+included, at every block size it is launched with. The verify pass's scorer
+adds in another order, so its scores are compared to rounding and its picks
+must be the same; qsa_verify_prepare must write what the launches it stands
+for write, byte for byte.
 """
 
 from __future__ import annotations
@@ -262,6 +265,115 @@ class QsaIndexerKernelTests(Q8KernelHarness, unittest.TestCase):
                 np.testing.assert_allclose(results[0], expected, rtol=1e-5, atol=1e-5)
                 np.testing.assert_array_equal(results[1].view(np.uint32),
                                               results[0].view(np.uint32))
+
+    def _values(self, *values) -> list:
+        """Launch arguments: device pointers, floats, and ints."""
+        return [ctypes.c_float(v) if isinstance(v, float) else
+                ctypes.c_uint64(v) if v > 0x7FFFFFFF else ctypes.c_int32(v) for v in values]
+
+    def _bytes(self, pointer: int, size: int) -> np.ndarray:
+        return self._download(pointer, size // 4).view(np.uint8)
+
+    def test_the_verify_scorer_picks_the_same_blocks(self) -> None:
+        rng = np.random.default_rng(9)
+        base, budget = 21000, 512
+        blocks, stride = (base + 8) // RATIO, (base + 8) // RATIO + 5
+        keys = (rng.standard_normal((blocks, 128)) + rng.standard_normal((1, 128)))
+        keys_dev = self._upload(keys.astype(np.float32))
+        position = self._upload(np.int32([base]))
+        slot_stride = budget * RATIO + RATIO - 1
+        for rows in range(1, 9):
+            kernel = f"qsa_block_scores_few_{2 if rows <= 2 else 4 if rows <= 4 else 8}"
+            queries = self._upload(rng.standard_normal((rows, 4, 128)).astype(np.float32))
+            for grid in (7, 92):
+                with self.subTest(rows=rows, grid=grid):
+                    serial, scores = self._alloc(rows * stride * 4), self._alloc(rows * stride * 4)
+                    self._launch("qsa_block_scores_rows", (blocks + 31) // 32, 256, self._values(
+                        queries, keys_dev, serial, stride, base, rows, RATIO, 4, 128))
+                    self._launch(kernel, grid, 256, self._values(
+                        queries, keys_dev, scores, stride, position, rows, RATIO))
+                    lists = []
+                    for source, name, where in ((serial, "qsa_select_rows", base),
+                                                (scores, "qsa_select_rows_at", position)):
+                        slots = self._alloc(rows * (slot_stride + 1) * 4)
+                        self._launch(name, rows, 512, self._values(
+                            source, stride, slots, slot_stride, slots + rows * slot_stride * 4,
+                            where, RATIO, budget))
+                        out = self._download(slots, rows * (slot_stride + 1)).view(np.int32)
+                        counts = out[rows * slot_stride:]
+                        lists.append([out[r * slot_stride:r * slot_stride + counts[r]].tolist()
+                                      for r in range(rows)])
+                    left = self._download(serial, rows * stride).reshape(rows, stride)
+                    right = self._download(scores, rows * stride).reshape(rows, stride)
+                    for r in range(rows):
+                        seen = (base + r + 1) // RATIO
+                        np.testing.assert_allclose(right[r, :seen], left[r, :seen],
+                                                   rtol=0, atol=2e-6 * left[r, :seen].max())
+                    self.assertEqual(lists[0], lists[1])
+
+    def test_prepare_writes_what_the_separate_launches_write(self) -> None:
+        rng = np.random.default_rng(13)
+        capacity, key_len, index_heads = 400, 128, 4
+        theta, epsilon = 1.0e6, 1.0e-6
+
+        def floats(*shape) -> int:
+            return self._upload(rng.standard_normal(shape).astype(np.float32))
+
+        def zeros(size: int) -> int:
+            return self._upload(np.zeros(size, dtype=np.uint8))
+
+        norms = [floats(DIM) for _ in range(4)]
+        for rows in range(1, 9):
+            for base in (200, 201, 203):
+                query, key, value = floats(rows, HEADS * 512), floats(rows, 512), floats(rows, 512)
+                raw = floats(rows, key_len)
+                index = rng.standard_normal((rows, index_heads, key_len)).astype(np.float32)
+                ring = rng.standard_normal((RATIO, key_len)).astype(np.float32)
+                sizes = (rows * HEADS * 1024, rows * HEADS * 1024, KV_HEADS * capacity * 272,
+                         KV_HEADS * capacity * 272, ring.nbytes,
+                         (capacity // RATIO + 2) * key_len * 4, index.nbytes)
+                results = []
+                for fused in (False, True):
+                    out = [zeros(size) for size in sizes]
+                    self._lib.flyweight_gpu_free(out[4])
+                    out[4] = self._upload(ring)
+                    queries, gates, cache_k, cache_v, ring_dev, blocks, index_out = out
+                    if fused:
+                        out[6] = index_out = self._upload(index)
+                        self._launch("qsa_verify_prepare",
+                                     rows * (HEADS + 2 * KV_HEADS + index_heads) + 1, 256,
+                                     self._values(
+                            self._upload(np.int32([base])), query, key, value, index_out, raw,
+                            *norms, queries, gates, cache_k, cache_v, ring_dev, blocks, rows,
+                            HEADS, KV_HEADS, index_heads, key_len, DIM, key_len, capacity,
+                            RATIO, theta, epsilon))
+                    else:
+                        roped = zeros(rows * 2048)
+                        self._launch("qwen_attention_query_mrope_rows", HEADS, 256, self._values(
+                            query, norms[0], queries, gates, HEADS, DIM, DIM, base, theta,
+                            epsilon, base, base, 0, 0, 0, 0, HEADS * 512, HEADS * DIM,
+                            HEADS * DIM), rows)
+                        self._launch("qwen_attention_key_mrope_rows", KV_HEADS, 256, self._values(
+                            key, norms[1], roped, KV_HEADS, DIM, DIM, base, theta, epsilon,
+                            base, base, 0, 0, 0, 0, 512, 512), rows)
+                        for source, cache in ((roped, cache_k), (value, cache_v)):
+                            self._launch("kv_store_q8_rows", KV_HEADS, 256, self._values(
+                                source, cache, KV_HEADS, DIM, base, capacity, 512), rows)
+                        completing = (base + rows) // RATIO - base // RATIO
+                        if completing:
+                            self._launch("qsa_key_store_rows", completing, 256, self._values(
+                                raw, ring_dev, blocks, norms[3], base, rows, RATIO, key_len,
+                                key_len, theta, epsilon))
+                        self._launch("qsa_ring_rows", 1, 256, self._values(
+                            raw, ring_dev, base, rows, RATIO, key_len))
+                        self._launch("qsa_query_rows", index_heads, 256, self._values(
+                            self._upload(index), norms[2], index_out, index_heads, key_len,
+                            key_len, base, theta, epsilon), rows)
+                    results.append([self._bytes(p, size) for p, size in zip(out, sizes)])
+                for name, left, right in zip(("queries", "gates", "K", "V", "ring", "blocks",
+                                              "index queries"), *results):
+                    with self.subTest(rows=rows, base=base, part=name):
+                        np.testing.assert_array_equal(left, right)
 
     def test_select_picks_what_the_host_sort_picks(self) -> None:
         rng = np.random.default_rng(3)

@@ -432,6 +432,50 @@ class DraftStepTests(Q8KernelHarness, unittest.TestCase):
 
 
 @unittest.skipUnless(_cuda_available(), "CUDA is unavailable")
+class SwigluFewTests(Q8KernelHarness, unittest.TestCase):
+    """q80_q8_swiglu_few_*: gate, up and their product for a verify pass's rows."""
+
+    def test_matches_the_three_launches_bit_for_bit(self) -> None:
+        rng = np.random.default_rng(17)
+        width, outputs = 2048, 96
+
+        def upload(array: np.ndarray) -> int:
+            pointer = self._alloc(array.nbytes)
+            self.assertEqual(self._lib.flyweight_gpu_upload_sync(
+                pointer, array.ctypes.data_as(ctypes.c_void_p), array.nbytes), 0)
+            return pointer
+
+        def values(*args) -> list:
+            return [ctypes.c_uint64(v) if v > 0x7FFFFFFF else ctypes.c_int32(v) for v in args]
+
+        def matrix() -> int:
+            blocks = outputs * width // 32
+            packed = rng.integers(0, 256, size=(blocks, 34), dtype=np.uint8)
+            packed[:, :2] = rng.uniform(0.002, 0.01, size=(blocks, 1)).astype(
+                np.float16).view(np.uint8)
+            return upload(packed)
+
+        gate, up = matrix(), matrix()
+        stride = width // 32 * 2
+        vectors = upload(rng.integers(-127, 128, size=(8, width)).astype(np.int8))
+        scales = upload(rng.uniform(0.002, 0.02, size=(8, stride)).astype(np.float16))
+        for rows in range(1, 9):
+            with self.subTest(rows=rows):
+                pair, expected, fused = (self._alloc(rows * outputs * 4 * n) for n in (2, 1, 1))
+                for weights, target in ((gate, pair), (up, pair + rows * outputs * 4)):
+                    self._launch("q80_q8_matvec_transposed_rows", outputs, 64, values(
+                        weights, vectors, scales, target, width, outputs, rows, stride))
+                self._launch("silu_mul", (rows * outputs + 255) // 256, 256,
+                             values(pair, expected, rows * outputs))
+                kernel = f"q80_q8_swiglu_few_{2 if rows <= 2 else 4 if rows <= 4 else 8}"
+                self._launch(kernel, outputs // 2, 256, values(
+                    gate, up, vectors, scales, fused, outputs, rows, stride))
+                left = self._download(expected, rows * outputs)
+                self.assertTrue(np.isfinite(left).all() and np.abs(left).max() > 0)
+                np.testing.assert_array_equal(
+                    self._download(fused, rows * outputs).view(np.uint32), left.view(np.uint32))
+
+
 class BackendSwitchTests(unittest.TestCase):
     def test_gpu_kernels_do_not_outlive_a_switch_to_the_cpu(self) -> None:
         # A process that ran on the GPU keeps its module loaded. On the CPU
