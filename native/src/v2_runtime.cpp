@@ -27246,6 +27246,7 @@ enum QwenRoundGraph : std::uint32_t {
     kRoundDraftHead = 1024,
     kRoundDraftTail = 1032,
     kRoundAppendHead = 1040,
+    kRoundAppendRows = 1056,
 };
 
 // Runs `enqueue` as one captured graph: a sequence of small launches costs
@@ -27358,6 +27359,62 @@ static void qwen4exp_mtp_launch(
             std::string("native qwen4exp MTP CUDA kernel failed: ") + name);
 }
 
+// Whether a projection of the draft block takes its input as Q8 rows.
+static bool qwen4exp_mtp_takes_q8(
+    const FlyweightV2QwenRuntime& runtime, std::size_t index, int input_size) {
+    const auto* format = flyweight::v2::qwen_format(qwen_device_type(runtime, index));
+    return qwen4exp_mtp_fused(runtime) && qwen_device_type(runtime, index) == 8 &&
+        input_size % 256 == 0 && format && format->matvec_q8_rows &&
+        qwen_q8_matvec_kernel(8);
+}
+
+// A Q8_0 projection over Q8 rows: tensor cores from three rows on where the
+// output is wide enough, as the verify pass picks them.
+static void qwen4exp_mtp_project_q8(
+    FlyweightV2QwenRuntime& runtime, std::size_t index, std::uint64_t q8,
+    std::uint64_t q8_scales, std::uint64_t output, int input_size, int output_size, int rows) {
+    std::uint64_t matrix = runtime.device_tensors[index];
+    int scale_stride = input_size / 32 * 2;
+    const auto* format = flyweight::v2::qwen_format(8);
+    for (int begin = 0; begin < rows; begin += 8) {
+        int count = std::min(8, rows - begin);
+        std::uint64_t vectors = q8 + static_cast<std::uint64_t>(begin) * input_size;
+        std::uint64_t scales = q8_scales + static_cast<std::uint64_t>(begin) * scale_stride * 2;
+        std::uint64_t target = output + static_cast<std::uint64_t>(begin) * output_size * sizeof(float);
+        if (count == 1) {
+            void* args[] = {&matrix, &vectors, &scales, &target, &input_size, &output_size};
+            qwen4exp_mtp_launch(runtime, qwen_q8_matvec_kernel(8), output_size, 1,
+                                qwen_q8_matvec_block(input_size), args);
+            continue;
+        }
+        void* args[] = {&matrix, &vectors, &scales, &target,
+                        &input_size, &output_size, &count, &scale_stride};
+        if (count > 2 && output_size >= 2048 && runtime.int8_tensor_cores && matrix % 16 == 0 &&
+            vectors % 16 == 0 && scales % 8 == 0 &&
+            flyweight_gpu_kernel_available("q80_q8_gemm_few"))
+            qwen4exp_mtp_launch(runtime, "q80_q8_gemm_few", (output_size + 63) / 64, 1, 128, args);
+        else
+            qwen4exp_mtp_launch(runtime, qwen_q8_rows_kernel(format->matvec_q8_rows, count),
+                                output_size, 1, qwen_q8_matvec_block(input_size), args);
+    }
+}
+
+// The pairs of `count` tokens, normed and as Q8 rows, through eh_proj.
+static void qwen4exp_mtp_pair_streams(
+    FlyweightV2QwenRuntime& runtime, std::uint64_t embedding, std::uint64_t hidden_rows,
+    std::uint64_t q8, std::uint64_t q8_scales, std::uint64_t streams, int count, float epsilon) {
+    int hidden = static_cast<int>(runtime.model->config.hidden_size);
+    int hc = static_cast<int>(runtime.model->config.hyper_connection_count);
+    int scale_stride = 2 * hidden / 32 * 2;
+    std::uint64_t embedding_norm = runtime.device_tensors[runtime.mtp_special_tensors[1]];
+    std::uint64_t hidden_norm = runtime.device_tensors[runtime.mtp_special_tensors[2]];
+    void* args[] = {&embedding, &hidden_rows, &embedding_norm, &hidden_norm, &q8, &q8_scales,
+                    &hc, &hidden, &epsilon, &scale_stride};
+    qwen4exp_mtp_launch(runtime, "qwen4_mtp_pair_rows_q8", count, 1, 1024, args);
+    qwen4exp_mtp_project_q8(runtime, runtime.mtp_special_tensors[0], q8, q8_scales, streams,
+                            2 * hidden, hidden, count * hc);
+}
+
 // eh_proj on every stream: [normed embedding | stream s of the normed hidden]
 // -> streams[s]. The streams share the matrix, so one launch reads it once for
 // all of them. `pairs` holds hc_count rows of 2 * hidden floats, `q8` as many
@@ -27398,7 +27455,8 @@ static void qwen4exp_mtp_project_streams(
 static bool qwen4exp_mtp_boundary(
     FlyweightV2QwenRuntime& runtime, std::uint64_t down_index, std::uint64_t up_index,
     std::uint64_t inject_index, std::uint64_t normed, std::uint64_t low, std::uint64_t gates,
-    std::uint64_t block_input, std::uint64_t q8, std::uint64_t q8_scales) {
+    std::uint64_t block_input, std::uint64_t q8, std::uint64_t q8_scales,
+    bool quantized = false) {
     int hidden = static_cast<int>(runtime.model->config.hidden_size);
     int hc = static_cast<int>(runtime.model->config.hyper_connection_count);
     int low_rank = static_cast<int>(runtime.model->config.hyper_connection_low_rank);
@@ -27413,7 +27471,8 @@ static bool qwen4exp_mtp_boundary(
     std::uint64_t inject = has_inject ? runtime.device_tensors[inject_index] : 0;
     float divisor = static_cast<float>(hc);
     void* quant_args[] = {&normed, &q8, &q8_scales, &wide};
-    qwen4exp_mtp_launch(runtime, "quantize_q8_blocks", wide / 32, 1, 32, quant_args);
+    if (!quantized)
+        qwen4exp_mtp_launch(runtime, "quantize_q8_blocks", wide / 32, 1, 32, quant_args);
     void* down_args[] = {&q8, &q8_scales, &down, &inject, &low, &gates, &low_rank, &hc, &wide};
     qwen4exp_mtp_launch(runtime, "qwen4_hc_down_inject_q8",
                         (low_rank + (has_inject ? hc : 0) + 1) / 2, 1, 256, down_args);
@@ -27555,6 +27614,119 @@ void qwen4exp_mtp_append_pair(
                                 const_cast<int*>(&position), &capacity};
     launch(kv_store_kernel(runtime.options.cache_type_v, false), kv_heads, 1, value_store_args);
     ++runtime.mtp_cache_tokens;
+}
+
+// qwen4exp_mtp_append_pair for the tokens a round committed, together: token r
+// pairs with stream row r of `hidden_rows`. One at a time they took eighteen
+// launches each. False when a tensor is not Q8_0 or the positions need a rope
+// per row, and the caller appends them one by one.
+static bool qwen4exp_mtp_append_rows(
+    FlyweightV2QwenRuntime& runtime, const std::uint32_t* tokens, int count,
+    std::uint64_t hidden_rows) {
+    constexpr int kMaxRows = 8;
+    const auto& config = runtime.model->config;
+    const auto& layer = runtime.mtp_layer_plan;
+    int hidden = static_cast<int>(config.hidden_size);
+    int hc = static_cast<int>(config.hyper_connection_count);
+    int low_rank = static_cast<int>(config.hyper_connection_low_rank);
+    int wide = hc * hidden;
+    int kv_heads = static_cast<int>(config.attention_kv_heads);
+    int head_dim = static_cast<int>(
+        runtime.model->tensors[layer.static_tensors[2]].shape[1] / kv_heads);
+    int kv_size = kv_heads * head_dim;
+    if (count < 1 || count > kMaxRows || low_rank % 32 || hidden % 32 ||
+        !qwen4exp_mtp_takes_q8(runtime, runtime.mtp_special_tensors[0], 2 * hidden) ||
+        !qwen4exp_mtp_takes_q8(runtime, layer.static_tensors[2], hidden) ||
+        !qwen4exp_mtp_takes_q8(runtime, layer.static_tensors[3], hidden) ||
+        qwen_device_type(runtime, layer.hc_attn_down) != 8 ||
+        qwen_device_type(runtime, layer.hc_attn_up) != 8 ||
+        (!runtime.image_spans.empty() && config.has_rope_sections()))
+        return false;
+    std::uint64_t cursor = runtime.workspace;
+    auto take = [&](std::uint64_t bytes) {
+        const auto result = cursor;
+        cursor += device_align(bytes);
+        return result;
+    };
+    // Laid out for the most rows, so the graphs below share one layout.
+    constexpr std::uint64_t rows_f32 = kMaxRows * sizeof(float);
+    std::uint64_t embeddings = take(rows_f32 * hidden);
+    const auto pairs_q8 = take(2ULL * kMaxRows * wide);
+    const auto pairs_scales = take(2ULL * kMaxRows * wide / 32 * sizeof(float));
+    std::uint64_t streams = take(rows_f32 * wide);
+    std::uint64_t normed = take(rows_f32 * wide);
+    std::uint64_t low = take(rows_f32 * low_rank);
+    std::uint64_t block_input = take(rows_f32 * hidden);
+    const auto keys = take(rows_f32 * kv_size);
+    const auto values = take(rows_f32 * kv_size);
+    const auto rotated = take(rows_f32 * kv_size);
+    const auto token_rows = take(kMaxRows * sizeof(std::uint32_t));
+    if (cursor > runtime.workspace + runtime.workspace_bytes) return false;
+    float epsilon = config.rms_norm_epsilon ? config.rms_norm_epsilon : 1.0e-6f;
+    std::uint64_t matrix = qwen_stage_embedding_rows(runtime, tokens, count);
+    if (!runtime.embeddings_host_resident &&
+        flyweight_gpu_upload(token_rows, tokens, count * sizeof(std::uint32_t), runtime.stream) != 0)
+        throw std::runtime_error("native qwen4exp MTP token upload failed");
+    std::uint64_t index = runtime.embeddings_host_resident ? runtime.embedding_row_index : token_rows;
+    void* embedding_args[] = {&matrix, &index, &embeddings, &count, &hidden};
+    qwen4exp_mtp_launch(
+        runtime, qwen_embedding_kernel(qwen_device_type(runtime, runtime.token_embeddings), true),
+        (hidden + 255) / 256, count, 256, embedding_args);
+    qwen_replay_round_graph(runtime, kRoundAppendRows + static_cast<std::uint32_t>(count), [&] {
+        qwen4exp_mtp_pair_streams(runtime, embeddings, hidden_rows, pairs_q8, pairs_scales,
+                                  streams, count, epsilon);
+        std::uint64_t q8 = pairs_q8, q8_scales = pairs_scales;
+        std::uint64_t norm = runtime.device_tensors[layer.static_tensors[0]];
+        int wide_stride = wide / 32 * 2;
+        void* norm_args[] = {&streams, &norm, &normed, &q8, &q8_scales, &hc, &hidden, &epsilon,
+                             &wide_stride};
+        qwen4exp_mtp_launch(runtime, "qwen4_group_rms_q8_rows", hc, count, 256, norm_args);
+        std::uint64_t down = runtime.device_tensors[layer.hc_attn_down];
+        std::uint64_t up = runtime.device_tensors[layer.hc_attn_up];
+        std::uint64_t inject = 0, gates = 0;
+        void* down_args[] = {&q8, &q8_scales, &down, &inject, &low, &gates, &low_rank, &hc, &wide,
+                             &count, &wide_stride};
+        qwen4exp_mtp_launch(runtime, "qwen4_hc_down_inject_q8_rows", (low_rank + 1) / 2, 1, 256,
+                            down_args);
+        float divisor = static_cast<float>(hc);
+        void* up_args[] = {&low, &up, &normed, &block_input, &hc, &hidden, &low_rank, &divisor,
+                           &count};
+        qwen4exp_mtp_launch(runtime, "qwen4_hc_up_mix_q8_rows", (hidden + 7) / 8, 1, 256, up_args,
+                            static_cast<std::uint32_t>(count * low_rank * sizeof(float)));
+        int narrow_stride = hidden / 32 * 2;
+        void* quant_args[] = {&block_input, &q8, &q8_scales, &hidden, &narrow_stride};
+        qwen4exp_mtp_launch(runtime, "quantize_q8_blocks_rows", (hidden + 255) / 256, count, 256,
+                            quant_args);
+        qwen4exp_mtp_project_q8(runtime, layer.static_tensors[2], q8, q8_scales, keys, hidden,
+                                kv_size, count);
+        qwen4exp_mtp_project_q8(runtime, layer.static_tensors[3], q8, q8_scales, values, hidden,
+                                kv_size, count);
+    });
+    int rotary = std::min(static_cast<int>(
+        config.rotary_dimension ? config.rotary_dimension : head_dim), head_dim);
+    float theta = config.rope_freq_base ? config.rope_freq_base : 1000000.0f;
+    std::uint64_t key_rows = keys, value_rows = values, turned = rotated;
+    std::uint64_t key_norm = runtime.device_tensors[layer.static_tensors[6]];
+    auto rope = qwen_rope_args(runtime, runtime.image_spans, runtime.mtp_cache_tokens);
+    void* key_args[] = {&key_rows, &key_norm, &turned, &kv_heads, &head_dim, &rotary, &rope.t,
+                        &theta, &epsilon, QWEN_MROPE_TAIL(rope), &kv_size, &kv_size};
+    qwen4exp_mtp_launch(runtime, "qwen_attention_key_mrope_rows", kv_heads, count, 256, key_args);
+    std::uint64_t cache_keys = runtime.state + layer.state_first;
+    std::uint64_t cache_values = runtime.state + layer.state_second;
+    int position = static_cast<int>(runtime.mtp_cache_tokens);
+    int capacity = static_cast<int>(runtime.options.context_limit);
+    void* key_store_args[] = {&turned, &cache_keys, &kv_heads, &head_dim, &position, &capacity,
+                              &kv_size};
+    qwen4exp_mtp_launch(
+        runtime, (std::string(kv_store_kernel(runtime.options.cache_type_k, true)) + "_rows").c_str(),
+        kv_heads, count, 256, key_store_args);
+    void* value_store_args[] = {&value_rows, &cache_values, &kv_heads, &head_dim, &position,
+                                &capacity, &kv_size};
+    qwen4exp_mtp_launch(
+        runtime, (std::string(kv_store_kernel(runtime.options.cache_type_v, false)) + "_rows").c_str(),
+        kv_heads, count, 256, value_store_args);
+    runtime.mtp_cache_tokens += static_cast<std::uint64_t>(count);
+    return true;
 }
 
 void qwen_mtp_append_pair(
@@ -27884,6 +28056,37 @@ std::uint32_t qwen4exp_mtp_draft(
             throw std::runtime_error(
                 std::string("native qwen4exp MTP CUDA kernel failed: ") + name);
     };
+    // The verify pass's Q8 chain on the block's own steps: each input is
+    // rounded once for all of its projections, and a boundary's norm writes
+    // the Q8 copy the mixer reads.
+    const bool fused_steps =
+        qwen4exp_mtp_takes_q8(runtime, runtime.mtp_special_tensors[0], 2 * hidden_size) &&
+        qwen4exp_mtp_takes_q8(runtime, layer.static_tensors[1], hidden_size) &&
+        qwen4exp_mtp_takes_q8(runtime, layer.static_tensors[2], hidden_size) &&
+        qwen4exp_mtp_takes_q8(runtime, layer.static_tensors[3], hidden_size) &&
+        qwen4exp_mtp_takes_q8(runtime, layer.static_tensors[4], heads * head_dim) &&
+        qwen4exp_mtp_takes_q8(runtime, layer.static_tensors[9], hidden_size) &&
+        qwen4exp_mtp_takes_q8(runtime, layer.static_tensors[10], hidden_size) &&
+        device_align(heads * head_dim) + heads * head_dim / 8 <=
+            2ULL * hc_wide_size * sizeof(float);
+    // The fused input fusion writes no float pairs, so their room is scratch.
+    std::uint64_t spare = pairs;
+    auto quantize = [&](std::uint64_t input, std::uint64_t q8, std::uint64_t scales, int width) {
+        int stride = width / 32 * 2;
+        void* args[] = {&input, &q8, &scales, &width, &stride};
+        launch("quantize_q8_blocks_rows", (width + 255) / 256, 1, args);
+    };
+    // Set while hc_normed and pairs_q8 hold the next boundary's norm.
+    bool prenormed = false;
+    auto norm_streams = [&](std::uint64_t block, std::uint64_t weights) {
+        std::uint64_t streams = hc_streams, gates = hc_gates, normed = hc_normed, q8 = pairs_q8,
+                      scales = pairs_q8_scales;
+        void* args[] = {&streams, &block, &gates, &weights, &normed, &q8, &scales,
+                        const_cast<int*>(&hc_count), const_cast<int*>(&hidden_size),
+                        const_cast<float*>(&epsilon)};
+        launch("qwen4_hc_inject_rms_q8", hc_count, 1, args);
+        prenormed = true;
+    };
     auto dense_index = [&](std::size_t index, std::uint64_t input, std::uint64_t output,
                            int input_size, int output_size) {
         qwen_mtp_dense_projection(runtime, index, input, output, input_size, output_size);
@@ -27907,12 +28110,14 @@ std::uint32_t qwen4exp_mtp_draft(
     // gates in hc_gates. `inject_index` == max is the inject-less collapse form.
     auto hc_pre = [&](std::uint64_t norm_weights, std::uint64_t down_index,
                       std::uint64_t up_index, std::uint64_t inject_index) {
+        if (fused_steps && !prenormed) norm_streams(0, norm_weights);
         void* norm_args[] = {const_cast<std::uint64_t*>(&hc_streams), &norm_weights,
                              const_cast<std::uint64_t*>(&hc_normed),
                              const_cast<int*>(&hidden_size), const_cast<float*>(&epsilon)};
-        launch("qwen4_group_rms", hc_count, 1, norm_args);
+        if (!prenormed) launch("qwen4_group_rms", hc_count, 1, norm_args);
         if (qwen4exp_mtp_boundary(runtime, down_index, up_index, inject_index, hc_normed, hc_low,
-                                  hc_gates, normalized, pairs_q8, pairs_q8_scales))
+                                  hc_gates, normalized, pairs_q8, pairs_q8_scales,
+                                  std::exchange(prenormed, false)))
             return;
         dense_index(down_index, hc_normed, hc_low, hc_wide_size, hc_low_rank);
         float divisor = static_cast<float>(hc_count);
@@ -27930,7 +28135,11 @@ std::uint32_t qwen4exp_mtp_draft(
         launch("qwen4_hc_mix",
                (static_cast<std::uint32_t>(hidden_size) + 255) / 256, 1, mix_args);
     };
-    auto hc_post = [&](std::uint64_t output) {
+    auto hc_post = [&](std::uint64_t output, std::uint64_t next_norm) {
+        if (fused_steps) {
+            norm_streams(output, next_norm);
+            return;
+        }
         void* inject_args[] = {const_cast<std::uint64_t*>(&hc_streams), &output,
                                const_cast<std::uint64_t*>(&hc_gates),
                                const_cast<int*>(&hc_count), const_cast<int*>(&hidden_size)};
@@ -27948,6 +28157,19 @@ std::uint32_t qwen4exp_mtp_draft(
     launch(qwen_embedding_kernel(qwen_device_type(runtime, runtime.token_embeddings), false),
            (hidden_size + 255) / 256, 1, embedding_args);
     auto project = [&] {
+        if (fused_steps) {
+            qwen4exp_mtp_pair_streams(runtime, embedding, input_hidden, pairs_q8, pairs_q8_scales,
+                                      hc_streams, 1, epsilon);
+            hc_pre(tensor(0), layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject);
+            quantize(normalized, draft_q8, draft_q8_scales, hidden_size);
+            qwen4exp_mtp_project_q8(runtime, layer.static_tensors[1], draft_q8, draft_q8_scales,
+                                    first, hidden_size, q_size, 1);
+            qwen4exp_mtp_project_q8(runtime, layer.static_tensors[2], draft_q8, draft_q8_scales,
+                                    second, hidden_size, kv_size, 1);
+            qwen4exp_mtp_project_q8(runtime, layer.static_tensors[3], draft_q8, draft_q8_scales,
+                                    third, hidden_size, kv_size, 1);
+            return;
+        }
         rms_wide(embedding, runtime.device_tensors[runtime.mtp_special_tensors[1]],
                  norm_embedding, hidden_size);
         rms_wide(input_hidden, runtime.device_tensors[runtime.mtp_special_tensors[2]],
@@ -28038,8 +28260,13 @@ std::uint32_t qwen4exp_mtp_draft(
         int elements = heads * head_dim;
         void* gate_args[] = {&attended, &gates, &gated, &elements};
         launch("qwen_attention_gate", (elements + 255) / 256, 1, gate_args);
-        dense(4, gated, block_output, elements, hidden_size);
-        hc_post(block_output);
+        if (fused_steps) {
+            const auto gated_scales = spare + device_align(elements);
+            quantize(gated, spare, gated_scales, elements);
+            qwen4exp_mtp_project_q8(runtime, layer.static_tensors[4], spare, gated_scales,
+                                    block_output, elements, hidden_size, 1);
+        } else dense(4, gated, block_output, elements, hidden_size);
+        hc_post(block_output, tensor(7));
 
         // --- MoE ---------------------------------------------------------------
         hc_pre(tensor(7), layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject);
@@ -28049,8 +28276,16 @@ std::uint32_t qwen4exp_mtp_draft(
             throw std::runtime_error("native qwen4exp MTP routing failed");
         auto shared_expert = [&] {
             auto up_half = first + static_cast<std::uint64_t>(intermediate) * sizeof(float);
-            dense(9, normalized, first, hidden_size, intermediate);
-            dense(10, normalized, up_half, hidden_size, intermediate);
+            if (fused_steps) {
+                quantize(normalized, draft_q8, draft_q8_scales, hidden_size);
+                qwen4exp_mtp_project_q8(runtime, layer.static_tensors[9], draft_q8,
+                                        draft_q8_scales, first, hidden_size, intermediate, 1);
+                qwen4exp_mtp_project_q8(runtime, layer.static_tensors[10], draft_q8,
+                                        draft_q8_scales, up_half, hidden_size, intermediate, 1);
+            } else {
+                dense(9, normalized, first, hidden_size, intermediate);
+                dense(10, normalized, up_half, hidden_size, intermediate);
+            }
             int count = intermediate;
             void* silu_args[] = {const_cast<std::uint64_t*>(&first),
                                  const_cast<std::uint64_t*>(&second), &count};
@@ -28112,7 +28347,9 @@ std::uint32_t qwen4exp_mtp_draft(
                         std::string("native qwen4exp MTP expert kernel failed: ") + name);
             };
             void* input_args[] = {&input, &input_q8, &input_scales, &input_size, &input_stride};
-            run("quantize_q8_blocks_rows", (hidden_size + 255) / 256, 1, 256, input_args);
+            // The shared expert left the same rows there.
+            if (!fused_steps)
+                run("quantize_q8_blocks_rows", (hidden_size + 255) / 256, 1, 256, input_args);
             void* swiglu_args[] = {&gate_table, &up_table, &input_q8, &input_scales,
                                    &activated_rows, &input_size, &expert_size, &count,
                                    &no_counts, &count, &one_row, &input_stride,
@@ -28187,7 +28424,14 @@ std::uint32_t qwen4exp_mtp_draft(
         launch("scaled_add", (hidden_size + 255) / 256, 1, add_args);
     }
     }
-    hc_post(third);
+    static const bool own_head = [] {
+        const char* setting = std::getenv("FLYWEIGHT_MTP_OWN_HEAD");
+        return !setting || setting[0] != '0';
+    }();
+    const bool head_mixer =
+        own_head && layer.mtp_head_norm != std::numeric_limits<std::uint64_t>::max();
+    hc_post(third, runtime.device_tensors[head_mixer ? layer.mtp_head_norm
+                                                     : runtime.output_hc_norm]);
 
     // --- hand-over and head ------------------------------------------------
     // The streams are what the next round reads back, so the whole row goes to
@@ -28203,11 +28447,7 @@ std::uint32_t qwen4exp_mtp_draft(
     // the block's own head mixer when the checkpoint carries one.
     // FLYWEIGHT_MTP_OWN_HEAD=0 collapses with the target's output_hc_* (the
     // llama.cpp reading) for A/B.
-    static const bool own_head = [] {
-        const char* setting = std::getenv("FLYWEIGHT_MTP_OWN_HEAD");
-        return !setting || setting[0] != '0';
-    }();
-    if (own_head && layer.mtp_head_norm != std::numeric_limits<std::uint64_t>::max())
+    if (head_mixer)
         hc_pre(runtime.device_tensors[layer.mtp_head_norm],
                layer.mtp_head_down, layer.mtp_head_up,
                std::numeric_limits<std::uint64_t>::max());
@@ -28250,6 +28490,14 @@ std::uint32_t qwen4exp_mtp_draft(
                                           runtime.stream);
         if (projected != 0)
             throw std::runtime_error("native qwen4exp MTP draft logits projection failed");
+        if (fused_steps) {
+            int blocks = 32;
+            void* block_args[] = {&runtime.mtp_draft_logits, &scored, &spare};
+            launch("qwen_logits_top_blocks", blocks, 1, block_args);
+            void* merge_args[] = {&spare, &blocks, &runtime.mtp_draft_top};
+            qwen4exp_mtp_launch(runtime, "qwen_logits_top_merge", 1, 1, 32, merge_args);
+            return;
+        }
         void* top_args[] = {&runtime.mtp_draft_logits, &scored, &runtime.mtp_draft_top};
         if (flyweight_gpu_launch_named("qwen_logits_top_prob", 1, 1, 1024,
                                        0, runtime.stream, top_args) != 0)
@@ -37460,6 +37708,58 @@ static void qwen_mtp_fold_check(
     }
 }
 
+// FLYWEIGHT_MTP_REFRESH_CHECK=1: append a round's tokens to the draft cache
+// together and one by one and compare the K/V, which must be f32. A wrong
+// refresh fails nothing else: the verify pass guards the text and only
+// acceptance suffers. All of the round's tokens, accepted or not; the commit
+// overwrites them.
+static void qwen4exp_mtp_refresh_check(
+    FlyweightV2QwenRuntime& runtime, const std::uint32_t* tokens, int count,
+    std::uint64_t hidden_rows
+) {
+    const auto& layer = runtime.mtp_layer_plan;
+    const auto wide = static_cast<std::uint64_t>(runtime.model->config.hyper_connection_count) *
+        runtime.model->config.hidden_size;
+    const auto kv_heads = static_cast<std::uint64_t>(runtime.model->config.attention_kv_heads);
+    const auto head_dim =
+        runtime.model->tensors[layer.static_tensors[2]].shape[1] / kv_heads;
+    const auto base = runtime.mtp_cache_tokens;
+    const auto span = static_cast<std::uint64_t>(count) * head_dim;
+    if (runtime.options.cache_type_k != 0 || runtime.options.cache_type_v != 0)
+        throw std::runtime_error("the MTP refresh check needs an f32 KV cache");
+    auto capture = [&] {
+        std::vector<float> stored(2 * kv_heads * span);
+        for (std::uint64_t part = 0; part < 2 * kv_heads; ++part) {
+            const auto cache = runtime.state +
+                (part < kv_heads ? layer.state_first : layer.state_second);
+            const auto first = (part % kv_heads * runtime.options.context_limit + base) * head_dim;
+            if (flyweight_gpu_download(stored.data() + part * span, cache + first * sizeof(float),
+                                       span * sizeof(float), runtime.stream) != 0)
+                throw std::runtime_error("native MTP refresh check download failed");
+        }
+        if (flyweight_gpu_stream_sync(runtime.stream) != 0)
+            throw std::runtime_error("native MTP refresh check download failed");
+        runtime.mtp_cache_tokens = base;
+        return stored;
+    };
+    if (!qwen4exp_mtp_append_rows(runtime, tokens, count, hidden_rows)) return;
+    const auto together = capture();
+    for (int row = 0; row < count; ++row)
+        qwen_mtp_append_pair(runtime, tokens[row], hidden_rows + row * wide * sizeof(float));
+    const auto single = capture();
+    float largest = 0.0f, difference = 0.0f;
+    bool finite = true;
+    for (std::size_t i = 0; i < single.size(); ++i) {
+        finite = finite && std::isfinite(single[i]) && std::isfinite(together[i]);
+        largest = std::max(largest, std::fabs(single[i]));
+        difference = std::max(difference, std::fabs(single[i] - together[i]));
+    }
+    std::fprintf(stderr, "[mtp] refresh check: %d tokens, %.2e of %.2e\n", count, difference,
+                 largest);
+    if (!finite || difference > 0.02f * largest)
+        throw std::runtime_error("the batched MTP refresh does not match the single one");
+}
+
 static void qwen_mtp_commit_true_cache(
     FlyweightV2QwenRuntime& runtime, std::uint64_t base_cache_tokens,
     const std::uint32_t* inputs, std::uint32_t count,
@@ -37474,7 +37774,10 @@ static void qwen_mtp_commit_true_cache(
         ? static_cast<int>(runtime.model->config.hyper_connection_count
                            * runtime.model->config.hidden_size)
         : static_cast<int>(runtime.model->config.hidden_size);
-    const int hidden_elements = static_cast<int>(count) * hidden;
+    static const bool check = std::getenv("FLYWEIGHT_MTP_REFRESH_CHECK") != nullptr;
+    const int check_rows = check && runtime.qwen4exp && runtime.mtp_fold_valid
+        ? static_cast<int>(runtime.mtp_fold_rows) : 0;
+    const int hidden_elements = std::max(static_cast<int>(count), check_rows) * hidden;
     const auto stable_hidden =
         runtime.state + runtime.mtp_verified_hidden_offset;
     void* batch_copy_args[] = {
@@ -37491,14 +37794,18 @@ static void qwen_mtp_commit_true_cache(
     // entry already has exactly the semantics of qwen_mtp_append_pair.  Only
     // later recursive steps used draft hidden states and need rebuilding.
     runtime.mtp_cache_tokens = base_cache_tokens + 1;
+    if (check_rows > 1)
+        qwen4exp_mtp_refresh_check(runtime, inputs + 1, check_rows - 1, stable_hidden);
     const auto initial_hidden =
         runtime.state + runtime.mtp_target_hidden_offset;
-    // The batch2 shortcut is the qwen-shaped fusion; qwen4exp takes the plain
-    // per-pair path instead (correct, one extra launch set at count==3).
+    // The batch2 shortcut is the qwen-shaped fusion; qwen4exp has its own, for
+    // any count, and the per-pair path where that does not fit.
     if(count==3&&!runtime.qwen4exp){
         qwen_mtp_append_pair_batch2(
             runtime,inputs+1,stable_hidden,
             stable_hidden+static_cast<std::uint64_t>(hidden)*sizeof(float));
+    }else if(runtime.qwen4exp&&count>1&&
+             qwen4exp_mtp_append_rows(runtime,inputs+1,static_cast<int>(count)-1,stable_hidden)){
     }else for (std::uint32_t index = 1; index < count; ++index) {
         const auto preceding_hidden = stable_hidden +
             static_cast<std::uint64_t>(index - 1)*hidden*sizeof(float);
@@ -37654,10 +37961,6 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
     uint32_t draft_input=next_token;
     std::uint64_t draft_hidden=runtime.state+runtime.mtp_target_hidden_offset;
     const auto draft_started=std::chrono::steady_clock::now();
-    // The state a rejection goes back to. Nothing below touches it before the
-    // verify pass, so the copies go out first: the GPU makes them while the
-    // host is still enqueueing the first draft.
-    qwen_replay_round_graph(runtime,kRoundSnapshot,[&]{qwen_snapshot_delta_state(runtime,false);});
     if(preset_drafts){
         for(uint32_t index=0;index<wanted;++index)drafts[index]=preset_drafts[index];
         runtime.mtp_draft_tokens+=wanted;
@@ -37700,6 +38003,12 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
         qwen4exp_mtp_note_tokens(runtime,out,1);
         return 1;
     }
+    // The state a rejection goes back to. Drafting does not touch it, so the
+    // copies wait for the last draft: the GPU makes them while the host
+    // prepares the verify pass, and a round without a draft needs none.
+    qwen_replay_round_graph(runtime,kRoundSnapshot,[&]{qwen_snapshot_delta_state(runtime,false);});
+    // WDDM holds launches until something submits them.
+    if(flyweight_gpu_wddm())(void)flyweight_gpu_stream_query(runtime.stream);
     rows=wanted+1;
     std::array<uint32_t,9>inputs{},verified{};
     inputs[0]=next_token;

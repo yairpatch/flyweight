@@ -356,6 +356,81 @@ class Q80DenseGemmTests(Q8KernelHarness, unittest.TestCase):
                 self._run("q80_q8_skinny", columns, outputs, tokens, seed)
 
 
+class DraftStepTests(Q8KernelHarness, unittest.TestCase):
+    """The fused steps of a Qwen4 draft against what they compute."""
+
+    def _put(self, data: np.ndarray) -> int:
+        pointer = self._alloc(data.nbytes)
+        self.assertEqual(self._lib.flyweight_gpu_upload_sync(
+            pointer, data.ctypes.data_as(ctypes.c_void_p), data.nbytes), 0)
+        self.addCleanup(self._lib.flyweight_gpu_free, pointer)
+        return pointer
+
+    def test_pairs_are_the_normed_halves_quantized(self) -> None:
+        hc, epsilon = 4, 1e-6
+        for hidden in (256, 2048):
+            for tokens in (1, 3, 8):
+                with self.subTest(hidden=hidden, tokens=tokens):
+                    rng = np.random.default_rng(hidden + tokens)
+                    embedding = rng.normal(size=(tokens, hidden)).astype(np.float32)
+                    streams = rng.normal(size=(tokens, hc, hidden)).astype(np.float32) * 3
+                    embedding[:, 32:64] = 0  # an empty block keeps a scale of 1
+                    norm_e = rng.uniform(0.5, 2, hidden).astype(np.float32)
+                    norm_h = rng.uniform(0.5, 2, (hc, hidden)).astype(np.float32)
+                    stride = 2 * hidden // 32 * 2
+                    q8 = self._put(np.full((tokens, hc, 2 * hidden), -128, np.int8))
+                    # Two halves a block, the second left alone.
+                    scales = self._put(np.full((tokens, hc, stride), np.nan, np.float16))
+                    self._launch("qwen4_mtp_pair_rows_q8", tokens, 1024, [
+                        ctypes.c_uint64(self._put(embedding)), ctypes.c_uint64(self._put(streams)),
+                        ctypes.c_uint64(self._put(norm_e)), ctypes.c_uint64(self._put(norm_h)),
+                        ctypes.c_uint64(q8), ctypes.c_uint64(scales), ctypes.c_int32(hc),
+                        ctypes.c_int32(hidden), ctypes.c_float(epsilon), ctypes.c_int32(stride)])
+                    left = embedding / np.sqrt(
+                        (embedding.astype(np.float64) ** 2).mean(1, keepdims=True) + epsilon) * norm_e
+                    # One rms over a token's whole stream row, not one a stream.
+                    right = streams / np.sqrt(
+                        (streams.astype(np.float64) ** 2).mean((1, 2), keepdims=True) + epsilon) * norm_h
+                    pairs = np.concatenate(
+                        [np.repeat(left[:, None], hc, 1), right], 2).reshape(tokens, hc, -1, 32)
+                    count = tokens * hc * 2 * hidden
+                    got = self._download(q8, count // 4).view(np.int8).reshape(pairs.shape)
+                    halves = self._download(scales, tokens * hc * stride // 2).view(
+                        np.float16).reshape(tokens, hc, stride)[:, :, :stride // 2]
+                    self.assertTrue(np.isfinite(halves).all())
+                    largest = np.abs(pairs).max(3)
+                    np.testing.assert_allclose(
+                        halves, np.where(largest > 0, largest / 127, 1), rtol=2e-3)
+                    # Half a step, and the half-precision scale's own rounding.
+                    error = np.abs(got * halves[..., None].astype(np.float64) - pairs)
+                    self.assertLess((error / (largest[..., None] / 127 + 1e-9)).max(), 0.6)
+
+    def test_two_launches_find_the_top_and_its_probability(self) -> None:
+        rng = np.random.default_rng(5)
+        cases = {f"random {n}": rng.normal(size=n).astype(np.float32) * 4
+                 for n in (96, 1000, 65536, 262144)}
+        cases["a tie"] = np.zeros(65536, np.float32)
+        cases["a tie"][[40000, 700, 65535]] = 9
+        cases["the last"] = np.arange(5000, dtype=np.float32) / 100
+        cases["all below zero"] = -100 - rng.random(3000).astype(np.float32)
+        cases["with NaN"] = rng.normal(size=4096).astype(np.float32)
+        cases["with NaN"][::7] = np.nan
+        for name, logits in cases.items():
+            with self.subTest(name):
+                parts = self._put(np.full(96, 0xffffffff, np.uint32))
+                out = self._put(np.full(2, 0xffffffff, np.uint32))
+                self._launch("qwen_logits_top_blocks", 32, 256, [
+                    ctypes.c_uint64(self._put(logits)), ctypes.c_int32(logits.size),
+                    ctypes.c_uint64(parts)])
+                self._launch("qwen_logits_top_merge", 1, 32, [
+                    ctypes.c_uint64(parts), ctypes.c_int32(32), ctypes.c_uint64(out)])
+                got = self._download(out, 2)
+                known = logits[~np.isnan(logits)].astype(np.float64)
+                self.assertEqual(int(got.view(np.uint32)[0]), int(np.nanargmax(logits)))
+                self.assertAlmostEqual(
+                    float(got[1]), 1 / np.exp(known - known.max()).sum(), delta=1e-5)
+
+
 @unittest.skipUnless(_cuda_available(), "CUDA is unavailable")
 class BackendSwitchTests(unittest.TestCase):
     def test_gpu_kernels_do_not_outlive_a_switch_to_the_cpu(self) -> None:
