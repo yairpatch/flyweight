@@ -1682,6 +1682,153 @@ void qwen_logits_top_prob(
     }
 }
 
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// qwen_logits_top_prob in two launches. One block's threads each walk the row
+// in steps a memory latency apart (33 us over 65,536 logits on an RTX 5070 Ti
+// Laptop); here every block takes a slice and leaves its maximum, that
+// maximum's index and the slice's sum of exp(v - maximum) in `parts`, and
+// qwen_logits_top_merge folds them. Same winner; the sum's order differs.
+extern "C" __global__
+void qwen_logits_top_blocks(
+    const float* logits, const int count, unsigned int* parts
+) {
+    const int span = (count + (int)gridDim.x - 1) / (int)gridDim.x;
+    const int first = (int)blockIdx.x * span;
+    const int last = min(count, first + span);
+    float best = -3.402823466e+38F;
+    int best_index = 0x7fffffff;
+    for (int i = first + (int)threadIdx.x; i < last; i += blockDim.x) {
+        const float v = logits[i];
+        if (v > best) { best = v; best_index = i; }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_down_sync(0xffffffff, best, offset);
+        const int other_index = __shfl_down_sync(0xffffffff, best_index, offset);
+        if (other > best || (other == best && other_index < best_index)) {
+            best = other; best_index = other_index;
+        }
+    }
+    __shared__ float warp_best[8];
+    __shared__ int warp_index[8];
+    if ((threadIdx.x & 31) == 0) {
+        warp_best[threadIdx.x >> 5] = best;
+        warp_index[threadIdx.x >> 5] = best_index;
+    }
+    __syncthreads();
+    best = warp_best[0];
+    best_index = warp_index[0];
+    for (int w = 1; w < (int)(blockDim.x >> 5); ++w) {
+        if (warp_best[w] > best ||
+            (warp_best[w] == best && warp_index[w] < best_index)) {
+            best = warp_best[w]; best_index = warp_index[w];
+        }
+    }
+    float sum = 0.0f;
+    for (int i = first + (int)threadIdx.x; i < last; i += blockDim.x) {
+        const float v = logits[i];
+        if (v == v) sum += __expf(v - best);
+    }
+    sum = block_reduce_sum(sum);
+    if (threadIdx.x == 0) {
+        unsigned int* part = parts + 3 * blockIdx.x;
+        part[0] = __float_as_uint(best);
+        part[1] = (unsigned int)best_index;
+        part[2] = __float_as_uint(sum);
+    }
+}
+
+// One warp, a lane per block of qwen_logits_top_blocks (32 at most).
+extern "C" __global__
+void qwen_logits_top_merge(
+    const unsigned int* parts, const int count, unsigned int* out
+) {
+    const int lane = threadIdx.x;
+    const bool used = lane < count;
+    const float own = used ? __uint_as_float(parts[3 * lane]) : -3.402823466e+38F;
+    float best = own;
+    int best_index = used ? (int)parts[3 * lane + 1] : 0x7fffffff;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_xor_sync(0xffffffff, best, offset);
+        const int other_index = __shfl_xor_sync(0xffffffff, best_index, offset);
+        if (other > best || (other == best && other_index < best_index)) {
+            best = other; best_index = other_index;
+        }
+    }
+    float sum = used ? __uint_as_float(parts[3 * lane + 2]) * __expf(own - best) : 0.0f;
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_xor_sync(0xffffffff, sum, offset);
+    if (lane == 0) {
+        out[0] = (unsigned int)(best_index == 0x7fffffff ? 0 : best_index);
+        out[1] = __float_as_uint(sum > 0.0f ? 1.0f / sum : 0.0f);
+    }
+}
+
+// The draft block's projection input, one block a token: the rms norm of the
+// token's embedding and of its whole stream row, paired per stream (embedding
+// first) and written as the Q8 rows the projection reads, in the layout of
+// quantize_q8_blocks_rows. Replaces rms_norm twice, qwen_concat_pair per
+// stream and the quantization, whose single 256-thread block took 26 us over
+// the 8,192-wide row. hidden_size and blockDim are multiples of 32.
+extern "C" __global__
+void qwen4_mtp_pair_rows_q8(
+    const float* embedding, const float* streams,
+    const float* embedding_norm, const float* stream_norm,
+    signed char* q8, __half* scales,
+    const int hc, const int hidden_size, const float epsilon,
+    const int scale_stride
+) {
+    const long long row = blockIdx.x;
+    const int wide = hc * hidden_size;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const float* e = embedding + row * hidden_size;
+    const float* h = streams + row * wide;
+    float totals[2] = {0.0f, 0.0f};
+    for (int i = threadIdx.x; i < hidden_size; i += blockDim.x) totals[0] += e[i] * e[i];
+    for (int i = threadIdx.x; i < wide; i += blockDim.x) totals[1] += h[i] * h[i];
+    __shared__ float partial[2][32];
+    __shared__ float inverse[2];
+    for (int k = 0; k < 2; ++k) {
+        for (int offset = 16; offset > 0; offset >>= 1)
+            totals[k] += __shfl_down_sync(0xffffffff, totals[k], offset);
+        if (lane == 0) partial[k][warp] = totals[k];
+    }
+    __syncthreads();
+    if (warp == 0) {
+        for (int k = 0; k < 2; ++k) {
+            float total = lane < (int)(blockDim.x >> 5) ? partial[k][lane] : 0.0f;
+            for (int offset = 16; offset > 0; offset >>= 1)
+                total += __shfl_down_sync(0xffffffff, total, offset);
+            if (lane == 0)
+                inverse[k] = rsqrtf(total / (float)(k ? wide : hidden_size) + epsilon);
+        }
+    }
+    __syncthreads();
+    signed char* out = q8 + row * 2 * wide;
+    __half* out_scales = scales + row * hc * scale_stride;
+    for (int i = threadIdx.x; i < hidden_size + wide; i += blockDim.x) {
+        const bool leading = i < hidden_size;
+        const int at = leading ? i : i - hidden_size;
+        const float value = leading ? e[at] * inverse[0] * embedding_norm[at]
+                                    : h[at] * inverse[1] * stream_norm[at];
+        float maximum = fabsf(value);
+        for (int offset = 16; offset > 0; offset >>= 1)
+            maximum = fmaxf(maximum, __shfl_down_sync(0xffffffff, maximum, offset));
+        maximum = __shfl_sync(0xffffffff, maximum, 0);
+        const float scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+        const signed char quantized =
+            (signed char)max(-127, min(127, __float2int_rn(value / scale)));
+        const int first = leading ? 0 : at / hidden_size;
+        const int last = leading ? hc : first + 1;
+        const int column = leading ? at : hidden_size + at - first * hidden_size;
+        for (int s = first; s < last; ++s) {
+            out[(long long)s * 2 * hidden_size + column] = quantized;
+            if (lane == 0) out_scales[(long long)s * scale_stride + column / 32] = __float2half(scale);
+        }
+    }
+}
+
 // Expert grouping for the prefill GEMM path: pack the rows routed to one
 // expert into a contiguous tile so the batched matmul kernels see an
 // ordinary matrix, and fold the result back weighted per route. Rows within

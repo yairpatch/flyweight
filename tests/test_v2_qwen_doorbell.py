@@ -266,14 +266,16 @@ class DoorbellNvfp4ScaledTests(_DoorbellCases, unittest.TestCase):
 @unittest.skipUnless(_gpu_present(), "needs a GPU")
 class DoorbellReleaseShapeTests(_DoorbellCases, unittest.TestCase):
     # Qwen4-35B-A3B's attention (256-dim heads, eight to a KV head, over a
-    # q8_0 cache) and its Q8_0 mixers: the shapes the verify pass has its own
-    # rows kernels for. The run crosses two 64-token tiles, so some passes
+    # q8_0 cache) and its Q8_0 mixers and projections: the shapes the verify
+    # pass has its own rows kernels for, and the draft block its fused steps. The run crosses two 64-token tiles, so some passes
     # have a row whose last tile is empty.
     expert_type = GGML_NVFP4
     spec = dict(SPEC, heads=16, kv_heads=2, head_dim=256, hc_low_rank=256)
     mixers = {f"hc_{kind}_{role}.weight": GGML_Q8_0
               for kind in ("attn", "ffn") for role in ("down", "up", "inject")}
-    mixers["nextn.eh_proj.weight"] = GGML_Q8_0
+    mixers.update({name: GGML_Q8_0 for name in (
+        "nextn.eh_proj.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
+        "attn_output.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight")})
     options = dict(context_limit=4096, cache_type_k="q8_0", cache_type_v="q8_0")
     extra_mib = 194
 
@@ -284,6 +286,16 @@ class DoorbellReleaseShapeTests(_DoorbellCases, unittest.TestCase):
                     self._run(True, 90, 16, self.draft_path, drafts=drafts),
                     self._run(True, 90, 16, self.draft_path, drafts=drafts,
                               FLYWEIGHT_VERIFY_ATTENTION_ROWS="0"))
+
+    def test_the_batched_refresh_stores_what_single_ones_do(self) -> None:
+        # The native check appends every round's tokens both ways and throws
+        # where the K/V differ by more than the int8 activations can.
+        self.options = dict(self.options, cache_type_k="f32", cache_type_v="f32")
+        for drafts in (1, 3, 7):
+            with self.subTest(drafts=drafts):
+                self._run(True, 90, 16, self.draft_path, drafts=drafts,
+                          FLYWEIGHT_MTP_REFRESH_CHECK="1")
+                self.assertIn(f"refresh check: {drafts} tokens", self.trace)
 
     def test_the_fused_draft_block_guesses_like_the_float_chain(self) -> None:
         # Every expert is resident, so a guess moves no expert and the reply

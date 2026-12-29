@@ -2064,6 +2064,7 @@ extern "C" int flyweight_gpu_compile(
              "qwen4_hc_mix", "qwen4_hc_inject", "qwen4_hc_inject_rms_q8", "route_topk_publish", "qwen_flag_wait_add", "qwen_doorbell_wait_add", "qwen4_ple_gate",
              "qwen4_ple_gv", "qwen4_ple_conv_step", "qwen4_ple_add",
              "qwen4_hc_init_rows", "qwen4_mtp_concat_rows",
+             "qwen4_mtp_pair_rows_q8", "qwen_logits_top_blocks", "qwen_logits_top_merge",
              "qwen4_hc_inject_rms_q8_rows", "qwen4_hc_down_inject_q8_rows",
              "qwen4_hc_up_mix_q8_rows",
              "qwen4_group_rms_rows", "qwen4_group_rms_q8_rows",
