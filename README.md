@@ -676,6 +676,7 @@ holding both what the client sent and what the model saw.
 | `FLYWEIGHT_MTP_MIN_CHANCE` | how likely a whole chain of Qwen4 or Flash-Next drafts must be, above (default 0.35) |
 | `FLYWEIGHT_MTP_MIN_P` | instead, end a chain at the first draft whose own probability is below this; `0` drafts every round in full |
 | `FLYWEIGHT_SHARED_EXPERTS=0` | when checking drafts, read an expert again for every word that uses it. Replies do not change |
+| `FLYWEIGHT_VERIFY_FUSED=0` | when checking Qwen4 drafts, launch the sparse-attention layers and the shared expert step by step, as before 0.57.3, instead of as one recorded sequence with fused steps. `1` keeps only the attention part, `2` only the small steps. The attention part rounds differently, so replies can too |
 | `FLYWEIGHT_FEW_ROWS=0` | when checking drafts, multiply the dense Q8_0 projections and the routers on the kernels used before 0.57.1, whose time grows with every word checked. Rounding differs, so replies can too |
 | `FLYWEIGHT_MTP_DRAFT_VOCAB` | how many of the first vocabulary tokens a Qwen4 or Flash-Next draft scores (default 65536; `0` scores all). Replies do not change, only how many drafts are accepted, and text mostly outside the list, such as Hebrew or Chinese, goes back to the whole vocabulary by itself |
 | `FLYWEIGHT_MTP_FUSED=0` | run a Qwen4 draft block on the separate kernels it used before 0.56.6 |

@@ -568,6 +568,10 @@ struct QwenLayerPlan {
     std::vector<std::uint8_t> verify_attempted;
     // An attention layer's projections, ahead of its position-dependent part.
     std::vector<std::uint64_t> verify_head_graphs;
+    // A sparse-attention layer from its norm to its last routed expert, for
+    // the passes whose rows select (qsa_verify_prepare).
+    std::vector<std::uint64_t> verify_whole_graphs;
+    std::vector<std::uint8_t> verify_whole_attempted;
     std::vector<std::uint8_t> verify_head_attempted;
     // The dense SwiGLU block, same treatment. Nothing in it depends on the
     // position or the token -- only fixed weights, fixed workspace slots and
@@ -3074,6 +3078,9 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
         layer.verify_attempted.clear();
         for (auto& graph : layer.verify_head_graphs) flyweight_gpu_graph_destroy(graph);
         layer.verify_head_graphs.clear();
+        for (auto& graph : layer.verify_whole_graphs) flyweight_gpu_graph_destroy(graph);
+        layer.verify_whole_graphs.clear();
+        layer.verify_whole_attempted.clear();
         layer.verify_head_attempted.clear();
         flyweight_gpu_graph_destroy(layer.dense_ffn_graph);
         layer.dense_ffn_graph = 0;
@@ -29497,12 +29504,13 @@ extern "C++" {
 // pass's hits by expert (nvfp4_q8_shared_swiglu).
 struct QwenDoorbellHits {
     std::uint64_t gate_ptrs, up_ptrs, down_ptrs, weights, count, gate_scales, up_scales,
-        seq, group_start, group_entry, group_count;
+        seq, group_start, group_entry, group_count, position, arrivals;
     explicit QwenDoorbellHits(std::uint64_t base)
         : gate_ptrs(base), up_ptrs(base + 512), down_ptrs(base + 1024),
           weights(base + 1536), count(base + 1792), gate_scales(base + 2048),
           up_scales(base + 2304), seq(base + 2560), group_start(base + 2816),
-          group_entry(base + 3328), group_count(base + 3584) {}
+          group_entry(base + 3328), group_count(base + 3584),
+          position(base + 2624), arrivals(base + 2688) {}
 };
 
 static bool qwen_doorbell_rows(
@@ -29522,7 +29530,8 @@ static void qwen_doorbell_publish_layer(
     FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
     std::uint32_t layer_number, int top_k, int hidden, int intermediate, int experts,
     std::uint64_t selected_device, std::uint64_t route_weights,
-    std::uint64_t normalized, Launch& launch, int rows = 1);
+    std::uint64_t normalized, Launch& launch, int rows = 1,
+    std::uint64_t router_logits = 0);
 }
 #include "v2_mtp_verifier.inc"
 #include "v2_raon_prefill.inc"
@@ -32066,7 +32075,8 @@ static void qwen_doorbell_begin_token(
     }
     if (bell.hidden != hidden)
         throw std::runtime_error("native doorbell: hidden size changed");
-    if (!bell.hits && flyweight_gpu_alloc(4096, &bell.hits) != 0)
+    if (!bell.hits && (flyweight_gpu_alloc(4096, &bell.hits) != 0 ||
+                       flyweight_gpu_memset(bell.hits, 0, 4096, runtime.stream) != 0))
         throw std::runtime_error("native doorbell: hit table allocation failed");
     if (!bell.role_scales && bell.role_scales_host.empty()) {
         // Built once: the scales are weights. Left empty (and the kernels
@@ -32219,6 +32229,9 @@ static void qwen_doorbell_begin_token(
             layer.verify_attempted.clear();
             for (auto& graph : layer.verify_head_graphs) flyweight_gpu_graph_destroy(graph);
             layer.verify_head_graphs.clear();
+            for (auto& graph : layer.verify_whole_graphs) flyweight_gpu_graph_destroy(graph);
+            layer.verify_whole_graphs.clear();
+            layer.verify_whole_attempted.clear();
             layer.verify_head_attempted.clear();
         }
     }
@@ -32263,7 +32276,7 @@ static void qwen_doorbell_publish_layer(
     FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
     std::uint32_t layer_number, int top_k, int hidden, int intermediate, int experts,
     std::uint64_t selected_device, std::uint64_t route_weights,
-    std::uint64_t normalized, Launch& launch, int rows) {
+    std::uint64_t normalized, Launch& launch, int rows, std::uint64_t router_logits) {
     auto& bell = runtime.doorbell;
     const auto& gate_tensor = runtime.model->tensors[layer.expert_tensors[0]];
     const auto& up_tensor = runtime.model->tensors[layer.expert_tensors[1]];
@@ -32289,6 +32302,15 @@ static void qwen_doorbell_publish_layer(
         &hits.weights, &hits.count, &host_ids, &host_weights, &host_slots, &host_input,
         &host_seq, &hits.seq, &top_k, &hidden, &experts, &role_scales, &hits.gate_scales,
         &hits.up_scales, &rows, &group_start, &hits.group_entry, &hits.group_count};
+    if (router_logits) {
+        // The routes are still to be picked: both in one launch.
+        std::array<void*, std::size(publish_args) + 2> route_args{};
+        route_args[0] = &router_logits;
+        route_args[1] = &hits.arrivals;
+        std::copy(std::begin(publish_args), std::end(publish_args), route_args.begin() + 2);
+        launch("qwen_route_publish_rows", rows, 1, 256, route_args.data());
+        return;
+    }
     // The one-row kernel stops before `rows`.
     launch(rows > 1 ? "qwen_doorbell_publish_rows" : "qwen_doorbell_publish", 1, 1, 256,
            publish_args);

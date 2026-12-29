@@ -486,14 +486,34 @@ void qwen_shared_scale_rows(
     const float* vector = input + row * elements;
     float* output = shared + row * elements;
     float partial = 0.0f;
-    for (int index = threadIdx.x; index < elements; index += blockDim.x)
-        partial += vector[index] * gate[index];
+    // Eight reads in flight at a time: one after another, a 2048-wide row
+    // waited out eight round trips here and eight more below.
+    const int step = blockDim.x;
+    for (int first = threadIdx.x; first < elements; first += 8 * step) {
+        float left[8], right[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int index = first + k * step;
+            left[k] = index < elements ? vector[index] : 0.0f;
+            right[k] = index < elements ? gate[index] : 0.0f;
+        }
+        #pragma unroll
+        for (int k = 0; k < 8; ++k)
+            if (first + k * step < elements) partial += left[k] * right[k];
+    }
     partial = block_reduce_sum(partial);
     __shared__ float scale;
     if (threadIdx.x == 0) scale = 1.0f / (1.0f + expf(-partial));
     __syncthreads();
-    for (int index = threadIdx.x; index < elements; index += blockDim.x)
-        output[index] *= scale;
+    for (int first = threadIdx.x; first < elements; first += 8 * step) {
+        float value[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k)
+            value[k] = first + k * step < elements ? output[first + k * step] : 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k)
+            if (first + k * step < elements) output[first + k * step] = value[k] * scale;
+    }
 }
 
 extern "C" __global__
@@ -5259,6 +5279,117 @@ void qwen_attention_key_mrope_rows(
     projected += (long long)row * projected_stride;
     keys += (long long)row * key_stride;
     qwen_attention_key_mrope_body(projected, norm_weights, keys, heads, head_dim, rotary_dim, position + row, theta, epsilon, position + row, position + row, sections_t, sections_h, sections_w, sections_e);
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// One element of qwen_attention_query/key_mrope_body for a text row: RMS norm
+// over `dim` (at most the block's 256 threads), the learned scale, then the
+// rotation of the first rotary_dim elements at `position`.
+__device__ __forceinline__ float qwen_head_norm_rope(
+    const float* source, const float* norm_weights, const int dim,
+    const int rotary_dim, const int position, const float theta, const float epsilon
+) {
+    const int index = threadIdx.x;
+    float square = index < dim ? source[index] * source[index] : 0.0f;
+    square = block_reduce_sum(square);
+    __shared__ float inverse_rms;
+    if (index == 0) inverse_rms = rsqrtf(square / (float)dim + epsilon);
+    __syncthreads();
+    if (index >= dim) return 0.0f;
+    float value = source[index] * inverse_rms * norm_weights[index];
+    if (index < rotary_dim) {
+        const int half = rotary_dim / 2;
+        const int pair = index < half ? index : index - half;
+        const float other = source[index < half ? index + half : index - half]
+            * inverse_rms * norm_weights[index < half ? index + half : index - half];
+        const float angle = (float)position
+            / powf(theta, 2.0f * (float)pair / (float)rotary_dim);
+        value = index < half
+            ? value * cosf(angle) - other * sinf(angle)
+            : value * cosf(angle) + other * sinf(angle);
+    }
+    return value;
+}
+
+// One 256-wide q8_0 cache row from a value a thread: kv_store_q8's bytes.
+__device__ __forceinline__ void kv_store_q8_threads(const float value, unsigned char* row) {
+    const int lane = threadIdx.x & 31;
+    float amax = fabsf(value);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset));
+    const float scale = amax / 127.0f;
+    const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
+    unsigned char* out = row + (threadIdx.x >> 5) * 34;
+    if (lane == 0) *((__half*)out) = __float2half(scale);
+    const int code = __float2int_rn(value * inverse);
+    ((signed char*)(out + 2))[lane] = (signed char)max(-127, min(127, code));
+}
+
+// Everything a sparse-attention layer of a verify pass does between its
+// projections and the block scores, in one launch: the row queries' norm and
+// rotation with their gates, the K and V rows into the q8_0 cache, the
+// indexer queries (in place) and the indexer's block keys and ring. None of
+// it reads what another part writes, so each part is its own thread blocks:
+// rows * (heads + 2 * kv_heads + index_heads) + 1 of them, 256 threads, for
+// text rows of 256-wide heads. The arithmetic is that of
+// qwen_attention_query/key_mrope_rows, kv_store_q8_rows, qsa_query_rows,
+// qsa_key_store_rows and qsa_ring_rows. The position comes from device memory
+// so that a captured launch stays valid from pass to pass.
+extern "C" __global__
+void qsa_verify_prepare(
+    const int* position, const float* projected_query, const float* projected_key,
+    const float* projected_value, float* index_queries, const float* raw_keys,
+    const float* query_norm, const float* key_norm, const float* index_query_norm,
+    const float* index_key_norm, float* queries, float* gates,
+    unsigned char* cache_keys, unsigned char* cache_values, float* ring, float* block_keys,
+    const int rows, const int heads, const int kv_heads, const int index_heads,
+    const int key_len, const int rotary_dim, const int index_rotary, const int capacity,
+    const int ratio, const float theta, const float epsilon
+) {
+    const int base = *position, index = threadIdx.x;
+    int part = blockIdx.x;
+    if (part < rows * heads) {
+        const int row = part / heads;
+        const float* source = projected_query + (long long)part * 512;
+        const float value = qwen_head_norm_rope(
+            source, query_norm, 256, rotary_dim, base + row, theta, epsilon);
+        queries[(long long)part * 256 + index] = value;
+        gates[(long long)part * 256 + index] = source[256 + index];
+        return;
+    }
+    part -= rows * heads;
+    if (part < rows * kv_heads * 2) {
+        const int row = part / (2 * kv_heads), side = part % (2 * kv_heads);
+        const int head = side % kv_heads;
+        const long long at = ((long long)row * kv_heads + head) * 256;
+        const long long slot = ((long long)head * capacity + (base + row) % capacity) * 272;
+        if (side < kv_heads)
+            kv_store_q8_threads(
+                qwen_head_norm_rope(projected_key + at, key_norm, 256, rotary_dim,
+                                    base + row, theta, epsilon),
+                cache_keys + slot);
+        else
+            kv_store_q8_threads(projected_value[at + index], cache_values + slot);
+        return;
+    }
+    part -= rows * kv_heads * 2;
+    if (part < rows * index_heads) {
+        float* query = index_queries + (long long)part * key_len;
+        const float value = qwen_head_norm_rope(
+            query, index_query_norm, key_len, index_rotary, base + part / index_heads,
+            theta, epsilon);
+        __syncthreads();
+        if (index < key_len) query[index] = value;
+        return;
+    }
+    if (part != rows * index_heads) return;
+    for (int block = base / ratio; block < (base + rows) / ratio; ++block) {
+        qsa_key_store_block(raw_keys, ring, block_keys, index_key_norm, base, block, ratio,
+                            key_len, index_rotary, theta, epsilon);
+        __syncthreads();
+    }
+    qsa_ring_store(raw_keys, ring, base, rows, ratio, key_len);
 }
 
 )FLYWEIGHT_CUDA"
