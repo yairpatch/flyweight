@@ -11039,6 +11039,112 @@ void q80_q8_gemm_split(
     const int rows_total, const int scale_stride) {
     q80_q8_gemm_body<true>(packed, vectors, vector_scales, outputs, input_size, output_size, rows_total, scale_stride);
 }
+
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// q80_q8_gemm for the two to eight tokens of a speculative verify pass: one
+// 8-token fragment column, four warps of 16 output rows. The per-row kernel
+// (FLYWEIGHT_Q8_MATVEC_ROWS) spends a DP4A pass and a reload of the
+// activations on every token of every output row, so its time grows with the
+// batch; here a token is a column of an MMA that runs anyway. On an RTX 5070
+// Ti Laptop, 2048 x 8192 at 2 and 8 tokens: 31 and 51 us there, 31 and 31
+// here. Only the summation order differs. 128 threads, grid
+// ceil(outputs / 64); alignment and input_size as for q80_q8_gemm.
+#define Q80_FEW_ROWS 64
+#define Q80_FEW_THREADS 128
+extern "C" __global__ __launch_bounds__(Q80_FEW_THREADS)
+void q80_q8_gemm_few(
+    const unsigned char* packed, const signed char* vectors,
+    const __half* vector_scales, float* outputs,
+    const int input_size, const int output_size,
+    const int rows, const int scale_stride) {
+    // Per stage: the weight windows, eight activation rows, their scales.
+    __shared__ __align__(16) unsigned char
+        stages[2][(Q80_FEW_ROWS + 8) * Q80_GEMM_RS + 8 * 8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int quad = lane >> 2;
+    const int tig = lane & 3;
+    const int row_base = blockIdx.x * Q80_FEW_ROWS;
+    const long long row_bytes = (long long)(input_size >> 5) * 34;
+    const int steps = input_size >> 7;
+    auto issue = [&](const int step) {
+        unsigned char* w = stages[step & 1];
+        const long long window = (long long)step * 136 - (step & 1) * 8;
+        for (int i = tid; i < Q80_FEW_ROWS * 9; i += Q80_FEW_THREADS) {
+            const int r = i / 9;
+            const int piece = i - r * 9;
+            const int row = min(row_base + r, output_size - 1);
+            q80_gemm_cp16(w + r * Q80_GEMM_RS + piece * 16,
+                          packed + row * row_bytes + window + piece * 16);
+        }
+        unsigned char* a = w + Q80_FEW_ROWS * Q80_GEMM_RS;
+        if (tid < 8 * 8) {
+            const int t = min(tid >> 3, rows - 1);
+            q80_gemm_cp16(a + (tid >> 3) * Q80_GEMM_RS + (tid & 7) * 16,
+                          vectors + (long long)t * input_size + step * 128 + (tid & 7) * 16);
+        }
+        if (tid < 8)
+            q80_gemm_cp8(a + 8 * Q80_GEMM_RS + tid * 8,
+                         vector_scales + (long long)min(tid, rows - 1) * scale_stride + step * 4);
+    };
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    issue(0);
+    asm volatile("cp.async.commit_group;");
+    for (int step = 0; step < steps; ++step) {
+        if (step + 1 < steps) {
+            issue(step + 1);
+            asm volatile("cp.async.commit_group;");
+            asm volatile("cp.async.wait_group 1;");
+        } else {
+            asm volatile("cp.async.wait_group 0;");
+        }
+        __syncthreads();
+        const unsigned char* w = stages[step & 1] + (step & 1) * 8;
+        const unsigned char* a = stages[step & 1] + Q80_FEW_ROWS * Q80_GEMM_RS;
+        const __half* a_scales = (const __half*)(a + 8 * Q80_GEMM_RS) + tig * 8;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const unsigned char* r0 = w + (warp * 16 + quad) * Q80_GEMM_RS + g * 34;
+            const unsigned char* r1 = r0 + 8 * Q80_GEMM_RS;
+            int af[4];
+            if (g & 1) {
+                af[0] = *(const int*)(r0 + 2 + 4 * tig);
+                af[1] = *(const int*)(r1 + 2 + 4 * tig);
+                af[2] = *(const int*)(r0 + 18 + 4 * tig);
+                af[3] = *(const int*)(r1 + 18 + 4 * tig);
+            } else {
+                const int* p0 = (const int*)(r0 + 4 * tig);
+                const int* p1 = (const int*)(r1 + 4 * tig);
+                af[0] = (int)__byte_perm(p0[0], p0[1], 0x5432);
+                af[1] = (int)__byte_perm(p1[0], p1[1], 0x5432);
+                af[2] = (int)__byte_perm(p0[4], p0[5], 0x5432);
+                af[3] = (int)__byte_perm(p1[4], p1[5], 0x5432);
+            }
+            const int* column = (const int*)(a + quad * Q80_GEMM_RS + g * 32 + tig * 4);
+            int dot[4] = {0, 0, 0, 0};
+            mma_m16n8k32_s8(dot, &af[0], &af[2], column[0], column[4]);
+            const float d0 = __half2float(*(const __half*)r0);
+            const float d1 = __half2float(*(const __half*)r1);
+            const float s0 = __half2float(a_scales[g]);
+            const float s1 = __half2float(a_scales[4 + g]);
+            acc[0] = fmaf((float)dot[0] * d0, s0, acc[0]);
+            acc[1] = fmaf((float)dot[1] * d0, s1, acc[1]);
+            acc[2] = fmaf((float)dot[2] * d1, s0, acc[2]);
+            acc[3] = fmaf((float)dot[3] * d1, s1, acc[3]);
+        }
+        // The next copies land in the stage just read.
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = row_base + warp * 16 + quad + (i >> 1) * 8;
+        const int t = tig * 2 + (i & 1);
+        if (r < output_size && t < rows)
+            outputs[(long long)t * output_size + r] = acc[i];
+    }
+}
 #endif
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(

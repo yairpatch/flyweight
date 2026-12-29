@@ -1731,7 +1731,7 @@ extern "C" int flyweight_gpu_compile(
              // The symmetric K-quants take the same batched prompt path.
              "q3k_q8_matvec_transposed_rows", "q3k_q8_matmul_tiled", "q3k_q8_mmq",
              "q6k_q8_matvec_transposed_rows", "q6k_q8_matmul_tiled", "q6k_q8_mmq",
-             "q80_q8_matvec_transposed_rows", "q80_q8_matmul_tiled", "q80_q8_mmq", "q80_q8_gemm", "q80_q8_skinny",
+             "q80_q8_matvec_transposed_rows", "q80_q8_matmul_tiled", "q80_q8_mmq", "q80_q8_gemm", "q80_q8_skinny", "q80_q8_gemm_few",
              // And the asymmetric ones, which carry a per-sub-block minimum.
              "q2k_q8_matvec_transposed_rows", "q2k_q8_mmq",
              "q4k_q8_matvec_transposed_rows", "q4k_q8_mmq", "q4k_q8_mmq_one",
@@ -1856,7 +1856,7 @@ extern "C" int flyweight_gpu_compile(
              "qwen_slot_accumulate_rows",
              "qwen_imatrix_accumulate",
              "q8_swiglu_transposed_warp", "q8_lm_head_argmax_warp",
-             "qwen_q8_embedding_rows", "qwen_f32_matmul_rows",
+             "qwen_q8_embedding_rows", "qwen_f32_matmul_rows", "f32_matmul_few",
              "qwen_q8_matmul_rows", "qwen_q8_swiglu_rows",
               "qwen_shared_scale_rows", "qwen_q8_lm_head_argmax_rows",
               "qwen_shared_scale_rows_bf16", "bf16_matmul_rows",
@@ -4413,7 +4413,7 @@ extern "C" int flyweight_gpu_launch_named(
         const auto found = g_functions.find(name);
         if (found != g_functions.end()) {
             function = found->second;
-        } else if (g_module != nullptr && g_api.cuModuleGetFunction != nullptr) {
+        } else if (!g_functions_hold_cpu && g_module != nullptr && g_api.cuModuleGetFunction != nullptr) {
             static std::mutex lookup_mutex;
             std::lock_guard<std::mutex> lock(lookup_mutex);
             const auto retry = g_functions.find(name);
@@ -4489,7 +4489,9 @@ extern "C" int flyweight_gpu_kernel_available(const char* name) {
     if (name == nullptr) return 0;
     const auto found = g_functions.find(name);
     if (found != g_functions.end()) return 1;
-    if (g_module != nullptr && g_api.cuModuleGetFunction != nullptr) {
+    // On the CPU backend g_module may still be an earlier GPU runtime's, and
+    // its kernels must not answer for the host corpus.
+    if (!g_functions_hold_cpu && g_module != nullptr && g_api.cuModuleGetFunction != nullptr) {
         static std::mutex lookup_mutex;
         std::lock_guard<std::mutex> lock(lookup_mutex);
         const auto retry = g_functions.find(name);
