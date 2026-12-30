@@ -43,8 +43,9 @@ function validJson(text: string): boolean {
   }
 }
 
-/** `managedKey`: the host (Flyweight Desktop) supplies the API key itself. */
-export function SettingsPanel({ managedKey = false }: { managedKey?: boolean } = {}) {
+/** `hosted`: Flyweight Desktop supplies the API key, and its engine options
+ *  already hold everything the engine has a flag for. */
+export function SettingsPanel({ hosted = false }: { hosted?: boolean } = {}) {
   const settings = useStore((state) => state.settings);
   const update = useStore((state) => state.updateSettings);
   const reset = useStore((state) => state.resetSettings);
@@ -69,7 +70,7 @@ export function SettingsPanel({ managedKey = false }: { managedKey?: boolean } =
     <div className="settings">
       <section className="settings__section">
         <h3>Connection</h3>
-        {!managedKey && <Field label="API key" hint="kept for this tab only">
+        {!hosted && <Field label="API key" hint="kept for this tab only">
           <div className="inline">
             <input type="password" value={apiKey} onChange={(event) => setKey(event.target.value)} placeholder="Only if the server was started with --api-key" autoComplete="off" />
             <button
@@ -107,6 +108,7 @@ export function SettingsPanel({ managedKey = false }: { managedKey?: boolean } =
 
       <section className="settings__section">
         <h3>Sampling</h3>
+        {!hosted && <>
         <Range label="Max tokens" value={settings.maxTokens} min={1} max={maxCap} step={1} onChange={set("maxTokens")} hint={props ? `cap ${maxCap}` : undefined} />
         <Range label="Temperature" value={settings.temperature} min={0} max={2} step={0.01} onChange={set("temperature")} />
         <Range label="Top-p" value={settings.topP} min={0.01} max={1} step={0.01} onChange={set("topP")} />
@@ -116,6 +118,7 @@ export function SettingsPanel({ managedKey = false }: { managedKey?: boolean } =
         <Range label="Presence penalty" value={settings.presencePenalty} min={-2} max={2} step={0.01} onChange={set("presencePenalty")} />
         <Range label="Frequency penalty" value={settings.frequencyPenalty} min={-2} max={2} step={0.01} onChange={set("frequencyPenalty")} />
         <Range label="Penalty window" value={settings.penaltyWindow} min={0} max={4096} step={1} onChange={set("penaltyWindow")} hint="tokens; 0 disables penalties" />
+        </>}
         <Field label="Seed" hint="blank for random">
           <input type="number" value={settings.seed ?? ""} onChange={(event) => set("seed")(event.target.value === "" ? null : Number(event.target.value))} placeholder="random" />
         </Field>
@@ -147,6 +150,7 @@ export function SettingsPanel({ managedKey = false }: { managedKey?: boolean } =
 
       <section className="settings__section">
         <h3>Reasoning</h3>
+        {!hosted && <>
         <label className="toggle">
           <input type="checkbox" checked={settings.thinking} onChange={(event) => set("thinking")(event.target.checked)} />
           <span>Enable thinking</span>
@@ -163,6 +167,7 @@ export function SettingsPanel({ managedKey = false }: { managedKey?: boolean } =
         <Field label="Reasoning budget" hint={notOn(["responses"]) ?? "tokens; blank = half of max tokens"}>
           <input type="number" min={0} disabled={!settings.thinking} value={settings.reasoningBudget ?? ""} onChange={(event) => set("reasoningBudget")(event.target.value === "" ? null : Number(event.target.value))} placeholder="auto" />
         </Field>
+        </>}
         <label className="toggle">
           <input type="checkbox" checked={settings.preserveThinking} onChange={(event) => set("preserveThinking")(event.target.checked)} />
           <span>Preserve thinking across turns</span>

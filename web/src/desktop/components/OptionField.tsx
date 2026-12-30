@@ -1,20 +1,8 @@
 import type { ReactElement } from "react";
 import { FolderOpen, RotateCcw } from "lucide-react";
 import type { OptionSpec, Scalar } from "../api";
-import { labelOf, useDesk } from "../state";
-
-export function isDefault(spec: OptionSpec, value: Scalar | undefined): boolean {
-  if (value === undefined || value === null || value === "") return true;
-  if (spec.kind === "bool") return Boolean(value) === Boolean(spec.default ?? false);
-  return String(value) === String(spec.default ?? "");
-}
-
-export function invalid(spec: OptionSpec, value: Scalar | undefined): string {
-  if (isDefault(spec, value)) return "";
-  if (spec.kind === "int" && !/^-?\d+$/.test(String(value).trim())) return "a whole number";
-  if (spec.kind === "float" && !Number.isFinite(Number(value))) return "a number";
-  return "";
-}
+import { useDesk } from "../state";
+import { helpOf, invalid, isDefault, nameOf } from "../options";
 
 /** The default as a person reads it: the CLI's sentinels named. */
 function shownDefault(spec: OptionSpec): string {
@@ -31,14 +19,13 @@ interface Props {
   value: Scalar | undefined;
   onChange: (value: Scalar | undefined) => void;
   disabled?: boolean;
-  compact?: boolean;
 }
 
-export function OptionField({ spec, value, onChange, disabled, compact }: Props) {
+export function OptionField({ spec, value, onChange, disabled }: Props) {
   const call = useDesk((s) => s.call);
   const changed = !isDefault(spec, value);
   const problem = invalid(spec, value);
-  const label = labelOf(spec.flag, spec.dest);
+  const label = nameOf(spec);
   const id = `opt-${spec.dest}`;
 
   let control: ReactElement;
@@ -55,12 +42,12 @@ export function OptionField({ spec, value, onChange, disabled, compact }: Props)
     const current = value ?? spec.default ?? "";
     const short = spec.choices.length <= 5 && spec.choices.every((c) => String(c).length <= 10);
     control = short ? (
-      <div className="d-seg" role="radiogroup" aria-labelledby={`${id}-label`}>
+      <div className="d-seg" role="group" aria-labelledby={`${id}-label`}>
         {spec.default === null && (
-          <button className={current === "" ? "on" : ""} disabled={disabled} onClick={() => onChange(undefined)}>auto</button>
+          <button className={current === "" ? "on" : ""} aria-pressed={current === ""} disabled={disabled} onClick={() => onChange(undefined)}>auto</button>
         )}
         {spec.choices.map((c) => (
-          <button key={String(c)} className={String(current) === String(c) ? "on" : ""} disabled={disabled}
+          <button key={String(c)} className={String(current) === String(c) ? "on" : ""} aria-pressed={String(current) === String(c)} disabled={disabled}
                   onClick={() => onChange(String(c) === String(spec.default) ? undefined : c)}>{String(c)}</button>
         ))}
       </div>
@@ -83,7 +70,7 @@ export function OptionField({ spec, value, onChange, disabled, compact }: Props)
                placeholder={shownDefault(spec)}
                onChange={(e) => onChange(e.target.value === "" ? undefined : e.target.value)} />
         {pickable && (
-          <button className="d-iconbtn" disabled={disabled} title="Browse"
+          <button className="d-iconbtn" disabled={disabled} title="Browse" aria-label={`Browse for ${label}`}
                   onClick={async () => {
                     const r = await call<{ ok: boolean; path: string | null }>("/api/pick", { kind: spec.kind === "dir" ? "folder" : "file" });
                     if (r?.ok && r.path) onChange(r.path);
@@ -96,7 +83,7 @@ export function OptionField({ spec, value, onChange, disabled, compact }: Props)
   }
 
   return (
-    <div className={`d-opt${changed ? " d-opt--changed" : ""}${compact ? " d-opt--compact" : ""}`}>
+    <div className={`d-opt${changed ? " d-opt--changed" : ""}`}>
       <div className="d-opt__text">
         <div className="d-opt__label" id={`${id}-label`}>
           <label htmlFor={id}>{label}</label>
@@ -107,7 +94,7 @@ export function OptionField({ spec, value, onChange, disabled, compact }: Props)
             </button>
           )}
         </div>
-        {!compact && <div className="d-opt__help">{spec.help}</div>}
+        <div className="d-opt__help" title={spec.help}>{helpOf(spec)}</div>
         {problem && <div className="d-opt__error">Needs {problem}.</div>}
       </div>
       <div className="d-opt__control">{control}</div>

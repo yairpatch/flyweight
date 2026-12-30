@@ -42,9 +42,10 @@ def _kind(action: argparse.Action) -> str:
         return "int"
     if action.type is float:
         return "float"
+    if str(action.metavar or "").upper() in ("DIR", "FOLDER"):
+        return "dir"
     if action.type is Path:
-        metavar = str(action.metavar or "").upper()
-        return "dir" if metavar in ("DIR", "FOLDER") else "path"
+        return "path"
     return "text"
 
 

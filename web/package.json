@@ -11,6 +11,7 @@
     "build:desktop": "tsc --noEmit && vite build -c vite.desktop.config.ts"
   },
   "dependencies": {
+    "@fontsource-variable/figtree": "^6.0.0",
     "dexie": "^4.4.5",
     "fflate": "^0.8.3",
     "highlight.js": "^11.12.0",

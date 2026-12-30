@@ -179,6 +179,47 @@ def gpus(max_age: float = 1.5) -> list[dict[str, object]]:
 _ROW = re.compile(r"^(\d\d:\d\d:\d\d)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$")
 
 
+def gpu_programs() -> set[str]:
+    """Names of the programs computing on the graphics card, such as "Unreal Editor"."""
+    smi = _nvidia_smi()
+    if not smi:
+        return set()
+    try:
+        output = subprocess.run(
+            [smi, "--query-compute-apps=process_name", "--format=csv,noheader"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {name for name in map(program_name, output.splitlines()) if name}
+
+
+def program_name(path: str) -> str:
+    """"C:\\...\\UnrealEditor-Cmd.exe" as a person knows it: "Unreal Editor"."""
+    name = re.split(r"[\\/]", path.strip())[-1]
+    if name.startswith("["):  # [Insufficient Permissions], [Not Found]
+        return ""
+    name = re.sub(r"(?i)(-cmd)?(\.exe)?$", "", name, count=1)
+    name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
+    return name[:1].upper() + name[1:]
+
+
+def on_mains() -> bool | None:
+    """Whether the computer is plugged in; None when it cannot be told (or has no battery)."""
+    if os.name == "nt":
+        status = (ctypes.c_ubyte * 12)()
+        if not ctypes.windll.kernel32.GetSystemPowerStatus(  # type: ignore[attr-defined,unused-ignore]
+                ctypes.byref(status)):
+            return None
+        return {0: False, 1: True}.get(status[0])
+    try:
+        states = [(p / "online").read_text().strip() for p in Path("/sys/class/power_supply").iterdir()
+                  if (p / "online").is_file()]
+    except OSError:
+        return None
+    return "1" in states if states else None
+
+
 def _compact_number(text: str) -> float | None:
     """'1.2k' -> 1200, '35%' -> 35, '2.4s' -> 2.4, '--' -> None."""
     match = re.fullmatch(r"([\d.]+)([kKmM%s]?)", text)

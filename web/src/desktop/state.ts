@@ -1,10 +1,15 @@
 // Desktop app state: the backend snapshot (polled), the engine option
-// schemas (fetched once), the page, and a toast. The chat keeps using the
+// schemas (fetched once), the options being edited, what is on screen, and a toast. The chat keeps using the
 // chat UI's own store (../store), pointed at the running engine.
 import { create } from "zustand";
-import { desk, type LogLine, type Schemas, type Snapshot } from "./api";
+import { desk, type LogLine, type Schemas, type Snapshot, type Values } from "./api";
+import { invalid } from "./options";
 
-export type Page = "chat" | "models" | "server" | "monitor" | "tools" | "activity" | "system";
+/** What fills the window. The chat is home; the rest lead back to it. */
+export type Page = "chat" | "models" | "connect" | "system" | "advanced" | "best";
+/** What slides over the chat. */
+export type Sheet = "" | "model" | "options" | "chats";
+export type Tab = "options" | "live" | "tools" | "log";
 
 export interface DeskToast {
   id: number;
@@ -17,9 +22,27 @@ interface DeskState {
   logs: LogLine[];
   schemas: Schemas | null;
   page: Page;
+  sheet: Sheet;
+  tab: Tab;
+  /** The tool open in Advanced, "" for the list of them. */
+  tool: string;
+  /** The message in the box goes out as soon as the model is ready. */
+  queued: boolean;
+  /** Options changed here and not saved yet, and the model they are for. */
+  draft: Values | null;
+  draftModel: string;
   connected: boolean;
   toasts: DeskToast[];
+  /** The local model file the model choice shows, when one was picked elsewhere. */
+  picked: string;
   setPage: (page: Page) => void;
+  setSheet: (sheet: Sheet) => void;
+  openAdvanced: (tab: Tab, tool?: string) => void;
+  /** Change the options of the selected model; they are saved after a moment. */
+  edit: (values: Values) => void;
+  save: () => Promise<void>;
+  restart: () => Promise<void>;
+  showModel: (path: string) => void;
   poll: () => Promise<void>;
   loadSchemas: () => Promise<void>;
   call: <T = Record<string, unknown>>(path: string, body?: unknown) => Promise<T | null>;
@@ -28,6 +51,7 @@ interface DeskState {
 }
 
 let lastSeq = 0;
+let saveTimer = 0;
 let toastId = 0;
 
 export const useDesk = create<DeskState>()((set, get) => ({
@@ -35,10 +59,40 @@ export const useDesk = create<DeskState>()((set, get) => ({
   logs: [],
   schemas: null,
   page: "chat",
+  sheet: "",
+  tab: "options",
+  tool: "",
+  queued: false,
+  draft: null,
+  draftModel: "",
   connected: true,
   toasts: [],
+  picked: "",
 
-  setPage: (page) => set({ page }),
+  setPage: (page) => set({ page, sheet: "" }),
+  setSheet: (sheet) => set({ sheet }),
+  openAdvanced: (tab, tool = "") => set({ page: "advanced", sheet: "", tab, tool }),
+  showModel: (path) => set({ picked: path, page: "chat", sheet: "model" }),
+
+  edit: (values) => {
+    set({ draft: values, draftModel: get().snapshot?.settings.model ?? "" });
+    window.clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(() => void get().save(), 400);
+  },
+  save: async () => {
+    window.clearTimeout(saveTimer);
+    const { draft, draftModel, schemas, call, poll } = get();
+    if (!draft) return;
+    const options = schemas?.serve.groups.flatMap((g) => g.options) ?? [];
+    if (options.some((o) => invalid(o, draft[o.dest] ?? undefined))) return; // the field says why
+    if (!(await call("/api/profile", { model: draftModel, values: draft }))) return;
+    await poll();
+    if (get().draft === draft) set({ draft: null });
+  },
+  restart: async () => {
+    await get().save();
+    await get().call("/api/restart");
+  },
 
   poll: async () => {
     try {
@@ -99,12 +153,27 @@ export function clock(seconds: number): string {
     : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-/** "--cache-type-k" -> "Cache type k"; the dest is the fallback. */
-export function labelOf(flag: string, dest: string): string {
-  const base = (flag || dest).replace(/^-+/, "").replace(/[-_]/g, " ");
-  const words = base.split(" ").map((w) =>
-    ({ kv: "KV", gpu: "GPU", cpu: "CPU", mtp: "MTP", api: "API", cors: "CORS", mib: "MiB", moe: "MoE",
-       mmproj: "MMProj", swa: "SWA", sse: "SSE", ngl: "NGL", ttft: "TTFT", imatrix: "Imatrix" } as Record<string, string>)[w] ?? w);
-  const text = words.join(" ");
-  return text.charAt(0).toUpperCase() + text.slice(1);
+const NONE: Values = {};
+/** The selected model's options, with the changes made here a moment ago. */
+export function useOptions(): Values {
+  return useDesk((s) => (s.draft && s.draftModel === s.snapshot?.settings.model ? s.draft : s.snapshot?.profile ?? NONE));
+}
+
+/** The model people see named: the running one, else the selected one. */
+export function useModel(): { name: string; path: string; tokens: number | null; measured: boolean; experts: boolean } | null {
+  const snapshot = useDesk((s) => s.snapshot);
+  const path = snapshot?.nextModel || snapshot?.runningModel || (snapshot?.model.ok ? snapshot.model.path : "");
+  if (!snapshot || !path) return null;
+  const local = snapshot.models.local.find((m) => m.path === path);
+  return {
+    path, name: local?.name ?? (snapshot.model.path === path ? snapshot.model.name : path.split(/[\\/]/).pop()!),
+    tokens: local?.measured ?? local?.estimate?.tokens ?? null, measured: local?.measured !== undefined,
+    experts: Boolean(local?.experts),
+  };
+}
+
+export function copy(text: string, what = "Copied"): void {
+  navigator.clipboard.writeText(text).then(
+    () => useDesk.getState().toast(what, "ok"),
+    () => useDesk.getState().toast("Could not copy. Select the text and copy it by hand.", "error"));
 }

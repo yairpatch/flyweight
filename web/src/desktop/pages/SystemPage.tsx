@@ -1,6 +1,7 @@
 import { AlertTriangle, Check, Copy, Cpu, Download, ExternalLink, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { useDesk } from "../state";
 import { UpdateCard } from "../components/Update";
+import { View } from "../components/View";
 
 const NAMES: Record<string, string> = {
   python: "Python", jinja2: "Jinja2", package: "Package", command: "Command", "native runtime": "Native runtime",
@@ -46,12 +47,9 @@ export function SystemPage() {
   const lines = [...d.lines].sort((a, b) => order[a.status] - order[b.status]);
   const failures = lines.filter((l) => l.status === "fail").length;
   return (
+    <View title="Check my computer" end={<button className="button" disabled={d.running} onClick={() => void call("/api/doctor")}><RefreshCw size={16} />{d.running ? "Checking…" : d.ran ? "Run again" : "Run check"}</button>}>
     <div className="d-scroll">
       <div className="d-pagewrap d-pagewrap--narrow">
-        <div className="d-pagehead">
-          <div><h2><ShieldCheck size={20} /> System</h2><p className="d-muted">Whether this computer can run models, and how to fix what is missing.</p></div>
-          <button className="button" disabled={d.running} onClick={() => void call("/api/doctor")}><RefreshCw size={14} />{d.running ? "Checking…" : d.ran ? "Run again" : "Run check"}</button>
-        </div>
         <UpdateCard />
         <h3 className="d-section">Graphics</h3>
         <GpuCard />
@@ -91,5 +89,6 @@ export function SystemPage() {
         <p className="d-muted d-small">Flyweight {snapshot.version} · {snapshot.platform}</p>
       </div>
     </div>
+    </View>
   );
 }

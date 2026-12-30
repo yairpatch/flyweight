@@ -42,6 +42,7 @@ export interface ModelCheck {
   path: string;
   message: string;
   mmproj: string;
+  ple: string; // the word table found beside a model that came without one
   name: string;
   folder: string;
   mmprojName: string;
@@ -65,6 +66,13 @@ export interface Fit {
   label: string;
 }
 
+/** How a model should run here: tokens a second, and bytes on each memory. */
+export interface Estimate {
+  tokens: number;
+  gpu: number;
+  ram: number;
+}
+
 export interface HubFile {
   path: string;
   size: number;
@@ -86,6 +94,23 @@ export interface CatalogEntry {
   size?: number;
   files?: HubFile[];
   fit?: Fit;
+  estimate?: Estimate;
+}
+
+/** A model file on this computer, wherever it is. */
+export interface LocalModel {
+  path: string;
+  file: string;
+  folder: string;
+  name: string;
+  id: string; // the catalog model it is, "" for any other
+  quant: string;
+  size: number;
+  modified: number;
+  fit?: Fit;
+  estimate?: Estimate;
+  measured?: number; // tokens a second, from its own replies here
+  experts?: boolean; // a mixture of experts that shares the graphics card with memory
 }
 
 export interface DownloadJob {
@@ -116,6 +141,7 @@ export interface Machine {
   vram: number;
   gpu: string;
   disk_free: number;
+  cards?: number; // graphics cards found
 }
 
 export interface GpuStatus {
@@ -135,6 +161,7 @@ export interface ModelInfo {
   tensor_count: number;
   parameters: number;
   quant_mix: Array<{ type: string; bytes: number; share: number }>;
+  guesser?: boolean; // it can guess ahead without another file
   config: Record<string, number | string>;
 }
 
@@ -163,7 +190,7 @@ export interface Snapshot {
   chatUrl: string | null;
   lanUrl: string | null;
   elapsed: number;
-  settings: { model: string; open_chat: boolean; recent_models: string[]; models_dir: string; profiles: Record<string, Values> };
+  settings: { model: string; open_chat: boolean; power_user: boolean; recent_models: string[]; models_dir: string; profiles: Record<string, Values> };
   model: ModelCheck;
   recent: Array<{ path: string; name: string; folder: string; exists: boolean }>;
   logs: LogLine[];
@@ -175,6 +202,9 @@ export interface Snapshot {
   profile: Values;
   ownProfile: boolean;
   engineKey: string;
+  runningModel: string;
+  nextModel: string;
+  pending: string[]; // options changed since the running model started
   jobs: JobSummary[];
   modelInfo: ModelInfo | null;
   gpu: GpuStatus | null;
@@ -189,6 +219,7 @@ export interface Snapshot {
     loading: boolean;
     downloads: DownloadJob[];
     library: LibraryModel[];
+    local: LocalModel[];
     dir: string;
   };
 }

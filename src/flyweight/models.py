@@ -2,7 +2,8 @@
 
 Three parts, none of which needs the engine:
 
-- `machine()` measures what this computer has: RAM, GPU memory, free disk.
+- `machine()` measures what this computer has: RAM, GPU memory, free disk, and
+  how fast both memories are, which `estimate()` turns into a reply speed.
 - A catalog of recommended models (model_catalog.json, refreshed from the
   repository so it can be corrected without a release) names Hugging Face
   repositories and a preferred quantization. The actual file, its size and
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import functools
 import json
 import os
 import re
@@ -29,7 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -159,6 +161,65 @@ def _gpus() -> list[dict[str, object]]:
     return found
 
 
+def _nvml_bandwidths() -> list[float]:
+    """Each NVIDIA GPU's memory bandwidth in bytes/s, in nvidia-smi's order.
+
+    The driver's own library knows the bus width and the top memory clock;
+    nvidia-smi does not print the width. Memory moves two bits per clock and
+    pin at the clock NVML reports.
+    """
+    try:
+        nvml = ctypes.CDLL("nvml.dll" if os.name == "nt" else "libnvidia-ml.so.1")
+        if nvml.nvmlInit_v2() != 0:
+            return []
+    except (OSError, AttributeError):
+        return []
+    found: list[float] = []
+    try:
+        count = ctypes.c_uint()
+        nvml.nvmlDeviceGetCount_v2(ctypes.byref(count))
+        for index in range(count.value):
+            device, width, clock = ctypes.c_void_p(), ctypes.c_uint(), ctypes.c_uint()
+            memory_clock = 2
+            ok = (nvml.nvmlDeviceGetHandleByIndex_v2(index, ctypes.byref(device)) == 0
+                  and nvml.nvmlDeviceGetMemoryBusWidth(device, ctypes.byref(width)) == 0
+                  and nvml.nvmlDeviceGetMaxClockInfo(device, memory_clock, ctypes.byref(clock)) == 0)
+            found.append(width.value / 8 * clock.value * 1e6 * 2 if ok else 0.0)
+    except AttributeError:  # a driver too old to report the width
+        return []
+    finally:
+        nvml.nvmlShutdown()
+    return found
+
+
+_ram_bandwidth_measured = 0.0
+
+
+def _ram_bandwidth() -> float:
+    """Copy speed of system memory in bytes/s, measured once (about 0.2 s)."""
+    global _ram_bandwidth_measured
+    if _ram_bandwidth_measured:
+        return _ram_bandwidth_measured
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+
+        import numpy as np
+
+        threads, size = min(4, os.cpu_count() or 1), 64 << 20  # beyond any cache
+        source = [np.ones(size, np.uint8) for _ in range(threads)]
+        target = [np.ones(size, np.uint8) for _ in range(threads)]
+        best = 0.0
+        with ThreadPoolExecutor(threads) as pool:
+            for _ in range(4):
+                began = time.perf_counter()
+                list(pool.map(np.copyto, target, source))
+                best = max(best, 2 * threads * size / (time.perf_counter() - began))
+    except (ImportError, MemoryError):
+        return 0.0
+    _ram_bandwidth_measured = best
+    return best
+
+
 def default_models_dir() -> Path:
     return Path.home() / "Flyweight Models"
 
@@ -169,6 +230,9 @@ class Machine:
     vram: int
     gpu: str
     disk_free: int
+    gpu_bandwidth: float = 0.0    # bytes/s; 0 = unknown
+    ram_bandwidth: float = 0.0
+    cards: int = 0
 
     def summary(self) -> str:
         parts = [f"{self.ram / 2**30:.0f} GB memory"]
@@ -182,6 +246,8 @@ class Machine:
 
 def machine(models_dir: Path | None = None) -> Machine:
     gpus = _gpus()
+    for gpu, bandwidth in zip(gpus, _nvml_bandwidths()):
+        gpu["bandwidth"] = bandwidth
     best = max(gpus, key=lambda g: int(g["vram"]), default=None)  # type: ignore[call-overload]
     folder = models_dir or default_models_dir()
     probe = folder
@@ -192,10 +258,12 @@ def machine(models_dir: Path | None = None) -> Machine:
     except OSError:
         free = 0
     return Machine(_ram_bytes(), int(best["vram"]) if best else 0,  # type: ignore[call-overload]
-                   str(best["name"]) if best else "", free)
+                   str(best["name"]) if best else "", free,
+                   float(best.get("bandwidth") or 0) if best else 0.0,  # type: ignore[arg-type]
+                   _ram_bandwidth(), len(gpus))
 
 
-def fit(size: int, moe: bool, m: Machine) -> dict[str, str]:
+def fit(size: int, moe: bool, m: Machine, download: int | None = None) -> dict[str, str]:
     """How a model of `size` bytes will run here: a level and a phrase.
 
     The runtime needs the weights plus a few GB for the context and its
@@ -204,7 +272,7 @@ def fit(size: int, moe: bool, m: Machine) -> dict[str, str]:
     """
     need = size * 1.1 + 1.5 * 2**30
     usable_ram = m.ram * 0.75
-    if m.disk_free and size > m.disk_free - 2 * 2**30:
+    if m.disk_free and (size if download is None else download) > m.disk_free - 2 * 2**30:
         return {"level": "no", "label": "Not enough disk space"}
     if m.vram and need <= m.vram * 0.92:
         return {"level": "great", "label": "Runs fast on your GPU"}
@@ -222,6 +290,112 @@ def fit(size: int, moe: bool, m: Machine) -> dict[str, str]:
     if need <= m.vram + usable_ram:
         return {"level": "slow", "label": "Runs, but slowly"}
     return {"level": "no", "label": "Too big for this computer"}
+
+
+# What the runtime adds to the weights: context, workspace, launches.
+_RUNTIME_BYTES = 1.5 * 2**30
+_TOKEN_SECONDS = 0.003
+
+
+def _guess_gpu_bandwidth(vram: int) -> float:
+    """For a GPU whose driver does not say: typical for cards of its size."""
+    for gib, bandwidth in ((20, 800e9), (15, 500e9), (11, 380e9), (7, 250e9)):
+        if vram >= gib * 2**30:
+            return bandwidth
+    return 150e9
+
+
+def estimate(loaded: int, m: Machine, active: float = 1.0, cpu: bool = False) -> dict[str, float]:
+    """Roughly how fast a model replies here, and the memory it takes.
+
+    `loaded` is the bytes of weights held in memory and `active` the share of
+    them one token reads: 1 for a dense model, active over total parameters
+    for a mixture of experts. Each token reads that share once, from wherever
+    it sits, so the reply speed is set by the two memories' bandwidth plus a
+    fixed cost. The hot experts are the ones kept on the GPU, so far more
+    reads land there than its share of the bytes.
+
+    The constants fit runs recorded on an RTX 5070 Ti Laptop: a 27B dense
+    model at 41.7 tokens/s, Qwen4 35B-A3B at 80 without drafting, a 95B-A7B at
+    42-50. Real speed depends on the prompt and settings; the app replaces
+    this with what it measures once a model has run.
+    """
+    need = loaded * 1.1 + _RUNTIME_BYTES
+    on_gpu = 0.0 if cpu else min(need, m.vram * 0.92)
+    share = min(1.0, max(0.0, (on_gpu - _RUNTIME_BYTES) / (loaded * 1.1))) if loaded else 1.0
+    hits = share if active >= 1 else 1 - (1 - share) ** 5
+    read = loaded * active
+    gpu = (m.gpu_bandwidth or _guess_gpu_bandwidth(m.vram)) * 0.5
+    ram = (m.ram_bandwidth or 40e9) * 0.8
+    seconds = _TOKEN_SECONDS + read * hits / gpu + read * (1 - hits) / ram
+    return {"tokens": round(1 / seconds, 1), "gpu": on_gpu, "ram": need - on_gpu}
+
+
+_ACTIVE = re.compile(r"(\d+(?:\.\d+)?)B-A(\d+(?:\.\d+)?)B", re.IGNORECASE)
+
+
+def active_share(name: str) -> float:
+    """What a name like Qwen3-30B-A3B says about a mixture of experts."""
+    match = _ACTIVE.search(name)
+    if not match or not float(match.group(1)):
+        return 1.0
+    return min(1.0, float(match.group(2)) / float(match.group(1)))
+
+
+def model_stem(filename: str) -> str:
+    """A GGUF's name without its quantization and shard number."""
+    name = _SPLIT.sub("", Path(filename).name)
+    name = re.sub(r"\.gguf$", "", name, flags=re.IGNORECASE)
+    match = _QUANT.search(name + ".")
+    return name[:match.start()] if match else name
+
+
+def _loaded_bytes(sizes: list[int], entry: dict[str, object] | None) -> int:
+    """The shards that go into memory. Qwen4's last one is its n-gram table,
+    read from disk a few rows at a time."""
+    tables = int((entry or {}).get("table_shards") or 0)  # type: ignore[call-overload]
+    return sum(sizes[:-tables] if tables and len(sizes) > tables else sizes)
+
+
+def describe_local(path: Path, catalog: list[dict[str, object]], m: Machine | None,
+                   measured: float | None = None) -> dict[str, object] | None:
+    """A model file already on this computer: which catalog model it is (if
+    any), its size, and how it runs. None for a path that cannot be read."""
+    try:
+        sizes = [shard.stat().st_size for shard in _shards(path)] if path.is_file() else \
+            [f.stat().st_size for f in sorted(path.glob("*.safetensors"))]
+        modified = path.stat().st_mtime
+    except OSError:
+        return None
+    if not sizes:
+        return None
+    stem = model_stem(path.name) if path.is_file() else path.name
+
+    def base(entry: dict[str, object]) -> str:
+        return re.sub(r"-gguf$", "", str(entry.get("repo", "")).split("/")[-1].lower())
+
+    # A finetune keeps the name of the model it came from, and its shape.
+    family = max((e for e in catalog if base(e) and base(e) in stem.lower()),
+                 key=lambda e: len(base(e)), default=None)
+    same = family is not None and base(family) == stem.lower()
+    result: dict[str, object] = {
+        "path": str(path), "file": path.name, "folder": str(path.parent),
+        "name": str(family["name"]) if same and family else re.sub(r"[-_]+", " ", stem).strip(),
+        "id": str(family.get("id") or "") if same and family else "",
+        "quant": quant_of(path.name), "size": sum(sizes), "modified": modified,
+    }
+    # A safetensors checkpoint is quantized when it is first opened, so its
+    # size on disk says little about how it will run.
+    if m is not None and path.is_file():
+        active = float((family or {}).get("active") or active_share(stem))  # type: ignore[arg-type]
+        loaded = _loaded_bytes(sizes, family)
+        cpu = bool((family or {}).get("cpu"))
+        result["fit"] = fit(loaded, active < 1, replace(m, vram=0) if cpu else m, download=0)
+        result["estimate"] = estimate(loaded, m, active, cpu)
+        result["experts"] = active < 1 and not cpu and m.vram > 0  # shares the card with memory
+    if measured:
+        result["measured"] = measured
+    return result
 
 
 # -- Hugging Face ---------------------------------------------------------------------
@@ -451,10 +625,14 @@ def resolve_entry(entry: dict[str, object], m: Machine) -> dict[str, object]:
         return resolved
     projector = pick_projector(projectors) if entry.get("vision") else None
     size = variant.size + (projector.size if projector else 0)
+    loaded = _loaded_bytes([f.size for f in variant.files], entry)
+    active = float(entry.get("active") or active_share(str(entry["repo"])))  # type: ignore[arg-type]
+    cpu = bool(entry.get("cpu"))
     resolved.update(
         available=True, quant=variant.quant, size=size,
         files=[asdict(f) for f in variant.files] + ([asdict(projector)] if projector else []),
-        fit=fit(variant.size, bool(entry.get("moe")), m),
+        fit=fit(loaded, bool(entry.get("moe")), replace(m, vram=0) if cpu else m, download=size),
+        estimate=estimate(loaded, m, active, cpu),
     )
     return resolved
 
@@ -477,6 +655,48 @@ def _safe_path(path: str) -> bool:
         and "\0" not in path
 
 
+@functools.lru_cache(maxsize=512)
+def _header_has(path: str, size: int, mtime: int, limit: int, text: bytes) -> bool:
+    """Whether a GGUF's header names `text`; size and mtime only key the cache."""
+    try:
+        with open(path, "rb") as handle:
+            return text in handle.read(limit)
+    except OSError:
+        return False
+
+
+def header_names(path: Path, text: bytes, limit: int = 32 << 20) -> bool:
+    """Whether the start of a file holds `text`, such as a tensor's name."""
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    return _header_has(str(path), info.st_size, info.st_mtime_ns, limit, text)
+
+
+def guessers(model: Path) -> list[Path]:
+    """The MTP files in a model's folder that were made for it, the best first.
+
+    They are named after the model they go with ("mtp-MODEL.gguf"), and newer
+    ones guess better, so the one closest in name wins and then the newest.
+    """
+    stem = model_stem(model.name).lower().rstrip("-_.")
+    whole = _SPLIT.sub("", model.name).lower().removesuffix(".gguf")
+    found = []
+    try:
+        for path in model.parent.iterdir():
+            name = path.name.lower()
+            if (path == model or not name.startswith("mtp") or not name.endswith(".gguf")
+                    or stem not in name or not header_names(path, b".nextn.")):
+                continue
+            info = path.stat()
+            if info.st_size > 1 << 20:  # a failed download can still have a header
+                found.append((whole in name, info.st_mtime, path))
+    except OSError:
+        return []
+    return [path for _, _, path in sorted(found, key=lambda f: f[:2], reverse=True)]
+
+
 def _shards(gguf: Path) -> list[Path]:
     """The files that make up a model, given its first one."""
     split = _SPLIT.search(gguf.name)
@@ -487,6 +707,31 @@ def _shards(gguf: Path) -> list[Path]:
         other for other in gguf.parent.iterdir()
         if (match := _SPLIT.search(other.name)) and match.group(2) == count
         and other.name[:match.start()] == stem)
+
+
+# Repositories keep a file at most a few folders deep (publisher/model/Q4/x.gguf);
+# a models folder that also holds projects must not be read to the bottom.
+_DEPTH = 4
+_NEVER_MODELS = frozenset({"node_modules", "__pycache__", "site-packages", "venv", "build", "dist"})
+
+
+def _ggufs(folder: Path, depth: int = _DEPTH) -> list[Path]:
+    """The GGUF files in a folder of the models folder, in order."""
+    found, waiting = [], [(str(folder), 1)]
+    while waiting:
+        path, level = waiting.pop()
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if entry.name.lower().endswith(".gguf"):
+                        found.append(Path(entry.path))
+                    elif (level < depth and not entry.name.startswith(".")
+                          and entry.name.lower() not in _NEVER_MODELS
+                          and entry.is_dir(follow_symlinks=False)):
+                        waiting.append((entry.path, level + 1))
+        except OSError:
+            continue
+    return sorted(found)
 
 
 def library(models_dir: Path) -> list[dict[str, object]]:
@@ -502,7 +747,7 @@ def library(models_dir: Path) -> list[dict[str, object]]:
             meta = json.loads((folder / SIDECAR).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
-        for gguf in sorted(folder.rglob("*.gguf")):
+        for gguf in _ggufs(folder):
             name = gguf.name.lower()
             split = _SPLIT.search(gguf.name)
             if "mmproj" in name or (split and split.group(1) != "00001"):

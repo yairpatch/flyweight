@@ -43,6 +43,71 @@ class FitTests(unittest.TestCase):
         self.assertEqual(models.fit(5 * GB, False, full)["label"], "Not enough disk space")
 
 
+class EstimateTests(unittest.TestCase):
+    """The numbers the first page shows, against speeds recorded on real hardware."""
+
+    laptop = models.Machine(ram=62 * GB, vram=12227 * 2**20, gpu="RTX 5070 Ti Laptop",
+                            disk_free=500 * GB, gpu_bandwidth=672e9, ram_bandwidth=60e9)
+
+    def test_it_lands_near_recorded_speeds(self) -> None:
+        for loaded, active, low, high in (
+                (int(6.9e9), 1.0, 36, 48),       # 27B dense, all on the GPU: 41.7
+                (int(21.2e9), 3 / 35, 70, 105),  # Qwen4 35B-A3B without drafting: 80
+                (int(37e9), 7 / 95, 36, 54)):    # NemoChonk 95B-A7B: 42-50
+            speed = models.estimate(loaded, self.laptop, active)["tokens"]
+            self.assertTrue(low <= speed <= high, f"{loaded}: {speed}")
+
+    def test_a_dense_model_that_spills_is_slow_and_a_mixture_is_not(self) -> None:
+        dense = models.estimate(20 * GB, self.laptop)
+        mixture = models.estimate(20 * GB, self.laptop, active=0.1)
+        self.assertLess(dense["tokens"], 6)
+        self.assertGreater(mixture["tokens"], 60)
+        self.assertAlmostEqual(dense["gpu"], self.laptop.vram * 0.92)
+        self.assertGreater(dense["ram"], 8 * GB)
+
+    def test_a_processor_only_model_leaves_the_gpu_alone(self) -> None:
+        result = models.estimate(4 * GB, self.laptop, cpu=True)
+        self.assertEqual(result["gpu"], 0)
+        self.assertLess(result["tokens"], models.estimate(4 * GB, self.laptop)["tokens"])
+
+    def test_unknown_bandwidth_still_gives_a_number(self) -> None:
+        for vram in (0, 8 * GB, 24 * GB):
+            machine = models.Machine(ram=32 * GB, vram=vram, gpu="", disk_free=0)
+            self.assertGreater(models.estimate(3 * GB, machine)["tokens"], 0)
+
+    def test_names_say_how_much_of_a_mixture_is_active(self) -> None:
+        self.assertAlmostEqual(models.active_share("unsloth/Qwen3-30B-A3B-GGUF"), 0.1)
+        self.assertEqual(models.active_share("Qwen3-8B-Q4_K_M.gguf"), 1.0)
+
+
+class LocalModelTests(unittest.TestCase):
+    catalog: list[dict[str, object]] = [
+        {"id": "q4", "name": "Qwen4 35B-A3B", "repo": "unsloth/Qwen4-35B-A3B-GGUF", "table_shards": 1}]
+    machine = models.Machine(ram=62 * GB, vram=12 * GB, gpu="RTX", disk_free=0)
+
+    def test_a_file_is_matched_to_the_catalog_whatever_its_quantization(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+            first.write_bytes(b"GGUF" + b"\0" * 996)
+            (root / "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf").write_bytes(b"\0" * 500)
+            found = models.describe_local(first, self.catalog, self.machine, 97.5)
+            assert found is not None
+            self.assertEqual((found["id"], found["name"], found["quant"], found["size"], found["measured"]),
+                             ("q4", "Qwen4 35B-A3B", "UD-Q4_K_M", 1500, 97.5))
+            finetune = root / "Swift-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
+            finetune.write_bytes(b"GGUF")
+            other = models.describe_local(finetune, self.catalog, self.machine)
+            assert other is not None
+            self.assertEqual((other["id"], other["name"]), ("", "Swift Qwen4 35B A3B Uncensored"))
+            self.assertIsNone(models.describe_local(root / "gone.gguf", self.catalog, self.machine))
+
+    def test_the_table_kept_on_disk_is_not_counted_as_memory(self) -> None:
+        self.assertEqual(models._loaded_bytes([10, 5], self.catalog[0]), 10)
+        self.assertEqual(models._loaded_bytes([10], self.catalog[0]), 10)
+        self.assertEqual(models._loaded_bytes([10, 5], None), 15)
+
+
 class NamingTests(unittest.TestCase):
     def test_quantization_and_architecture(self) -> None:
         self.assertEqual(models.quant_of("Qwen3-8B-Q4_K_M.gguf"), "Q4_K_M")
@@ -137,6 +202,14 @@ class HubTests(unittest.TestCase):
     def files(self, repo: str = "org/Small-GGUF") -> list[dict]:
         return models.resolve_entry({"id": "x", "name": "x", "repo": repo, "quants": ["Q8_0"]},
                                     self.machine)["files"]
+
+    def test_projects_beside_the_models_are_not_read_to_the_bottom(self) -> None:
+        for name in ("lab/model/Q4/found.gguf", "repo/found-too.GGUF", "app/node_modules/x/no.gguf",
+                     "app/.git/no.gguf", "app/a/b/c/d/no.gguf"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"GGUF")
+        self.assertEqual({m["file"] for m in models.library(self.root)}, {"found.gguf", "found-too.GGUF"})
 
     def test_download_verifies_and_lands_in_the_library(self) -> None:
         queue, finished = self.downloads()
