@@ -76,8 +76,11 @@ int main() {
         expect(!asymmetric || !f.matmul_q8_tiled, f.type,
                "asymmetric K-quant carries a tiled kernel it cannot use");
 
-        // The Q8 argmax head is an optimization over the plain one.
-        expect(!f.lm_head_argmax_q8 || f.lm_head_argmax, f.type,
+        // The Q8 argmax head is an optimization over the plain one. Only the
+        // split table has no plain one: prepare splits a table only where the
+        // Q8 heads are on (qwen_head_may_split).
+        expect(!f.lm_head_argmax_q8 || f.lm_head_argmax ||
+                   f.type == v2::kQ80SplitType, f.type,
                "Q8 argmax head without the plain head");
 
         // Embedding kernels come in pairs, and the batch grid enum exists
