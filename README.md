@@ -13,7 +13,7 @@ option, a live monitor and benchmarks a click away. No terminal, Python or CUDA
 toolkit needed. **[Download it](#the-easy-way-download-the-app)**, or run
 `flyweight app` from a pip install.
 
-![Flyweight Desktop: the run bar, the sidebar, and the Server page listing every engine option with its flag and help](https://raw.githubusercontent.com/yairpatch/flyweight/main/docs/images/desktop-server.png)
+![Flyweight Desktop: the best model for this computer, an example answer at the speed to expect, how long everyday things take, and the other models from lighter to smarter](https://raw.githubusercontent.com/yairpatch/flyweight/main/docs/images/desktop-home.png)
 
 | Family | Formats | Highlights |
 | --- | --- | --- |
@@ -187,40 +187,66 @@ flyweight app                      # open it
 flyweight app --install-shortcut   # add it to the applications / Start menu
 ~~~
 
-Pick a model from the bar at the top, press **Start**, and chat. The bar stays
-on every page, with the model, its settings profile, the engine's state and
-Start/Stop. Seven pages sit beside it:
+The first page answers one question: which model should this computer run? It
+picks the best one and says what to expect from it here: an example answer
+written at the speed it should reply at, how long a quick question, a hard one
+and a page of text take, what it is good and weak at, and whether other apps
+still have room while it runs. The other models are one click away, from the
+lightest to the smartest, and one button downloads the model, starts it and
+opens the chat. Models already on disk are
+found and start right away.
 
-- **Chat**: conversations (saved on this computer, searchable, pinnable),
-  streaming answers with thinking, tool calls, images and attachments, plus
-  side panels for generation settings, tool definitions, raw requests and the
-  tokenizer. The image studio appears when an image model is configured. It
-  is built from the same components as the browser chat, so the two agree.
-- **Models**: recommendations for this computer, downloads, your library and
-  Hugging Face search (below).
-- **Server**: every `flyweight serve` option. The page is generated from the
-  CLI's own option definitions, so it always matches the installed engine.
-  Each option shows its flag and help text, marks changes and resets one at
-  a time, and options are searchable or filterable to "only changed". The
-  settings are saved per model, with one set as the default for new models.
-  A live command preview shows exactly what will run (copyable). You can
-  paste a `flyweight serve ...` line to import it. **Memory plan** runs
-  `flyweight plan` with these settings to show what lands on the GPU and in
-  RAM before you start, and a model card shows the architecture, parameter
-  count and quantization mix from `flyweight inspect`. **Find best settings**
-  runs `flyweight tune` at the context you choose (it stops the running
-  model first), shows every setup it tried, and applies the winner to the
-  model's settings with one click.
-- **Monitor**: decode speed per request, time to first token, GPU and system
-  memory, CPU and GPU load, the engine's own memory, KV, prompt, expert and
-  speculative-decoding cache statistics, and a table of recent requests.
-- **Tools**: `benchmark`, `generate`, `imatrix` and `transcript-audit` with
-  every option each takes. They can start from the model's server settings,
-  and show progress and results.
-- **Activity**: the engine's live log, filterable, with every command the
-  app ran.
-- **System**: `flyweight doctor`'s report with copyable fixes, GPU setup and
-  the app-menu shortcut.
+The speed is an estimate from the measured bandwidth of the card and of system
+memory. After a model's first longer reply the app shows the speed it really
+ran at, marked "measured here". Times that include thinking assume a typical
+amount of it, so they are a guide.
+
+From then on the app opens on an empty **chat**. The first message starts the
+model. Its name at the top switches to another one, *New chat* (or
+Ctrl+N) starts over, *Chats* holds earlier conversations, which stay on this
+computer, and *Options* asks a few plain
+questions: how much the model should remember, whether it thinks before it
+answers, how answers should sound, and whether to leave room on the graphics
+card for other apps. *Compare the choices* says what each answer means. Answers
+are saved per model. The ones that need a restart
+say so, with a button for it.
+
+**Use it in another app** shows the address and model name to paste into a
+coding tool, and a ready `opencode.json`.
+
+**Power user mode**, a switch in Options, adds *Advanced*:
+
+- **Options**: every `flyweight serve` option. Start from a goal, such as
+  *Get faster replies* or *It does not fit or does not start*, and see only the
+  options that help, or browse the groups. Each option has a plain name and
+  opens to say what it gives, what it costs, when to change it, whether it needs
+  a restart, and its flag. Rarely needed ones are one click further, and those
+  that do nothing for this model or computer are set aside with the reason.
+  *Your changes* lists what is no longer normal, each with an undo. The command
+  can be copied, a `flyweight serve ...` line can be pasted to take its options
+  over, and one set of options can be the default for new models. The list
+  comes from the CLI's own definitions, so a new option shows up even before it
+  has a plain name.
+- **Live**: tokens a second, time to the first word, prompt speed, graphics card
+  and system memory, the engine's caches, and a table of recent replies.
+- **Tools**: get the most out of the model (`tune --advise`, below), a speed test (`benchmark`), what
+  lands on the card and in memory (`plan`), the model's details (`inspect`),
+  `generate`, `imatrix` and `transcript-audit`, plus the chat's reply settings,
+  functions, raw requests and tokenizer.
+- **Log**: the engine's output and every command the app ran.
+
+*Make it faster* in Options asks what the model is used for, tries settings on
+this computer for about 5 or 20 minutes, and sorts what helped in two: gains
+that leave answers as exact as they were, which are switched on, and gains that
+cost something (exactness, memory of the conversation, thinking time), which
+stay off and say what is given up. The chosen set is timed together with a long
+text before it is saved, and *Undo* brings the old settings back. It says when
+another program is using the graphics card, and stops if one starts, or the
+computer is unplugged, during the test, because the numbers could no longer be
+compared.
+
+*Check my computer* in Options runs `flyweight doctor`, with copyable fixes, GPU
+setup and the app-menu shortcut.
 
 The app also handles the usual first-run problems:
 
@@ -229,18 +255,16 @@ The app also handles the usual first-run problems:
 - **Catches the wrong file.** Picking the vision projector (`mmproj-*.gguf`),
   part 2 of a split GGUF, the folder around a single GGUF, a half-downloaded
   file or a file inside a safetensors folder is either corrected or explained.
-  A projector found beside the model is offered as image input.
-- **Essentials first.** The Server page opens on the dozen options most
-  people change; the other fifty-odd are a click or a search away.
+  A projector found beside the model is offered as image input, and a Qwen4
+  model downloaded without its n-gram table uses one found beside it.
 - **No port clashes.** A busy port is skipped for the next free one.
 - **Failures in words.** When the engine stops, a one-line diagnosis names the
   fix: out of memory, port taken, CUDA toolkit missing, damaged file.
-- **Gets you a model.** *Get a model* measures memory, GPU and disk, then
+- **Gets you a model.** *All models* measures memory, GPU and disk, then
   lists recommended models with a plain verdict for each ("Runs fast on your
   GPU", "Runs well (GPU + memory)", "Too big for this computer") and a
   *Best match*. Downloads pause and resume, are verified against Hugging
-  Face's SHA-256, land in `~/Flyweight Models` (changeable), and are selected
-  for the next Start when done. A search box finds any GGUF on Hugging Face and marks
+  Face's SHA-256 and land in `~/Flyweight Models` (changeable). A search box finds any GGUF on Hugging Face and marks
   architectures Flyweight cannot run. The recommended list is
   `src/flyweight/model_catalog.json`; the app reads it from the main branch,
   so edits reach installed apps without a release. `HF_ENDPOINT` points at a
@@ -647,7 +671,7 @@ drafting request answers as a non-drafting one would.
 | `flyweight benchmark MODEL` | preparation, prefill and steady decode timings as JSON (`--chat`, `--iterations`, `--cold-cache`) |
 | `flyweight inspect MODEL` | metadata, resolved config and tensor list as JSON |
 | `flyweight plan MODEL` | load with serve's placement flags and print where weights, KV and experts went in VRAM and RAM (`--json`); serve prints the same at startup |
-| `flyweight tune MODEL --context N` | find the fastest serve settings for this model on this machine by timing real servers: expert placement, KV precision, MTP drafts, dense requant, prefill paths, CPU threads, expert paging, tried one at a time and kept only when a win repeats; the winner is checked against a prompt that fills the context (`--goal balanced\|prefill\|decode`, `--time-limit` minutes, default 20, `--skip`, `--json`) |
+| `flyweight tune MODEL --context N` | find the fastest serve settings for this model on this machine by timing real servers: expert placement, KV precision, MTP drafts, dense requant, prefill paths, CPU threads, expert paging, tried one at a time and kept only when a win repeats; the winner is checked against a prompt that fills the context (`--goal balanced\|prefill\|decode`, `--time-limit` minutes, default 20, `--skip`, `--json`). `--advise chat\|code\|documents` reports on each setting instead: what it gains in that kind of work, and what you give up for it; `--check` only times the given settings and tries a long text |
 | `flyweight imatrix MODEL --text FILE` | gather an importance matrix |
 | `flyweight probe MODEL` | run a few tokens and dump runtime counters |
 | `flyweight doctor` | check the install |

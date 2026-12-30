@@ -299,10 +299,10 @@ _SENTENCES = (
 )
 
 
-def filler(tokens: int, chars_per_token: float) -> str:
+def filler(tokens: int, chars_per_token: float, nonce: str = "") -> str:
     """Roughly `tokens` tokens of varied prose, opened by a nonce."""
     want = int(tokens * chars_per_token)
-    parts = [f"[{uuid.uuid4()}]"]
+    parts = [f"[{nonce or uuid.uuid4()}]"]
     size, i = 0, 0
     while size < want:
         sentence = f"{i + 1}. {_SENTENCES[i % len(_SENTENCES)]}"
@@ -387,10 +387,14 @@ class Server:
                 "messages": [{"role": "user", "content": prompt}]}
         started = time.perf_counter()
         first: float | None = None
+        limit = timeout
         last = started
         usage: dict[str, Any] = {}
         with self._request("/v1/chat/completions", body, timeout=timeout) as response:
             for raw in response:
+                # The socket's timeout is per read; a slow reply would pass it forever.
+                if time.perf_counter() - started > limit:
+                    raise TimeoutError(f"took longer than {limit:.0f}s")
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     continue
@@ -414,6 +418,31 @@ class Server:
             raise RuntimeError("the server streamed no tokens")
         return (first - started, last - first, int(usage.get("prompt_tokens") or 0),
                 int(usage.get("completion_tokens") or 0))
+
+    def time_thinking(self, prompt: str, max_tokens: int, timeout: float) -> tuple[float, float, int]:
+        """(seconds of thinking, of the whole reply, tokens) for one question."""
+        body = {"model": "local", "stream": True, "max_tokens": max_tokens,
+                "temperature": 0.0, "stream_options": {"include_usage": True},
+                "messages": [{"role": "user", "content": prompt}]}
+        first = thought = last = 0.0
+        tokens = 0
+        with self._request("/v1/chat/completions", body, timeout=timeout) as response:
+            for raw in response:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:") or line.endswith("[DONE]"):
+                    continue
+                try:
+                    event = json.loads(line[5:])
+                except ValueError:
+                    continue
+                tokens = int((event.get("usage") or {}).get("completion_tokens") or tokens)
+                delta = (event.get("choices") or [{}])[0].get("delta") or {}
+                if delta.get("reasoning_content") or delta.get("content"):
+                    last = time.perf_counter()
+                    first = first or last
+                    if delta.get("reasoning_content"):
+                        thought = last
+        return (thought - first if thought else 0.0), last - first, tokens
 
     def stop(self) -> None:
         if self.process.poll() is None:
@@ -439,6 +468,13 @@ class Bench:
         self.chars_per_token = 4.0
         self.last_health: dict[str, Any] = {}
 
+    limit = 0.0  # seconds one request may take; 0 for hours
+    question = "Write a long, detailed essay on how these ideas fit together."
+
+    def text(self, tokens: int) -> str:
+        """Text of about this length, never the same twice."""
+        return filler(tokens, self.chars_per_token)
+
     def _calibrate(self, sent: str, prompt_tokens: int) -> None:
         if prompt_tokens > 100:
             self.chars_per_token = max(1.0, len(sent) / prompt_tokens)
@@ -449,14 +485,14 @@ class Bench:
         try:
             try:
                 load = server.wait_ready()
-                warm = filler(min(1024, self.prompt_tokens), self.chars_per_token)
-                _, _, sent_tokens, _ = server.stream(warm, 32, timeout=1800)
+                warm = self.text(min(1024, self.prompt_tokens))
+                _, _, sent_tokens, _ = server.stream(warm, 32, timeout=self.limit or 1800)
                 self._calibrate(warm, sent_tokens)
                 rows = []
                 for _ in range(self.repeats):
-                    prompt = filler(self.prompt_tokens, self.chars_per_token) + \
-                        "\n\nWrite a long, detailed essay on how these ideas fit together."
-                    rows.append(server.stream(prompt, self.decode_tokens, timeout=3600))
+                    prompt = self.text(self.prompt_tokens) + "\n\n" + self.question
+                    rows.append(server.stream(prompt, self.decode_tokens,
+                                              timeout=self.limit or 3600))
                 health = server.health()
             except (RuntimeError, OSError, urllib.error.URLError, ValueError) as error:
                 detail = str(error)
@@ -473,13 +509,14 @@ class Bench:
                            load, int(statistics.median(r[2] for r in rows)),
                            int(statistics.median(r[3] for r in rows)), health=health)
 
-    def holds_context(self, values: dict[str, Any]) -> tuple[bool, str]:
-        """Load `values` and run a prompt that fills the context."""
+    def holds_context(self, values: dict[str, Any], most: int = 0) -> tuple[bool, str]:
+        """Load `values` and run a prompt that fills the context, or `most` tokens of it."""
         server = Server(self.build_argv(values), self.api_key, self.load_timeout)
         try:
             server.wait_ready()
             tokens = max(256, int((self.context - 64) * 0.92) - 32)
-            server.stream(filler(tokens, self.chars_per_token), 16, timeout=7200)
+            server.stream(filler(min(tokens, most or tokens), self.chars_per_token), 16,
+                          timeout=7200)
             return True, ""
         except (RuntimeError, OSError, urllib.error.URLError, ValueError) as error:
             return False, server.failure() if server.process.poll() is not None else str(error)
@@ -649,8 +686,15 @@ def main(args: Any) -> int:
     context = int(args.context_window)
 
     def argv_for(values: dict[str, Any]) -> list[str]:
-        return build_argv("serve", {**values, "context_window": context}, spec,
+        # --advise also tries a shorter context, which is then one of the values.
+        return build_argv("serve", {"context_window": context, **values}, spec,
                           positional={"model": model})
+
+    if args.advise or args.check:
+        from . import advise
+
+        signal.signal(signal.SIGTERM, _interrupt)
+        return advise.main(args, base, argv_for, api_key)
 
     prompt_tokens = args.prompt_tokens or max(256, min(4096, context // 2))
     prompt_tokens = min(prompt_tokens, context - args.decode_tokens - 64)

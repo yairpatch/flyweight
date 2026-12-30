@@ -73,8 +73,10 @@ class Settings:
     model: str = ""
     open_chat: bool = True
     recent_models: list[str] = field(default_factory=list)
+    power_user: bool = False    # show every engine option, live numbers, tools and the log
     models_dir: str = ""        # where "Get a model" downloads to; "" = ~/Flyweight Models
     profiles: dict[str, dict[str, object]] = field(default_factory=dict)
+    speeds: dict[str, float] = field(default_factory=dict)  # tokens/s seen here, by model path
 
     @classmethod
     def from_dict(cls, data: object) -> "Settings":
@@ -93,7 +95,11 @@ class Settings:
                 continue
             value = data[spec.name]
             default = getattr(settings, spec.name)
-            if isinstance(default, bool):
+            if spec.name == "speeds":
+                ok = isinstance(value, dict) and all(
+                    isinstance(k, str) and isinstance(v, (int, float)) and v > 0
+                    for k, v in value.items())
+            elif isinstance(default, bool):
                 ok = isinstance(value, bool)
             elif isinstance(default, list):
                 ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
@@ -120,6 +126,9 @@ class Settings:
                 legacy[EXTRA_KEY] = data["extra_args"]
             if legacy:
                 settings.profiles[""] = legacy
+        if "power_user" not in data:
+            # Someone who has changed engine options before keeps them in sight.
+            settings.power_user = any(settings.profiles.values())
         return settings
 
     def profile(self, model: str | None = None) -> dict[str, object]:
@@ -177,6 +186,7 @@ class ModelCheck:
     path: str = ""          # what to pass to serve (may differ from the pick)
     message: str = ""
     mmproj: str = ""        # a vision projector found beside the model
+    ple: str = ""           # the word table, when it is a file of its own beside the model
 
 
 def _find_mmproj(directory: Path) -> str:
@@ -187,6 +197,40 @@ def _find_mmproj(directory: Path) -> str:
     except OSError:
         return ""
     return str(candidates[0]) if candidates else ""
+
+
+_WORD_TABLE = b"per_layer_token_embd.weight"
+
+
+def _find_word_table(model: Path) -> str:
+    """The n-gram table of a Qwen4 model that came without it, from its folder.
+
+    Publishers ship the table alone in the last shard, and again as a file of
+    its own at several precisions, so a main file is often downloaded without
+    one. A table counts when its name starts like the model's: the shard of
+    another quantization will do, the one of another model will not.
+    """
+    if not models.header_names(model, b"qwen4exp.ple.layers"):
+        return ""
+    split = _SPLIT_PART.search(model.name)
+    stem = model.name[:split.start()] if split else ""
+    found = []
+    try:
+        files = [p for p in model.parent.iterdir() if p.suffix.lower() == ".gguf" and p.is_file()]
+        for path in files:
+            own = path == model or bool(split and path.name.startswith(stem + "-0"))
+            base = re.sub(r"[-_.](ngram|engram|ple)$", "", models.model_stem(path.name), flags=re.IGNORECASE)
+            if not own and not model.name.lower().startswith(base.lower()):
+                continue
+            # A table's own header is a few hundred bytes; a model's holds its vocabulary.
+            if not models.header_names(path, _WORD_TABLE, 32 << 20 if own else 1 << 20):
+                continue
+            if own:
+                return ""  # it has its table
+            found.append((len(base), not _SPLIT_PART.search(path.name), path.stat().st_size, str(path)))
+    except OSError:
+        return ""
+    return max(found)[-1] if found else ""
 
 
 def check_model(raw: str) -> ModelCheck:
@@ -248,7 +292,7 @@ def check_model(raw: str) -> ModelCheck:
         if first.exists():
             return ModelCheck(True, "gguf", str(first),
                               f"Split model: using the first part, {first.name}.",
-                              _find_mmproj(path.parent))
+                              _find_mmproj(path.parent), _find_word_table(first))
         return ModelCheck(False, message=f"{path.name} is part {int(split.group(1))} "
                                          "of a split model and part 1 is missing.")
     try:
@@ -262,7 +306,7 @@ def check_model(raw: str) -> ModelCheck:
     size = path.stat().st_size
     shown = f"{size / 2**30:.1f} GiB" if size >= 2**30 else f"{size / 2**20:.0f} MiB"
     return ModelCheck(True, "gguf", str(path), f"GGUF model, {shown}.",
-                      _find_mmproj(path.parent))
+                      _find_mmproj(path.parent), _find_word_table(path))
 
 
 # --------------------------------------------------------------------------
@@ -318,13 +362,16 @@ def command_arguments(command: str, values: dict[str, object], model: ModelCheck
     One profile drives serve, the plan preview and the benchmark alike;
     options a command lacks are skipped. A safetensors folder always gets a
     --quant (the CLI's `ask` would wait on a terminal the app does not have),
-    and a projector found beside the model is used unless switched off.
+    a projector found beside the model is used unless switched off, and so is
+    the word table of a model that came without one.
     """
     merged: dict[str, object] = {k: v for k, v in values.items() if not k.startswith("_")}
     if model.kind == "safetensors" and not merged.get("quant"):
         merged["quant"] = "Q6_K"
     if model.mmproj and values.get(AUTO_MMPROJ_KEY, True) and not merged.get("mmproj"):
         merged["mmproj"] = model.mmproj
+    if model.ple and not merged.get("ple"):
+        merged["ple"] = model.ple
     merged.update(overrides or {})
     spec = _schema(command)
     if "mmproj" not in engine_options.options_of(spec):
@@ -401,16 +448,21 @@ def take_api_key(arguments: list[str]) -> tuple[list[str], str]:
 _HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("out of memory", "cuda_error_out_of_memory", "does not fit", "cannot hold",
       "hiperroroutofmemory", "not enough memory"),
-     "The model does not fit in memory. Try a smaller context length, "
-     "'Keep experts on the CPU' under Advanced, or a smaller quantization."),
+     "The model does not fit in memory. Close other apps that use the "
+     "graphics card, choose a lighter model, or let it remember less "
+     "in Options."),
     (("address already in use", "only one usage of each socket address"),
      "The port is taken by another program. Choose a different port."),
     (("cuda_fp16.h", "nvrtc", "cuda headers", "cuda toolkit"),
      "The NVIDIA CUDA toolkit is missing or incomplete. Install it (see "
-     "'Check this computer'), or choose 'CPU only' as the device."),
+     "Options > Check my computer), or choose 'CPU only' as the device."),
     (("native library", "not built", "flyweight_native"),
      "The engine's native library is missing. Reinstall with "
      "'pip install --force-reinstall flyweight-llm'."),
+    (("names ple layers but carries no",),
+     "This model needs its word table, which is a separate file: the model's "
+     "last part, or one with 'ngram' in its name. Download it from the same "
+     "page into the model's folder and start again."),
     (("invalid gguf", "truncated", "unexpected end of file", "unexpected eof",
       "bad magic"),
      "The model file is damaged or incomplete. Download it again."),
@@ -445,8 +497,8 @@ def explain_failure(log: str) -> str:
             return hint
     said = last_error(log)
     reason = f"It said: {said}. " if said else ""
-    return (reason + "'Check this computer' may name a missing piece; the "
-            "log has the details.")
+    return (reason + "The check under Options > Check my computer may name a missing piece, "
+            "and the log has the details.")
 
 
 @dataclass
@@ -570,6 +622,9 @@ def summarize_inspect(data: dict) -> dict[str, object]:
             config.get("architecture") or "", "format": model.get("format") or "",
             "file_size": model.get("file_size"), "tensor_count": len(tensors),
             "parameters": params, "quant_mix": mix[:8],
+            # Its own guesser: the block that drafts the next tokens.
+            "guesser": any(re.search(r"\bnextn\b|\bmtp\b", str(t.get("name") or ""))
+                           for t in tensors if isinstance(t, dict)),
             "config": {k: config.get(k) for k in keep if config.get(k) not in (None, 0, 0.0)}}
 
 
@@ -884,7 +939,15 @@ class Controller:
         self.requests: list[dict[str, object]] = []   # the engine's request table, parsed
         self.jobs = Jobs(self._job_finished)
         self.inspected: dict[str, tuple[float, object]] = {}
-        self._library: tuple[float, list[dict[str, object]]] = (0.0, [])
+        self._library: tuple[float, list[dict[str, object]]] = (0.0, [])   # when to look again
+        self._looking = threading.Lock()
+        self._look_asked = 0
+        self._local: tuple[float, list[dict[str, object]]] = (0.0, [])
+        self.running_model = ""          # what the engine was started with
+        self.running_choice = ""         # the same model as it was chosen: its options' key
+        self.running_values: dict[str, object] = {}   # the options it was started with
+        self.next_model = ""             # what replaces it once it has stopped
+        self.start_when_done: set[str] = set()   # download jobs that end in a start
         self.downloads = models.Downloads(self.models_dir, self._download_done)
 
     # -- models ------------------------------------------------------------------
@@ -905,28 +968,94 @@ class Controller:
             resolved = [models.resolve_entry(entry, machine) for entry in entries]
             with self.lock:
                 self.machine, self.catalog = machine, resolved
+                self._local = (0.0, [])
         finally:
             with self.lock:
                 self.catalog_loading = False
 
     def library(self) -> list[dict[str, object]]:
-        stamp, cached = self._library
+        """The models in the models folder, as of the last look.
+
+        Never waits: that folder can be a whole Downloads folder, and the page
+        shows nothing until its first snapshot. A new look runs beside it.
+        """
+        due, known = self._library
+        if time.monotonic() >= due and self._looking.acquire(blocking=False):
+            threading.Thread(target=self._look, daemon=True).start()
+        return known
+
+    def _look(self) -> None:
+        """Read the models folder; the caller holds `_looking`."""
+        try:
+            while True:
+                asked, started = self._look_asked, time.monotonic()
+                found = models.library(self.models_dir())
+                for model in found:
+                    check_model(str(model["path"]))  # reads its header; remembered
+                took = time.monotonic() - started
+                self._library = (time.monotonic() + max(15.0, 30 * took), found)
+                self._local = (0.0, [])
+                if asked == self._look_asked:
+                    return
+        finally:
+            self._looking.release()
+
+    def _look_again(self) -> None:
+        """The folder changed: read it now, also when a look is under way."""
+        self._look_asked += 1
+        self._library = (0.0, self._library[1])
+        self._local = (0.0, [])
+        self.library()
+
+    def local_models(self) -> list[dict[str, object]]:
+        """Every model on this computer the app knows of: downloads, the ones
+        opened from other folders, and the selected one."""
+        stamp, cached = self._local
         if time.monotonic() - stamp < 3:
             return cached
-        found = models.library(self.models_dir())
-        self._library = (time.monotonic(), found)
-        return found
+        with self.lock:
+            paths = [str(m["path"]) for m in self.library()]
+            paths += [p for p in (self.settings.model, *self.settings.recent_models) if p]
+            speeds, catalog, machine = dict(self.settings.speeds), self.catalog, self.machine
+        found: dict[str, dict[str, object]] = {}
+        for raw in paths:
+            check = check_model(raw)
+            if not check.ok or check.path in found:
+                continue
+            described = models.describe_local(Path(check.path), catalog, machine,
+                                              speeds.get(check.path))
+            if described is not None:
+                found[check.path] = described
+        result = list(found.values())
+        self._local = (time.monotonic(), result)
+        return result
+
+    def _record_speed(self, row: dict[str, object]) -> None:
+        """Learn a model's real speed from the replies it writes here."""
+        out, rate = row.get("out"), row.get("rate")
+        if not isinstance(out, float) or not isinstance(rate, float) or out < 64 or rate <= 0:
+            return  # too short to say anything
+        before = self.settings.speeds.get(self.running_model)
+        speed = rate if before is None else before * 0.7 + rate * 0.3
+        self.settings.speeds[self.running_model] = round(speed, 1)
+        save_settings(self.settings, self.settings_path)
 
     def _download_done(self, job: "models.Job") -> None:
-        self._library = (0.0, [])
+        self._look_again()
         with self.lock:
             self.log(f"Downloaded {job.name}.", "ok")
+            wanted = job.id in self.start_when_done
+            self.start_when_done.discard(job.id)
             if self.engine is None:
                 self.settings.model = job.result
                 save_settings(self.settings, self.settings_path)
-                self.notice = f"{job.name} is ready. Press Start in the bar at the top."
-            else:
-                self.notice = f"{job.name} is downloaded. Stop the current model to switch."
+                self.notice = f"{job.name} is ready."
+                if wanted:
+                    result = self.start()
+                    if not result["ok"]:
+                        self.status, self.hint = "failed", str(result["error"])
+            else:  # never cut off a chat that is going on
+                self.notice = f"{job.name} is downloaded. Click the model's name to switch to it."
 
     def download(self, body: dict[str, object]) -> dict[str, object]:
         entry_id = body.get("id")
@@ -948,7 +1077,10 @@ class Controller:
             return {"ok": False, "error": f"Not enough disk space: this needs "
                                           f"{total / 2**30:.1f} GB in {self.models_dir()}."}
         try:
-            job = self.downloads.add(repo, name or repo.split("/")[-1], files)  # type: ignore[arg-type]
+            with self.lock:  # so that its end cannot come before the note to start it
+                job = self.downloads.add(repo, name or repo.split("/")[-1], files)  # type: ignore[arg-type]
+                if body.get("start"):
+                    self.start_when_done.add(job.id)
         except ValueError as error:
             return {"ok": False, "error": str(error)}
         self.log(f"Downloading {job.name} from Hugging Face ({total / 2**30:.1f} GB).", "note")
@@ -961,6 +1093,56 @@ class Controller:
         self.update_settings({"model": path})
         return {"ok": True}
 
+    def run_model(self, path: str) -> dict[str, object]:
+        """Chat with this model: start it, first stopping another one."""
+        check = check_model(path)
+        if not check.ok:
+            return {"ok": False, "error": check.message}
+        with self.lock:
+            if self.next_model:
+                return {"ok": False, "error": "Already switching models."}
+            if self.engine is None:
+                self.update_settings({"model": check.path})
+                return self.start()
+            if self.running_model == check.path and self.status in ("loading", "running"):
+                return {"ok": True}
+            self.next_model = check.path
+        threading.Thread(target=self._switch, args=(check.path,), daemon=True).start()
+        return {"ok": True}
+
+    def restart(self) -> dict[str, object]:
+        """Start the running model again, with the options as they are now."""
+        with self.lock:
+            if self.next_model:
+                return {"ok": False, "error": "Already restarting."}
+            if self.engine is None:
+                return self.start()
+            path = self.running_choice
+            self.next_model = self.running_model
+        threading.Thread(target=self._switch, args=(path,), daemon=True).start()
+        return {"ok": True}
+
+    def pending_options(self) -> list[str]:
+        """The options changed since the running model started."""
+        if self.engine is None:
+            return []
+        now, then = self.settings.profile(self.running_choice), self.running_values
+        return sorted(k for k in now.keys() | then.keys() if now.get(k) != then.get(k))
+
+    def _switch(self, path: str) -> None:
+        self.stop(wait=True)
+        deadline = time.monotonic() + 15
+        while self.engine is not None and time.monotonic() < deadline:
+            time.sleep(0.05)  # its exit is reported by the thread reading its output
+        with self.lock:
+            self.next_model = ""
+            self.update_settings({"model": path})
+            result = self.start()
+            if not result["ok"]:
+                self.log(str(result["error"]), "error")
+                if self.engine is None:
+                    self.status, self.hint = "failed", str(result["error"])
+
     def delete_model(self, path: str) -> dict[str, object]:
         with self.lock:
             if self.engine is not None and self.settings.model == path:
@@ -969,8 +1151,10 @@ class Controller:
             models.delete_model(self.models_dir(), path)
         except (OSError, ValueError) as error:
             return {"ok": False, "error": str(error)}
-        self._library = (0.0, [])
+        self._library = (0.0, [m for m in self._library[1] if m["path"] != path])
+        self._look_again()
         with self.lock:
+            self.settings.speeds.pop(path, None)
             if self.settings.model == path:
                 self.settings.model = ""
             self.settings.recent_models = [m for m in self.settings.recent_models if m != path]
@@ -1033,6 +1217,7 @@ class Controller:
                 row = sysmon.parse_request_row(text)
                 if row is not None:
                     row["at"] = time.time()
+                    self._record_speed(row)
                     self.requests.append(row)
                     del self.requests[:-500]
                 lowered = text.lower()
@@ -1076,12 +1261,17 @@ class Controller:
         with self.lock:
             merged = {**asdict(self.settings), **changes}
             merged["recent_models"] = self.settings.recent_models  # not the page's to set
+            merged["speeds"] = self.settings.speeds
+            self._local = (0.0, [])
             self.settings = Settings.from_dict(merged)
             save_settings(self.settings, self.settings_path)
 
     def forget_model(self, model: str) -> None:
         with self.lock:
             self.settings.recent_models = [m for m in self.settings.recent_models if m != model]
+            if self.settings.model == model and self.engine is None:
+                self.settings.model = ""
+            self._local = (0.0, [])
             save_settings(self.settings, self.settings_path)
 
     # -- verbs -------------------------------------------------------------
@@ -1106,6 +1296,8 @@ class Controller:
             port = pick_port(wanted, "0.0.0.0" if bind not in ("127.0.0.1", "localhost") else bind)
             if port != wanted:
                 self.log(f"Port {wanted} is busy; using {port} instead.", "note")
+            self.running_model, self.running_choice = check.path, self.settings.model
+            self.running_values = values
             remember_model(self.settings, check.path)
             save_settings(self.settings, self.settings_path)
             arguments, self.api_key = take_api_key(serve_arguments(self.settings, check, port))
@@ -1220,6 +1412,9 @@ class Controller:
                 "update": self.updater.snapshot(),
                 "driverUrl": gpu_setup.DRIVER_DOWNLOAD_URL,
                 "notice": self._take_notice(),
+                "runningModel": self.running_model if self.engine is not None else "",
+                "nextModel": self.next_model,
+                "pending": self.pending_options(),
                 "models": {
                     "machine": asdict(self.machine) if self.machine else None,
                     "summary": self.machine.summary() if self.machine else "",
@@ -1227,6 +1422,7 @@ class Controller:
                     "loading": self.catalog_loading,
                     "downloads": self.downloads.snapshot(),
                     "library": self.library(),
+                    "local": self.local_models(),
                     "dir": str(self.models_dir()),
                 },
             }
@@ -1298,6 +1494,29 @@ class Controller:
             return {"ok": False, "error": str(error)}
         self.log(f"$ flyweight {' '.join(shlex.quote(a) for a in argv)}", "note")
         return {"ok": True, "job": job.id}
+
+    def tune_ready(self) -> dict[str, object]:
+        """What decides whether a settings search now would measure anything true."""
+        programs = sysmon.gpu_programs()
+        used = None
+        if self.engine is not None:
+            # The engine is on the list too; it stops before the search starts.
+            programs = {p for p in programs if not p.lower().startswith(("python", "flyweight"))}
+        elif cards := sysmon.gpus():
+            used = int(float(cards[0].get("used") or 0))  # type: ignore[arg-type]
+        check, profile = check_model(self.settings.model), self.settings.profile()
+        guesser = file = ""
+        if check.ok:
+            path = Path(check.path)
+            files = models.guessers(path)
+            if profile.get("mtp_model"):
+                guesser = "used"
+            elif files:
+                guesser, file = "found", files[0].name
+            elif models.header_names(path, b".nextn."):
+                guesser = "inside"
+        return {"programs": sorted(programs), "used": used, "plugged": sysmon.on_mains(),
+                "guesser": guesser, "file": file}
 
     def _job_finished(self, job: Job) -> None:
         if job.command == "inspect" and job.state == "done" and len(job.argv) > 1:
@@ -1688,6 +1907,8 @@ def make_server(controller: Controller, token: str, picker=None, port: int = 0):
                     return {"ok": True, "repo": models.repo_details(repo, machine)}
                 except models.HubError as error:
                     return {"ok": False, "error": f"{repo}: {error}"}
+            if verb == "run":
+                return controller.run_model(str(body.get("path", "")))
             if verb == "use":
                 return controller.use_model(str(body.get("path", "")))
             if verb == "delete":
@@ -1709,7 +1930,7 @@ def make_server(controller: Controller, token: str, picker=None, port: int = 0):
                     return {"ok": False, "error": "No folder dialog is available here."}
                 if chosen:
                     controller.update_settings({"models_dir": chosen})
-                    controller._library = (0.0, [])
+                    controller._look_again()
                 return {"ok": True, "path": chosen}
             return {"ok": False, "error": "unknown"}
 
@@ -1737,6 +1958,8 @@ def make_server(controller: Controller, token: str, picker=None, port: int = 0):
                 self._json(200, {"ok": True})
             elif path == "/api/start":
                 self._json(200, controller.start())
+            elif path == "/api/restart":
+                self._json(200, controller.restart())
             elif path == "/api/stop":
                 controller.stop()
                 self._json(200, {"ok": True})
@@ -1753,8 +1976,8 @@ def make_server(controller: Controller, token: str, picker=None, port: int = 0):
                     controller.log(f"The file dialog could not open: {error}", "error")
                     self._json(200, {"ok": False, "error":
                                      "The file dialog could not open (details in "
-                                     "Activity). Paste the model's path into the "
-                                     "box under the buttons instead."})
+                                     "the log). Put the model in the models "
+                                     "folder instead and it appears by itself."})
                     return
                 if chosen:
                     controller.update_settings({"model": chosen})
@@ -1808,6 +2031,8 @@ def make_server(controller: Controller, token: str, picker=None, port: int = 0):
                 self._json(200, controller.run_job(
                     str(body.get("command", "")), job_values,
                     {str(k): str(v) for k, v in job_positional.items()}))
+            elif path == "/api/tune/ready":
+                self._json(200, controller.tune_ready())
             elif path == "/api/jobs/cancel":
                 controller.jobs.cancel(str(body.get("id", "")))
                 self._json(200, {"ok": True})

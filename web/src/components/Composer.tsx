@@ -22,14 +22,24 @@ function reasoningCycle(efforts: ReasoningEffort[]): Array<{ thinking: boolean; 
   ];
 }
 
-export function Composer() {
+/** A calmer message box for Flyweight Desktop, where Options holds the rest. */
+export interface ComposerHost {
+  placeholder: string;
+  onSend: (text: string, attachments: Attachment[]) => void;
+  /** Why files cannot be attached now, or "". */
+  noFiles: string;
+  showTools: boolean;
+}
+
+export function Composer({ host }: { host?: ComposerHost } = {}) {
   const draft = useStore((state) => state.draft);
   const setDraft = useStore((state) => state.setDraft);
   const pendingAttachments = useStore((state) => state.pendingAttachments);
   const setPendingAttachments = useStore((state) => state.setPendingAttachments);
   const sendMessage = useStore((state) => state.sendMessage);
   const stopGeneration = useStore((state) => state.stopGeneration);
-  const generating = useStore((state) => Boolean(state.generating));
+  // The desktop app can write in one chat while another one is still answering.
+  const generating = useStore((state) => Boolean(state.generating) && (!host || state.generating?.conversationId === state.activeId));
   const canStopThinking = useStore(
     (state) =>
       Boolean(state.generating?.requestId) &&
@@ -70,7 +80,7 @@ export function Composer() {
 
   // Live token count for the draft, debounced; skipped when offline.
   useEffect(() => {
-    if (!draft.trim() || status === "offline" || status === "locked") {
+    if (host || !draft.trim() || status === "offline" || status === "locked") {
       setTokenCount(null);
       return;
     }
@@ -78,10 +88,14 @@ export function Composer() {
       api.tokenize(draft).then((result) => setTokenCount(result.count)).catch(() => setTokenCount(null));
     }, 400);
     return () => window.clearTimeout(timer);
-  }, [draft, status]);
+  }, [draft, status, Boolean(host)]);
 
   const attach = async (files: File[]) => {
     if (!files.length) return;
+    if (host?.noFiles) {
+      toast(host.noFiles, "info");
+      return;
+    }
     const room = MAX_ATTACHMENTS - pendingAttachments.length;
     if (room <= 0) {
       toast(`A turn takes at most ${MAX_ATTACHMENTS} attachments`, "error");
@@ -116,7 +130,8 @@ export function Composer() {
   const submit = () => {
     if (generating || reading) return;
     if (!draft.trim() && !usable.length) return;
-    void sendMessage(draft, pendingAttachments);
+    if (host) host.onSend(draft, pendingAttachments);
+    else void sendMessage(draft, pendingAttachments);
   };
 
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -170,7 +185,7 @@ export function Composer() {
         <textarea
           ref={textarea}
           className="composer__input"
-          placeholder={status === "locked" ? "Enter the API key in settings to start" : "Message the model…"}
+          placeholder={host?.placeholder ?? (status === "locked" ? "Enter the API key in settings to start" : "Message the model…")}
           value={draft}
           rows={1}
           onChange={(event) => setDraft(event.target.value)}
@@ -185,37 +200,38 @@ export function Composer() {
         />
         <div className="composer__bar">
           <div className="composer__chips">
-            <button className={`chip chip--button${settings.thinking ? " chip--on" : ""}`} onClick={cycleReasoning} aria-pressed={settings.thinking} title="Cycle thinking level">
+            {!host && <button className={`chip chip--button${settings.thinking ? " chip--on" : ""}`} onClick={cycleReasoning} aria-pressed={settings.thinking} title="Cycle thinking level">
               <Brain size={13} /> {cycle[reasoningIndex].label}
-            </button>
-            <button className={`chip chip--button${enabledTools ? " chip--on" : ""}`} onClick={() => setPanel("tools")} title="Tools">
+            </button>}
+            {(!host || host.showTools || enabledTools > 0) && <button className={`chip chip--button${enabledTools ? " chip--on" : ""}`} onClick={() => setPanel("tools")} title="Tools">
               <Wrench size={13} /> {enabledTools ? `${enabledTools} tool${enabledTools === 1 ? "" : "s"}` : "Tools"}
-            </button>
+            </button>}
             {settings.responseFormat !== "text" && (
               <button className="chip chip--button chip--on" onClick={() => setPanel("settings")} title="Response format">
                 <Braces size={13} /> {settings.responseFormat === "json_object" ? "JSON" : "JSON schema"}
               </button>
             )}
-            <select className="chip chip--select" value={settings.protocol} onChange={(event) => updateSettings({ protocol: event.target.value as typeof settings.protocol })} aria-label="API protocol" title="API protocol used for this conversation">
+            {!host && <select className="chip chip--select" value={settings.protocol} onChange={(event) => updateSettings({ protocol: event.target.value as typeof settings.protocol })} aria-label="API protocol" title="API protocol used for this conversation">
               {(Object.keys(PROTOCOL_LABELS) as Array<keyof typeof PROTOCOL_LABELS>).map((key) => (
                 <option key={key} value={key}>
                   {PROTOCOL_LABELS[key]}
                 </option>
               ))}
-            </select>
+            </select>}
             <button
-              className="chip chip--button"
+              className="chip chip--button composer__attach"
               onClick={() => fileInput.current?.click()}
-              disabled={reading > 0}
-              title={vision ? "Attach files: images, PDF, Word, Excel, text and code" : "Attach files: PDF, Word, Excel, text and code (no vision tower for images)"}
+              disabled={reading > 0 || Boolean(host?.noFiles)}
+              aria-label="Attach files"
+              title={host?.noFiles ? host.noFiles : vision ? "Attach files: images, PDF, Word, Excel, text and code" : "Attach files: PDF, Word, Excel, text and code (no vision tower for images)"}
             >
               <Paperclip size={13} /> {reading > 0 ? "Reading…" : "Attach"}
             </button>
             <input ref={fileInput} type="file" accept={ACCEPT_ATTRIBUTE} multiple hidden onChange={(event) => { void attach(filesFrom(event.target.files)); event.target.value = ""; }} />
           </div>
           <div className="composer__right">
-            {tokenCount !== null && <span className="composer__count" title="Tokens in the draft">{tokenCount} tok</span>}
-            {canStopThinking && (
+            {!host && tokenCount !== null && <span className="composer__count" title="Tokens in the draft">{tokenCount} tok</span>}
+            {generating && canStopThinking && (
               <button className="chip chip--button chip--on" onClick={() => void stopThinking()} title="Close the thinking block and answer now">
                 <Zap size={13} /> Answer now
               </button>
@@ -232,7 +248,7 @@ export function Composer() {
           </div>
         </div>
       </div>
-      <p className="composer__hint">Enter to send · Shift+Enter for a new line · Ctrl+K for commands</p>
+      {!host && <p className="composer__hint">Enter to send · Shift+Enter for a new line · Ctrl+K for commands</p>}
     </div>
   );
 }

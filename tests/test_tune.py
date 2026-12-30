@@ -137,6 +137,10 @@ class CommandTests(unittest.TestCase):
                                      "--kv-dtype", "q8_0", "--cpu-threads", "8"])
         base = tune.base_values(vars(args), options_of(schema("serve")))
         self.assertEqual(base, {"kv_dtype": "q8_0", "cpu_threads": 8})
+        args = _parser().parse_args(["tune", "m.gguf", "--advise", "code", "--reasoning-effort", "none",
+                                     "--thinking-budget", "512"])
+        self.assertEqual(tune.base_values(vars(args), options_of(schema("serve"))),
+                         {"reasoning_effort": "none", "thinking_budget": 512})
 
     def test_the_report_names_the_command_to_run(self) -> None:
         report = {

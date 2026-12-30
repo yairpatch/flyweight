@@ -1268,6 +1268,8 @@ examples:
       generation speed at a 32K context
   flyweight tune moe.gguf --context 65536 --goal prefill --time-limit 40
   flyweight tune model.gguf --context 16384 --skip mtp --json
+  flyweight tune model.gguf --context 65536 --advise code --time-limit 5
+      what each setting gains for coding, and what it costs
 
 Settings are tried one at a time from the ones given (any serve option may be
 passed and is kept), most consequential first, and only those that apply to
@@ -1289,6 +1291,15 @@ Stop any other server using the GPU first: it changes what fits.\
         "--goal", choices=("balanced", "prefill", "decode"), default="balanced",
         help="what fastest means: prompt processing and generation equally, "
              "or mostly one of them",
+    )
+    search.add_argument(
+        "--advise", choices=("chat", "code", "documents"), default=None,
+        help="instead of one winner, say for each setting what it gains in "
+             "this kind of work and what you give up for it",
+    )
+    search.add_argument(
+        "--check", action="store_true",
+        help="only time the given settings, and see that a long prompt fits",
     )
     search.add_argument(
         "--time-limit", type=float, default=20.0, metavar="MIN",
@@ -1330,6 +1341,15 @@ Stop any other server using the GPU first: it changes what fits.\
         tune.add_argument_group("backend", "Which processor runs the model.")
     )
     _add_runtime_options(tune, serving=True, cache_default=AUTO_PROMPT_CACHE_MIB)
+    thinking = tune.add_argument_group("thinking", "As for serve; kept in every setup.")
+    thinking.add_argument(
+        "--reasoning-effort", choices=("none", "low", "medium", "high", "xhigh"), default=None,
+        help="how much the model thinks; none also skips timing a hard question",
+    )
+    thinking.add_argument(
+        "--thinking-budget", type=int, default=None, metavar="N",
+        help="thinking-token cap",
+    )
 
     imatrix = _add_command(
         commands, "imatrix",

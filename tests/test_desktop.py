@@ -8,10 +8,12 @@ exists to remove, so they are pinned here.
 from __future__ import annotations
 
 import json
+import re
 import os
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -51,6 +53,35 @@ class ModelCheckTests(unittest.TestCase):
         check = desktop.check_model(str(self.root / "m.gguf"))
         self.assertFalse(check.ok)
         self.assertIn("not a valid GGUF", check.message)
+
+    def test_a_model_without_its_word_table_gets_the_one_beside_it(self) -> None:
+        def write(name: str, *names: str) -> Path:
+            path = self.root / name
+            path.write_bytes(b"GGUF" + b"\0" * 20 + " ".join(names).encode())
+            return path
+
+        needs, table = "qwen4exp.ple.layers", "per_layer_token_embd.weight"
+        alone = write("Qwen4-35B-A3B-NVFP4-Q8.gguf", needs)
+        split = write("Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf", needs)
+        other = write("Llama-8B-Q4_K_M.gguf", "llama.block_count")
+        self.assertEqual("", desktop.check_model(str(alone)).ple)
+        # Another model's table is no use; the last part of another quantization is.
+        write("Swift-Qwen4-35B-A3B-Q4_K_M-00002-of-00002.gguf", table)
+        self.assertEqual("", desktop.check_model(str(alone)).ple)
+        part = write("Qwen4-35B-A3B-Q4_K_M-00002-of-00002.gguf", table)
+        self.assertEqual(str(part), desktop.check_model(str(alone)).ple)
+        ngram = write("Qwen4-35B-A3B-ngram-Q8_0.gguf", table)
+        for model in (alone, split):
+            check = desktop.check_model(str(model))
+            self.assertEqual(str(ngram), check.ple)
+            args = desktop.command_arguments("serve", {}, check)
+            self.assertEqual(ngram, _parser().parse_args(args).ple)
+            args = desktop.command_arguments("serve", {"ple": str(part)}, check)
+            self.assertEqual(part, _parser().parse_args(args).ple)
+        # Once its own last part is there, the model needs no other file.
+        write("Qwen4-35B-A3B-Q6_K-00002-of-00002.gguf", table)
+        self.assertEqual("", desktop.check_model(str(split)).ple)
+        self.assertEqual("", desktop.check_model(str(other)).ple)
 
     def test_the_vision_projector_is_not_the_model_but_is_found_beside_it(self) -> None:
         projector = _gguf(self.root / "mmproj-F16.gguf")
@@ -212,6 +243,13 @@ class SettingsTests(unittest.TestCase):
             desktop.AUTO_MMPROJ_KEY: False, desktop.EXTRA_KEY: "--parallel 2"})
         self.assertEqual(settings.profile("/other.gguf"), settings.profile())
 
+    def test_power_user_mode_is_on_only_for_someone_who_has_changed_options(self) -> None:
+        self.assertFalse(desktop.Settings.from_dict({"model": "/m.gguf"}).power_user)
+        self.assertFalse(desktop.Settings.from_dict({"profiles": {"/m.gguf": {}}}).power_user)
+        changed = {"profiles": {"/m.gguf": {"context_window": 65536}}}
+        self.assertTrue(desktop.Settings.from_dict(changed).power_user)
+        self.assertFalse(desktop.Settings.from_dict({**changed, "power_user": False}).power_user)
+
     def test_recent_models_are_unique_newest_first_and_bounded(self) -> None:
         settings = desktop.Settings()
         for name in ["a", "b", "a", *map(str, range(10))]:
@@ -225,6 +263,7 @@ class ExplanationTests(unittest.TestCase):
             "V2Error: CUDA_ERROR_OUT_OF_MEMORY while allocating": "does not fit",
             "OSError: [Errno 98] Address already in use": "port",
             "cannot find cuda_fp16.h under CUDA_PATH": "CUDA toolkit",
+            "flyweight: qwen4exp GGUF names PLE layers but carries no per_layer_token_embd": "word table",
         }
         for log, expected in cases.items():
             self.assertIn(expected, desktop.explain_failure(log))
@@ -456,6 +495,32 @@ class LocalApiTests(unittest.TestCase):
         self.assertFalse(refused["ok"])  # type: ignore[index]
         self.assertIn("settings search", refused["error"])  # type: ignore[index]
 
+    def test_the_advice_and_its_check_are_the_tune_command(self) -> None:
+        self.controller.update_settings({"model": str(self.model)})
+        started: list[list[str]] = []
+        with patch.object(self.controller.jobs, "run", side_effect=lambda c, argv, title, env=None: (
+                started.append(argv), desktop.Job("tune-2", c, title, argv))[1]):
+            for values in ({"advise": "code", "time_limit": 5}, {"check": True, "mtp_drafts": 7}):
+                self.assertTrue(self.call("/api/jobs/run", {"command": "tune", "values": values})[1]["ok"])  # type: ignore[index]
+        self.assertEqual(started[0][started[0].index("--advise") + 1], "code")
+        self.assertNotIn("--check", started[0])
+        self.assertIn("--check", started[1])
+        self.assertEqual(started[1][started[1].index("--mtp-drafts") + 1], "7")
+
+    def test_what_gets_in_the_way_of_a_settings_search_is_known_first(self) -> None:
+        self.controller.update_settings({"model": str(self.model)})
+        guesser = self.model.with_name(f"mtp-{self.model.name}")
+        guesser.write_bytes(b"GGUF blk.0.nextn.eh_proj" + bytes(2 << 20))
+        with patch.object(desktop.sysmon, "gpu_programs", return_value={"Blender", "Python"}), \
+                patch.object(desktop.sysmon, "gpus", return_value=[{"used": 3 << 30}]), \
+                patch.object(desktop.sysmon, "on_mains", return_value=False):
+            _, ready = self.call("/api/tune/ready", {})
+            self.assertEqual(ready, {"programs": ["Blender", "Python"], "used": 3 << 30, "plugged": False,
+                                     "guesser": "found", "file": guesser.name})
+            # The engine itself is on the card's list; it stops before the search.
+            with patch.object(self.controller, "engine", object()):
+                self.assertEqual(self.controller.tune_ready()["programs"], ["Blender"])
+
     def test_the_api_needs_the_token_and_a_loopback_host(self) -> None:
         self.assertEqual(self.call("/api/state", token="wrong")[0], 403)
         self.assertEqual(self.call("/api/start", {}, token="")[0], 403)
@@ -523,6 +588,28 @@ class LocalApiTests(unittest.TestCase):
         self.assertEqual(parser_dests - dests, {"help", "quiet", "verbose"})
         self.assertIn("benchmark", schemas)  # type: ignore[operator]
 
+    def test_folders_get_a_folder_picker(self) -> None:
+        kinds = {o["dest"]: o["kind"] for g in desktop._schema("serve")["groups"] for o in g["options"]}
+        self.assertEqual("dir", kinds["prompt_cache_dir"])
+        self.assertEqual("path", kinds["mmproj"])
+
+    def test_inspect_says_whether_the_model_can_guess_ahead(self) -> None:
+        def guesser(name: str) -> object:
+            return desktop.summarize_inspect({"tensors": [{"name": name, "shape": [2], "size": 8}]})["guesser"]
+        self.assertTrue(guesser("blk.40.nextn.eh_proj.weight"))
+        self.assertFalse(guesser("blk.40.attn_q.weight"))
+
+    def test_every_serve_option_has_a_plain_name_in_the_app(self) -> None:
+        source = Path(__file__).parents[1] / "web" / "src" / "desktop" / "options.ts"
+        if not source.is_file():
+            self.skipTest("needs the web sources")
+        named = {dest for dests in re.findall(r"^    \{ id: \"\w+\", dests: \[([^\]]*)\]",
+                                              source.read_text(encoding="utf-8"), re.M)
+                 for dest in re.findall(r"\"(\w+)\"", dests)}
+        known = {o["dest"] for g in desktop._schema("serve")["groups"] for o in g["options"]
+                 if not o["positional"]}
+        self.assertEqual(known, named)
+
     def test_the_monitor_reads_the_request_table(self) -> None:
         self.controller.put(("line", "08:34:28  chat           71      0%   2.4s       8    43.1  length         2.5s"))
         _, monitor = self.call("/api/monitor")
@@ -547,7 +634,7 @@ class LocalApiTests(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         _, result = self.call("/api/browse", {"kind": "file"})
         self.assertFalse(result["ok"])  # type: ignore[index]
-        self.assertIn("Paste", result["error"])  # type: ignore[index]
+        self.assertIn("models folder", result["error"])  # type: ignore[index]
         self.assertTrue(any("could not open" in text for _, text, _ in self.controller.logs))
 
     def test_start_refuses_a_bad_model_without_spawning(self) -> None:
@@ -580,6 +667,69 @@ class LocalApiTests(unittest.TestCase):
         self.assertIn("does not fit", self.controller.hint)
         _, state = self.call("/api/state?since=0")
         self.assertTrue(any("OUT_OF_MEMORY" in line["text"] for line in state["logs"]))  # type: ignore[index]
+
+    def test_running_another_model_stops_the_first_and_waits_for_it(self) -> None:
+        second = self.root / "second.gguf"
+        second.write_bytes(self.model.read_bytes())
+        with patch.object(desktop, "Engine") as engine, \
+                patch.object(desktop.Controller, "_wait_ready"):
+            self.call("/api/models/run", {"path": str(self.model)})
+            self.assertEqual(self.controller.running_model, str(self.model))
+            _, again = self.call("/api/models/run", {"path": str(self.model)})
+            self.assertTrue(again["ok"])  # type: ignore[index]
+            self.assertEqual(engine.call_count, 1)
+
+            def stopped(*_: object) -> None:
+                engine.return_value.stopping = True
+                self.controller.put(("exit", 1))
+
+            engine.return_value.stop.side_effect = stopped
+            _, result = self.call("/api/models/run", {"path": str(second)})
+            self.assertTrue(result["ok"])  # type: ignore[index]
+            deadline = time.monotonic() + 10
+            while engine.call_count < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertEqual(engine.call_args.args[0][:2], ["serve", str(second)])
+        self.assertEqual((self.controller.settings.model, self.controller.next_model), (str(second), ""))
+
+    def test_changed_options_wait_for_a_restart_that_keeps_them(self) -> None:
+        with patch.object(desktop, "Engine") as engine, \
+                patch.object(desktop.Controller, "_wait_ready"):
+            self.call("/api/models/run", {"path": str(self.model)})
+            _, state = self.call("/api/state")
+            self.assertEqual(state["pending"], [])  # type: ignore[index]
+            self.call("/api/profile", {"values": {"context_window": 65536}})
+            _, state = self.call("/api/state")
+            self.assertEqual(state["pending"], ["context_window"])  # type: ignore[index]
+
+            def stopped(*_: object) -> None:
+                engine.return_value.stopping = True
+                self.controller.put(("exit", 1))
+
+            engine.return_value.stop.side_effect = stopped
+            _, result = self.call("/api/restart", {})
+            self.assertTrue(result["ok"])  # type: ignore[index]
+            deadline = time.monotonic() + 10
+            while engine.call_count < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertIn("65536", engine.call_args.args[0])
+        _, state = self.call("/api/state")
+        self.assertEqual((state["pending"], state["nextModel"]), ([], ""))  # type: ignore[index]
+
+    def test_a_models_speed_is_learned_from_its_replies(self) -> None:
+        self.controller.running_model = str(self.model)
+        self.controller.update_settings({"model": str(self.model)})
+        row = "08:34:28  chat           71      0%   2.4s     {out}    {rate}  stop           2.5s"
+        self.controller.put(("line", row.format(out="   8", rate="43.1")))
+        self.assertEqual(self.controller.settings.speeds, {})  # too short to count
+        self.controller.put(("line", row.format(out=" 200", rate="40.0")))
+        self.controller.put(("line", row.format(out=" 200", rate="60.0")))
+        self.controller.update_settings({"speeds": {}})        # not the page's to set
+        self.assertEqual(self.controller.settings.speeds, {str(self.model): 46.0})
+        self.assertEqual(desktop.load_settings(self.controller.settings_path).speeds,
+                         {str(self.model): 46.0})
+        _, state = self.call("/api/state")
+        self.assertEqual(state["models"]["local"][0]["measured"], 46.0)  # type: ignore[index]
 
     def test_an_update_is_downloaded_and_installed_from_the_page(self) -> None:
         import hashlib
@@ -633,20 +783,53 @@ class LocalApiTests(unittest.TestCase):
                 self.controller.catalog = [models.resolve_entry(
                     {"id": "tiny", "name": "Tiny", "repo": "org/Tiny-GGUF", "quants": ["Q8_0"]},
                     machine)]
-                _, result = self.call("/api/models/download", {"id": "tiny"})
-                self.assertTrue(result["ok"])  # type: ignore[index]
-                deadline = time.monotonic() + 20
-                while not self.controller.settings.model and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                with patch.object(desktop.Controller, "start", return_value={"ok": True}) as start:
+                    _, result = self.call("/api/models/download", {"id": "tiny", "start": True})
+                    self.assertTrue(result["ok"])  # type: ignore[index]
+                    deadline = time.monotonic() + 20
+                    while not start.called and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                start.assert_called_once()
             expected = self.root / "models" / "org__Tiny-GGUF" / "Tiny-Q8_0.gguf"
             self.assertEqual(self.controller.settings.model, str(expected))
             self.assertTrue(desktop.check_model(str(expected)).ok)
-            _, state = self.call("/api/state")
+            while True:  # the folder is read beside the snapshots
+                _, state = self.call("/api/state")
+                if state["models"]["library"] or time.monotonic() > deadline:  # type: ignore[index]
+                    break
+                time.sleep(0.05)
             self.assertEqual(state["models"]["library"][0]["name"], "Tiny")  # type: ignore[index]
             _, refused = self.call("/api/models/download", {"repo": "../x", "files": []})
             self.assertFalse(refused["ok"])  # type: ignore[index]
         finally:
             hub.stop()
+
+    def test_the_page_never_waits_for_the_models_folder(self) -> None:
+        reading, finish = threading.Event(), threading.Event()
+        looks: list[Path] = []
+
+        def slow(folder: Path) -> list[dict[str, object]]:
+            looks.append(folder)
+            reading.set()
+            finish.wait(10)
+            return [{"path": str(self.model), "name": "Slow"}]
+
+        self.controller.update_settings({"model": str(self.model)})
+        with patch.object(desktop.models, "library", side_effect=slow):
+            self.controller._look_again()
+            self.assertTrue(reading.wait(10))
+            _, state = self.call("/api/state")     # answers while the folder is still being read
+            self.assertTrue(state["model"]["ok"])  # type: ignore[index]
+            self.assertEqual(state["models"]["library"], [])  # type: ignore[index]
+            self.controller._look_again()          # changed meanwhile: read once more
+            finish.set()
+            deadline = time.monotonic() + 10
+            while (len(looks) < 2 or not self.controller.library()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(self.controller.library()[0]["name"], "Slow")
+            for _ in range(5):
+                self.call("/api/state")
+            self.assertEqual(len(looks), 2)        # and not again with every snapshot
 
     def test_the_doctor_report_reaches_the_page(self) -> None:
         self.controller.put(("doctor-line", "[FAIL] native runtime: not built"))
