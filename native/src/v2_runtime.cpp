@@ -845,6 +845,7 @@ struct QwenTaskImages {
 
 struct QwenPrefillSnapshot {
     std::uint64_t device = 0;
+    void* host = nullptr;  // set when the buffer is mapped host memory
     std::vector<std::uint32_t> tokens;
     std::vector<QwenImageSpan> image_spans;
     std::uint32_t last_output = 0;
@@ -1306,6 +1307,19 @@ struct FlyweightV2QwenRuntime {
     // go to the expert cache. Tied embeddings must stay resident: lm_head reads
     // the whole matrix every token.
     bool embeddings_host_resident = false;
+    // The table in mapped host memory: a kernel gathers a row over the bus from
+    // `device_tensors`, so nothing is staged and a draft chain keeps picking
+    // its next row on the device.
+    bool token_table_mapped = false;
+    void* token_table_host = nullptr;
+    // Checkpoints in mapped host memory; qwen_copy_vector writes them directly.
+    bool snapshots_on_host = false;
+    // The system would not lock that memory: prepare asks for a retry, which
+    // keeps the table and the checkpoints in VRAM.
+    bool host_tables_disabled = false;
+    bool host_tables_retry = false;
+    // Sparse layers never stage more than a short dense window.
+    bool short_kv_stage = false;
     std::uint64_t embedding_row_bytes = 0;
     std::uint64_t embedding_stage = 0;        // device scratch, capacity rows
     std::uint64_t embedding_stage_bytes = 0;
@@ -1624,6 +1638,9 @@ struct FlyweightV2QwenRuntime {
     // Uses of each expert by replies alone, of any sequence, halved every
     // expert_seed::kReplyHalfLifeTokens; see qwen_seed_prefill_experts.
     std::vector<float> reply_expert_uses;
+    // The same counts without the decay, since the model was loaded: what
+    // flyweight_v2_qwen_expert_profile_read hands out for the next run.
+    std::vector<float> run_expert_uses;
     std::uint64_t reply_expert_since_halving = 0;
     std::uint64_t reply_expert_halving_routes = 0;
     std::vector<std::uint16_t> expert_transitions;
@@ -1741,6 +1758,28 @@ struct FlyweightV2QwenRuntime {
     // sampler's own scratch (decode-layout regions) may overlap them there.
     // 8 x hidden floats, allocated on first use, freed with the device state.
     std::uint64_t mtp_sampling_rows = 0;
+    // The sampler's candidates, brought back with the words they belong to.
+    // QwenPickRequest sets `pick_want` around a forward whose words will be
+    // sampled: its head writes the scores too, the card keeps each row's best
+    // `pick_want`, and the pass's own sync delivers them. Without them the
+    // sampler reads the whole head again, and syncs, for every word.
+    std::uint32_t pick_want = 0;
+    std::uint32_t pick_count = 0;     // candidates held per row, 0 = none
+    std::uint32_t pick_rows = 0;
+    std::uint32_t pick_row = 0;       // the row the sampler reads next
+    std::uint64_t pick_device = 0;    // QwenPickLayout, allocated on first use
+    void* pick_host = nullptr;        // mapped: tokens, then scores
+    std::uint64_t pick_host_device = 0;
+    bool pick_failed = false;
+    // Pinned ring behind qwen_table_upload: two halves, each with an event for
+    // the last kernel that reads it.
+    void* table_ring = nullptr;
+    std::uint64_t table_ring_device = 0;
+    std::uint64_t table_ring_used = 0;
+    int table_ring_half = 0;
+    std::uint64_t table_ring_event[2] = {0, 0};
+    bool table_ring_recorded[2] = {false, false};
+    bool table_ring_failed = false;
     // The draft head's full logits (vocabulary floats) and its argmax +
     // probability pair, for FLYWEIGHT_MTP_MIN_P's confidence gate. Allocated
     // on first gated draft, freed with the device state.
@@ -2614,6 +2653,9 @@ QwenExpertHistory& record_expert_access(
         if (runtime.reply_expert_uses.size() != runtime.expert_history.size())
             runtime.reply_expert_uses.assign(runtime.expert_history.size(), 0.0f);
         runtime.reply_expert_uses[index] += 1.0f;
+        if (runtime.run_expert_uses.size() != runtime.expert_history.size())
+            runtime.run_expert_uses.assign(runtime.expert_history.size(), 0.0f);
+        runtime.run_expert_uses[index] += 1.0f;
         if (++runtime.reply_expert_since_halving >= runtime.reply_expert_halving_routes &&
             runtime.reply_expert_halving_routes) {
             for (auto& uses : runtime.reply_expert_uses) uses *= 0.5f;
@@ -2919,6 +2961,17 @@ static const std::vector<QwenImageSpan>& qwen_slot_spans(
                                            : runtime.sequences[slot].image_spans;
 }
 
+static void qwen_free_snapshot(QwenPrefillSnapshot& snapshot) {
+    if (snapshot.host) flyweight_gpu_host_free(snapshot.host);
+    else flyweight_gpu_free(snapshot.device);
+    snapshot.host = nullptr;
+    snapshot.device = 0;
+}
+
+static std::uint64_t qwen_snapshot_device_bytes(const FlyweightV2QwenRuntime& runtime) {
+    return runtime.snapshots_on_host ? 0 : runtime.prefill_snapshot_bytes;
+}
+
 void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     // The CPU-expert thread reads the model and the host staging: stop it
     // before either goes.
@@ -2984,6 +3037,24 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     flyweight_gpu_host_free(runtime.embedding_host);
     flyweight_gpu_free(runtime.mtp_sampling_rows);
     runtime.mtp_sampling_rows = 0;
+    flyweight_gpu_free(runtime.pick_device);
+    runtime.pick_device = 0;
+    if (runtime.pick_host) flyweight_gpu_host_free(runtime.pick_host);
+    runtime.pick_host = nullptr;
+    runtime.pick_host_device = 0;
+    runtime.pick_failed = false;
+    if (runtime.table_ring) flyweight_gpu_host_free(runtime.table_ring);
+    runtime.table_ring = nullptr;
+    runtime.table_ring_device = 0;
+    runtime.table_ring_used = 0;
+    runtime.table_ring_half = 0;
+    runtime.table_ring_failed = false;
+    for (int half = 0; half < 2; ++half) {
+        if (runtime.table_ring_event[half])
+            flyweight_gpu_event_destroy(runtime.table_ring_event[half]);
+        runtime.table_ring_event[half] = 0;
+        runtime.table_ring_recorded[half] = false;
+    }
     flyweight_gpu_free(runtime.mtp_draft_logits);
     runtime.mtp_draft_logits = 0;
     flyweight_gpu_free(runtime.mtp_draft_top);
@@ -3005,11 +3076,14 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     runtime.embedding_stage_bytes = 0;
     runtime.embedding_row_index = 0;
     runtime.embeddings_host_resident = false;
+    if (runtime.token_table_host) flyweight_gpu_host_free(runtime.token_table_host);
+    runtime.token_table_host = nullptr;
+    runtime.token_table_mapped = false;
     // The active slot's checkpoint pool is mirrored in runtime.prefill_snapshots;
     // inactive slots keep theirs in sequences[i]. Each buffer lives in exactly
     // one of the two, so freeing both frees every buffer once.
     for (auto& snapshot : runtime.prefill_snapshots) {
-        flyweight_gpu_free(snapshot.device);
+        qwen_free_snapshot(snapshot);
         snapshot = QwenPrefillSnapshot{};
     }
     runtime.prefill_snapshot_bytes = 0;
@@ -3045,7 +3119,7 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     // runtime.state aliases sequences[active].state; free each slot's arena +
     // its checkpoint pool once.
     for (auto& seq : runtime.sequences) {
-        for (auto& snapshot : seq.prefill_snapshots) flyweight_gpu_free(snapshot.device);
+        for (auto& snapshot : seq.prefill_snapshots) qwen_free_snapshot(snapshot);
         flyweight_gpu_free(seq.state);
         seq.state = 0;
     }
@@ -3231,6 +3305,7 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     runtime.whole_expert_layer_slots.clear();
     runtime.expert_history.clear();
     runtime.reply_expert_uses.clear();
+    runtime.run_expert_uses.clear();
     runtime.reply_expert_since_halving = 0;
     runtime.expert_residency.clear();
     runtime.mova_history.clear();
@@ -8383,6 +8458,163 @@ int qwen_matvec_driver(
 const char* qwen_q8_lm_head_kernel(std::uint32_t type) {
     const auto* format = flyweight::v2::qwen_format(type);
     return format ? format->lm_head_argmax_q8 : nullptr;
+}
+
+// Its twin that reads the table once for up to nine rows
+// (FLYWEIGHT_Q8_LM_HEAD_ROWS), or null where the module has none.
+const char* qwen_q8_lm_head_rows_kernel(std::uint32_t type, int rows) {
+    const char* base = qwen_q8_lm_head_kernel(type);
+    if (!base) return nullptr;
+    static std::map<std::string, std::string> interned[3];
+    const int variant = rows <= 2 ? 0 : (rows <= 4 ? 1 : 2);
+    static const char* const suffixes[] = {"_rows_r2", "_rows_r4", "_rows"};
+    auto it = interned[variant].find(base);
+    if (it == interned[variant].end())
+        it = interned[variant].emplace(base, std::string(base) + suffixes[variant]).first;
+    return flyweight_gpu_kernel_available(it->second.c_str()) ? it->second.c_str() : nullptr;
+}
+
+// Device memory behind QwenPickRequest: nine rows of scores and the scratch of
+// the four sampling_rows_* kernels.
+struct QwenPickLayout {
+    static constexpr int kRows = 9;
+    static constexpr int kCollected = 1024;   // as sampling_rows_collect
+    std::uint64_t scores, maxima, floors, counts, tokens, values, bytes;
+    int groups;
+    QwenPickLayout(std::uint64_t base, std::uint64_t vocabulary) {
+        groups = static_cast<int>((vocabulary + 255) / 256);
+        std::uint64_t next = base;
+        const auto take = [&](std::uint64_t size) {
+            const auto at = next;
+            next += (size + 255) / 256 * 256;
+            return at;
+        };
+        scores = take(kRows * vocabulary * sizeof(float));
+        maxima = take(kRows * static_cast<std::uint64_t>(groups) * sizeof(std::uint32_t));
+        floors = take(kRows * sizeof(std::uint32_t));
+        counts = take(kRows * sizeof(std::uint32_t));
+        tokens = take(kRows * kCollected * sizeof(std::int32_t));
+        values = take(kRows * kCollected * sizeof(float));
+        bytes = next - base;
+    }
+};
+
+// A small host table for a kernel further down the compute stream. As an upload
+// it would hold its place in the card's host-to-device copy queue until that
+// stream reached it, and every later copy waits behind it: the next layer's
+// experts, sent ahead on the prefetch stream, only moved once the compute
+// stream had run dry (16 ms a layer on Qwen4-35B-A3B), and the host stalled
+// with them, these tables being pageable. A kernel reads them from pinned
+// memory instead, in the same order, with nothing in the copy queue.
+// FLYWEIGHT_TABLE_RING=0 uploads them as before.
+bool qwen_table_ring_enabled() {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("FLYWEIGHT_TABLE_RING");
+        return !setting || setting[0] != '0';
+    }();
+    return enabled;
+}
+
+int qwen_table_upload(FlyweightV2QwenRuntime& runtime, std::uint64_t destination,
+                      const void* source, std::uint64_t bytes) {
+    constexpr std::uint64_t kHalf = 8ULL * 1024 * 1024;
+    if (!runtime.table_ring && !runtime.table_ring_failed)
+        runtime.table_ring_failed = !qwen_table_ring_enabled() || flyweight_backend_is_cpu() ||
+            !flyweight_gpu_kernel_available("qwen_copy_vector") ||
+            flyweight_gpu_event_create(&runtime.table_ring_event[0]) != 0 ||
+            flyweight_gpu_event_create(&runtime.table_ring_event[1]) != 0 ||
+            flyweight_gpu_host_alloc_mapped(2 * kHalf, &runtime.table_ring,
+                                            &runtime.table_ring_device) != 0;
+    if (runtime.table_ring_failed || bytes > kHalf || bytes % sizeof(float))
+        return flyweight_gpu_upload(destination, source, bytes, runtime.stream);
+    if (runtime.table_ring_used + bytes > kHalf) {
+        const int next = 1 - runtime.table_ring_half;
+        if (flyweight_gpu_event_record(
+                runtime.table_ring_event[runtime.table_ring_half], runtime.stream) != 0)
+            return -2;
+        runtime.table_ring_recorded[runtime.table_ring_half] = true;
+        // Its last reader is several layers back.
+        if (runtime.table_ring_recorded[next] &&
+            flyweight_gpu_event_sync(runtime.table_ring_event[next]) != 0)
+            return -2;
+        runtime.table_ring_half = next;
+        runtime.table_ring_used = 0;
+    }
+    const auto offset = static_cast<std::uint64_t>(runtime.table_ring_half) * kHalf +
+        runtime.table_ring_used;
+    std::memcpy(static_cast<std::uint8_t*>(runtime.table_ring) + offset, source,
+                static_cast<std::size_t>(bytes));
+    runtime.table_ring_used += (bytes + 63) / 64 * 64;
+    std::uint64_t from = runtime.table_ring_device + offset;
+    int count = static_cast<int>(bytes / sizeof(float));
+    void* arguments[] = {&from, &destination, &count};
+    return flyweight_gpu_launch_named("qwen_copy_vector",
+        static_cast<std::uint32_t>((count + 255) / 256), 1, 256, 0,
+        runtime.stream, arguments);
+}
+
+// The same for results on their way back: `bytes` at `source` to `offset` in the
+// host staging memory, readable once an event recorded after this has passed.
+// Under WDDM downloads and uploads share one queue, so a download holds the
+// next layer's experts back just as an upload does.
+int qwen_table_download(FlyweightV2QwenRuntime& runtime, std::uint64_t offset,
+                        std::uint64_t source, std::uint64_t bytes) {
+    if (!qwen_table_ring_enabled() || flyweight_backend_is_cpu() ||
+        !runtime.host_staging_device || bytes % sizeof(float) ||
+        !flyweight_gpu_kernel_available("qwen_copy_vector"))
+        return flyweight_gpu_download(
+            static_cast<std::uint8_t*>(runtime.host_staging) + offset, source, bytes,
+            runtime.stream);
+    std::uint64_t to = runtime.host_staging_device + offset;
+    int count = static_cast<int>(bytes / sizeof(float));
+    void* arguments[] = {&source, &to, &count};
+    return flyweight_gpu_launch_named("qwen_copy_vector",
+        static_cast<std::uint32_t>((count + 255) / 256), 1, 256, 0,
+        runtime.stream, arguments);
+}
+
+// Memory for the picks, on first use. False leaves the sampler on its own path.
+bool qwen_pick_reserve(FlyweightV2QwenRuntime& runtime) {
+    if (runtime.pick_device && runtime.pick_host) return true;
+    if (runtime.pick_failed || flyweight_backend_is_cpu()) return false;
+    const QwenPickLayout layout(0, runtime.model->config.vocabulary_size);
+    const auto host_bytes = QwenPickLayout::kRows *
+        flyweight::v2::workspace::kSamplingTopKCapacity *
+        (sizeof(std::uint32_t) + sizeof(float));
+    runtime.pick_failed = layout.groups > QwenPickLayout::kCollected ||
+        !flyweight_gpu_kernel_available("sampling_rows_finish") ||
+        flyweight_gpu_alloc(layout.bytes, &runtime.pick_device) != 0 ||
+        flyweight_gpu_host_alloc_mapped(host_bytes, &runtime.pick_host,
+                                        &runtime.pick_host_device) != 0;
+    return !runtime.pick_failed;
+}
+
+// Behind a head that wrote `rows` rows of scores: each row's best `pick_want`,
+// straight into host memory. They are there once the stream has been synced.
+void qwen_pick_queue(FlyweightV2QwenRuntime& runtime, int rows) {
+    int vocabulary = static_cast<int>(runtime.model->config.vocabulary_size);
+    QwenPickLayout at(runtime.pick_device, runtime.model->config.vocabulary_size);
+    int top_k = static_cast<int>(runtime.pick_want);
+    std::uint64_t picked = runtime.pick_host_device;
+    std::uint64_t picked_scores = picked +
+        static_cast<std::uint64_t>(rows) * top_k * sizeof(std::uint32_t);
+    const auto launch = [&](const char* name, int grid_x, int grid_y, void** args) {
+        if (flyweight_gpu_launch_named(name, static_cast<std::uint32_t>(grid_x),
+                static_cast<std::uint32_t>(grid_y), 256, 0, runtime.stream, args) != 0)
+            throw std::runtime_error(std::string("native Qwen sampling picks failed: ") + name);
+    };
+    const int blocks = (at.groups + 7) / 8;
+    void* maxima_args[] = {&at.scores, &at.maxima, &vocabulary, &at.groups};
+    launch("sampling_rows_maxima", blocks, rows, maxima_args);
+    void* floor_args[] = {&at.maxima, &at.floors, &at.counts, &at.groups, &top_k};
+    launch("sampling_rows_floor", rows, 1, floor_args);
+    void* collect_args[] = {&at.scores, &at.maxima, &at.floors, &at.counts,
+                            &at.tokens, &at.values, &vocabulary, &at.groups};
+    launch("sampling_rows_collect", blocks, rows, collect_args);
+    void* finish_args[] = {&at.tokens, &at.values, &at.counts, &picked, &picked_scores, &top_k};
+    launch("sampling_rows_finish", rows, 1, finish_args);
+    runtime.pick_rows = static_cast<std::uint32_t>(rows);
+    runtime.pick_count = runtime.pick_want;
 }
 
 // Q8-activation group-decode matvec, or null where the type has none. This is
@@ -22653,7 +22885,7 @@ int flyweight_v2_qwen_runtime_plan(const FlyweightV2QwenRuntime*runtime,Flyweigh
     out->vision_workspace_bytes=runtime->vision_workspace_bytes;
     out->vision_weight_bytes=runtime->vision_weight_bytes;
     out->kv_state_bytes=runtime->slots_state_bytes-runtime->elastic_lent_bytes();
-    out->snapshot_bytes=slots*runtime->prefill_snapshots.size()*runtime->prefill_snapshot_bytes;
+    out->snapshot_bytes=slots*runtime->prefill_snapshots.size()*qwen_snapshot_device_bytes(*runtime);
     out->expert_cache_bytes=runtime->expert_cache_bytes+runtime->expert_native_cache_bytes+
         runtime->elastic_lent_bytes();
     out->expert_staging_bytes=runtime->expert_staging_bytes;
@@ -22735,7 +22967,7 @@ int flyweight_v2_qwen_runtime_info(const FlyweightV2QwenRuntime*runtime,Flyweigh
         runtime->slots_state_bytes+runtime->expert_staging_bytes+
         runtime->expert_cache_bytes+runtime->expert_native_cache_bytes+
         sequence_slots*runtime->prefill_snapshots.size()*
-            runtime->prefill_snapshot_bytes;
+            qwen_snapshot_device_bytes(*runtime);
     out->workspace_bytes=runtime->workspace_bytes;
     out->state_bytes=runtime->state_bytes;
     out->expert_staging_bytes=runtime->expert_staging_bytes;
@@ -23097,6 +23329,14 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
     const char*qsa_setting=std::getenv("FLYWEIGHT_QSA");
     const bool qsa_kernels=runtime->options.cache_type_k==3&&runtime->options.cache_type_v==3;
     runtime->qsa_enabled=qsa_setting&&qsa_setting[0]?qsa_setting[0]!='0':qsa_kernels;
+    {
+        const auto wanted=[](const char*name){const char*v=std::getenv(name);return !v||v[0]!='0';};
+        const bool mapped=runtime->qwen4exp&&!flyweight_backend_is_cpu();
+        runtime->host_tables_retry=false;
+        runtime->snapshots_on_host=mapped&&!runtime->host_tables_disabled&&
+            wanted("FLYWEIGHT_CHECKPOINTS_HOST");
+        runtime->short_kv_stage=mapped&&runtime->qsa_enabled&&wanted("FLYWEIGHT_SHORT_KV_STAGE");
+    }
     if(!runtime->qsa_enabled)
         for(auto&layer:runtime->layers)layer.qsa_ratio=0;
     if(const char*strict=std::getenv("FLYWEIGHT_EXPERT_CACHE_STRICT_ADMISSION"))
@@ -23423,7 +23663,11 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 if(!layer.attention)continue;
                 if(stage_quant||layer.attention_window)
                     widest=std::max<std::uint64_t>(widest,
-                        static_cast<std::uint64_t>(layer.kv_heads)*layer.cache_capacity*layer.head_dim);
+                        static_cast<std::uint64_t>(layer.kv_heads)*
+                            (runtime->short_kv_stage&&layer.qsa_ratio
+                                ?std::min<std::uint64_t>(layer.cache_capacity,4096)
+                                :static_cast<std::uint64_t>(layer.cache_capacity))*
+                            layer.head_dim);
             }
             if(!widest)return;
             runtime->turbo_kv_stage_stride=device_align(widest*sizeof(std::uint16_t));
@@ -23653,7 +23897,16 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 !runtime->gemma4&&
                 table_format&&table_format->embedding&&
                 wanted;
-            if(runtime->embeddings_host_resident)
+            {
+                const char* mapped_env=std::getenv("FLYWEIGHT_TOKEN_TABLE_HOST");
+                runtime->token_table_mapped=!runtime->embeddings_host_resident&&
+                    runtime->qwen4exp&&!flyweight_backend_is_cpu()&&
+                    !runtime->host_tables_disabled&&
+                    runtime->lm_head!=runtime->token_embeddings&&
+                    table_format&&table_format->embedding&&
+                    !(mapped_env&&mapped_env[0]=='0');
+            }
+            if(runtime->embeddings_host_resident||runtime->token_table_mapped)
                 runtime->static_tensor_bytes-=table.size;
         }
         // A dense model has no experts to page, so every weight would otherwise
@@ -23779,7 +24032,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             // the reservation there re-spills the dense contract fixture, whose
             // host and resident paths then stop agreeing.
             const auto snapshot_pool_bytes=[&]()->std::uint64_t{
-                return runtime->options.gpu_cache_bytes?0:
+                return runtime->options.gpu_cache_bytes||runtime->snapshots_on_host?0:
                     snapshot_slots()*runtime->prefill_snapshots.size()*
                         device_align(snapshot_estimate*sizeof(float));};
             std::uint64_t snapshot_pool=snapshot_pool_bytes();
@@ -24174,7 +24427,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             if(ends_with(name,"ffn_gate_inp_shexp.weight"))
                 preserve_bf16[index]=true;
         }
-        if(!runtime->embeddings_host_resident)
+        if(!runtime->embeddings_host_resident&&!runtime->token_table_mapped)
             persistent[runtime->token_embeddings]=true;
         persistent[runtime->final_norm]=true;
         persistent[runtime->lm_head]=true;
@@ -24880,7 +25133,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             runtime->mova_stage_bytes=
                 runtime->mova_slot_bytes*runtime->model->config.value_expert_used_count;
         }
-        const auto base_total=runtime->vision_workspace_bytes+runtime->static_arena_bytes+runtime->workspace_bytes+runtime->slots_state_bytes+runtime->expert_staging_bytes+runtime->mova_workspace_bytes+slot_count*runtime->prefill_snapshots.size()*runtime->prefill_snapshot_bytes+runtime->host_ffn_stage_bytes+qwen_stream_base_bytes(*runtime);
+        const auto base_total=runtime->vision_workspace_bytes+runtime->static_arena_bytes+runtime->workspace_bytes+runtime->slots_state_bytes+runtime->expert_staging_bytes+runtime->mova_workspace_bytes+slot_count*runtime->prefill_snapshots.size()*qwen_snapshot_device_bytes(*runtime)+runtime->host_ffn_stage_bytes+qwen_stream_base_bytes(*runtime);
         const char* nvfp4_persistent_env =
             std::getenv("FLYWEIGHT_NVFP4_PERSISTENT");
         const bool persistent_nvfp4_eligible=
@@ -25046,7 +25299,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 m(runtime->static_arena_bytes),m(runtime->workspace_bytes),
                 m(runtime->slots_state_bytes),m(runtime->expert_staging_bytes),
                 m(slot_count*runtime->prefill_snapshots.size()*
-                  runtime->prefill_snapshot_bytes),
+                  qwen_snapshot_device_bytes(*runtime)),
                 m(runtime->host_ffn_stage_bytes),
                 m(qwen_stream_base_bytes(*runtime)),
                 m(runtime->turbo_kv_stage_bytes),
@@ -25063,7 +25316,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             auto mib=[](std::uint64_t b){return std::to_string(b/(1024ull*1024));};
             // Every term base_total_resolved carries, so the sum reads back.
             const std::uint64_t snapshot_total=slot_count*
-                runtime->prefill_snapshots.size()*runtime->prefill_snapshot_bytes;
+                runtime->prefill_snapshots.size()*qwen_snapshot_device_bytes(*runtime);
             const std::uint64_t stream_total=qwen_stream_base_bytes(*runtime);
             throw std::runtime_error(
                 "native Qwen base CUDA allocations ("+mib(base_total_resolved)+" MiB = static weights "
@@ -25277,7 +25530,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
             };
             const auto kv_bytes=runtime->slots_state_bytes;
             const auto snapshot_bytes=slot_count*
-                runtime->prefill_snapshots.size()*runtime->prefill_snapshot_bytes;
+                runtime->prefill_snapshots.size()*qwen_snapshot_device_bytes(*runtime);
             const auto required=runtime->static_arena_bytes+kv_bytes+
                 runtime->workspace_bytes+runtime->expert_staging_bytes+
                 snapshot_bytes+resident_expert_bytes*
@@ -25445,10 +25698,17 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         if(runtime->prefill_snapshot_bytes){
             // Slot 0's checkpoint pool lives in runtime->prefill_snapshots (the
             // active mirror); slots 1..N-1 own theirs in sequences[i].
-            for(auto&snapshot:runtime->prefill_snapshots)if(flyweight_gpu_alloc(runtime->prefill_snapshot_bytes,&snapshot.device)!=0)throw std::runtime_error("failed to allocate native Qwen prefill snapshots");
+            const auto allocate=[&](QwenPrefillSnapshot&snapshot){
+                if(!runtime->snapshots_on_host)
+                    return flyweight_gpu_alloc(runtime->prefill_snapshot_bytes,&snapshot.device);
+                const int status=flyweight_gpu_host_alloc_mapped(
+                    runtime->prefill_snapshot_bytes,&snapshot.host,&snapshot.device);
+                if(status!=0)runtime->host_tables_retry=true;
+                return status;};
+            for(auto&snapshot:runtime->prefill_snapshots)if(allocate(snapshot)!=0)throw std::runtime_error("failed to allocate native Qwen prefill snapshots");
             for(std::size_t i=1;i<runtime->sequences.size();++i){
                 runtime->sequences[i].prefill_snapshots.assign(runtime->prefill_snapshots.size(),QwenPrefillSnapshot{});
-                for(auto&snapshot:runtime->sequences[i].prefill_snapshots)if(flyweight_gpu_alloc(runtime->prefill_snapshot_bytes,&snapshot.device)!=0)throw std::runtime_error("failed to allocate native Qwen prefill snapshots");
+                for(auto&snapshot:runtime->sequences[i].prefill_snapshots)if(allocate(snapshot)!=0)throw std::runtime_error("failed to allocate native Qwen prefill snapshots");
             }
         }
         // Turbo4 can keep an f16 copy of every full-attention layer so prefill
@@ -25764,6 +26024,15 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 : 0,
             QwenExpertHistory{});
         runtime->device_tensors.assign(runtime->model->tensors.size(),0);
+        if(runtime->token_table_mapped){
+            const auto& table=runtime->model->tensors[runtime->token_embeddings];
+            if(flyweight_gpu_host_alloc_mapped(table.size,&runtime->token_table_host,
+                   &runtime->device_tensors[runtime->token_embeddings])!=0){
+                runtime->host_tables_retry=true;
+                throw std::runtime_error("failed to allocate the token table in host memory");
+            }
+            std::memcpy(runtime->token_table_host,tensor_data(*runtime->model,table),table.size);
+        }
         std::uint64_t cursor=0,tail_cursor=0;
         std::vector<float> widened;
         std::vector<std::uint8_t> packed;
@@ -26266,16 +26535,22 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
 // context) can leave no room for the hybrid expert cache on a 12 GiB card
 // sharing its memory with a desktop. Measured there: decode then ran every
 // expert on the CPU. That prepare asks for a retry, and this redoes it with
-// 1024-row chunks before anything has run.
+// 1024-row chunks before anything has run. A prepare that could not lock the
+// host memory it planned with is redone the same way, with those tables in VRAM.
 int flyweight_v2_qwen_runtime_prepare(FlyweightV2QwenRuntime*runtime){
     if(!runtime)return qwen_runtime_prepare_once(runtime);
     const auto expert_mode=runtime->expert_mode;
     const auto moe_device=runtime->options.moe_device;
     int status=qwen_runtime_prepare_once(runtime);
-    for(int attempt=0;attempt<3&&
-        (runtime->vision_borrow_retry||runtime->prefill_lend_retry||
-         runtime->prefill_rows_retry);++attempt){
-        if(runtime->vision_borrow_retry){
+    for(int attempt=0;attempt<4&&
+        (runtime->host_tables_retry||runtime->vision_borrow_retry||
+         runtime->prefill_lend_retry||runtime->prefill_rows_retry);++attempt){
+        if(runtime->host_tables_retry){
+            std::fprintf(stderr,
+                "[flyweight] the system could not lock host memory for the token "
+                "table and the checkpoints; keeping them in VRAM\n");
+            runtime->host_tables_disabled=true;
+        }else if(runtime->vision_borrow_retry){
             std::fprintf(stderr,
                 "[flyweight] the expert cache is too small to lend the image model "
                 "its slots; keeping the image model in VRAM\n");
@@ -26291,6 +26566,7 @@ int flyweight_v2_qwen_runtime_prepare(FlyweightV2QwenRuntime*runtime){
                 "cache; using 1024-row chunks\n",runtime->prefill_rows);
             runtime->prefill_rows_cap=1024;
         }
+        runtime->host_tables_retry=false;
         runtime->vision_borrow_retry=false;
         runtime->prefill_lend_retry=false;
         runtime->prefill_rows_retry=false;
@@ -34835,7 +35111,17 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
             const_cast<std::uint64_t*>(&dense_q8_scales),
             const_cast<std::uint64_t*>(&argmax_device),
             const_cast<int*>(&hidden_size),&vocabulary};
-        launch_named(lm_q8_kernel,(vocabulary+7)/8,1,256,lm_args);
+        const char*picks_kernel=runtime->pick_want
+            ?qwen_q8_lm_head_rows_kernel(runtime->lm_head_type,1):nullptr;
+        if(picks_kernel&&qwen_pick_reserve(*runtime)){
+            int one=1,scale_stride=(hidden_size/32)*2;
+            std::uint64_t scores=QwenPickLayout(
+                runtime->pick_device,runtime->model->config.vocabulary_size).scores;
+            void*rows_args[]={lm_args[0],lm_args[1],lm_args[2],lm_args[3],
+                lm_args[4],lm_args[5],&one,&scale_stride,&scores};
+            launch_named(picks_kernel,(vocabulary+7)/8,1,256,rows_args);
+            qwen_pick_queue(*runtime,1);
+        }else launch_named(lm_q8_kernel,(vocabulary+7)/8,1,256,lm_args);
     }else{
         void*argmax_args[]={&lm_head,const_cast<std::uint64_t*>(&normalized),const_cast<std::uint64_t*>(&argmax_device),const_cast<int*>(&hidden_size),&vocabulary};
         launch_named(qwen_lm_head_argmax_kernel(runtime->lm_head_type),(vocabulary+7)/8,1,256,argmax_args);
@@ -34961,6 +35247,38 @@ static std::string qwen_token_bytes(
 // say. Overridden by FLYWEIGHT_TOOL_CALL_TEMPERATURE.
 static constexpr float kToolCallTemperature=0.2f;
 
+// Asks the next forward for the candidates `sampling` will draw from (see
+// pick_want), for as long as it lives. Asks for nothing when the words will not
+// be drawn, or when the draw needs more than the card's reduction keeps.
+struct QwenPickRequest {
+    FlyweightV2QwenRuntime& runtime;
+    QwenPickRequest(FlyweightV2QwenRuntime& target,const QwenSamplingState* sampling)
+        :runtime(target){
+        namespace ws=flyweight::v2::workspace;
+        // FLYWEIGHT_SAMPLING_PICKS=0 reads the head again for every word.
+        static const bool enabled=[]{
+            const char*setting=std::getenv("FLYWEIGHT_SAMPLING_PICKS");
+            return !setting||setting[0]!='0';
+        }();
+        release();
+        if(!enabled||!sampling||runtime.muse||runtime.gemma4)return;
+        const bool widened=sampling->constrains()||sampling->penalizes()||
+            (sampling->markup_ban.enabled()&&sampling->enabled());
+        if(!sampling->enabled()&&!widened)return;
+        if(!sampling->top_k||sampling->top_k>ws::kSamplingTopKCapacity||
+           (sampling->top_k==1&&!widened))return;
+        // Always wide enough for a tool call that opens inside the pass: the
+        // candidates are sorted, so a narrower draw takes the first of them.
+        runtime.pick_want=static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            std::max<std::uint64_t>(sampling->top_k,ws::kSamplingConstrainedMinimum),
+            runtime.model->config.vocabulary_size));
+    }
+    void release(){runtime.pick_want=runtime.pick_count=runtime.pick_rows=runtime.pick_row=0;}
+    ~QwenPickRequest(){release();}
+    QwenPickRequest(const QwenPickRequest&)=delete;
+    QwenPickRequest& operator=(const QwenPickRequest&)=delete;
+};
+
 static std::uint32_t qwen_sample_last_logits(
         FlyweightV2QwenRuntime& runtime,QwenSamplingState& sampling,
         std::uint32_t greedy_token) {
@@ -35026,97 +35344,6 @@ static std::uint32_t qwen_sample_last_logits(
     if(count==1){runtime.last_output_token=greedy_token;
         runtime.last_output_greedy=true;
         return commit(greedy_token);}
-    const auto lm_head=runtime.device_tensors[runtime.lm_head];
-    // The head type picks the kernel, exactly as it does for the greedy argmax
-    // above. This used to name Q4_K, Q6_K and bf16 and read every other type as
-    // Q8_0, which reinterprets the bytes of the head outright: a Q3_K head
-    // decodes to noise and pins the distribution to a handful of tokens. It
-    // stayed hidden because greedy decode never calls this -- it runs a fused
-    // argmax kernel that does dispatch on the type -- so the corruption only
-    // appeared once temperature was nonzero.
-    //
-    // Prefer the group-decode kernel, for the reason greedy decode does: the
-    // head is the largest tensor read per token, and the per-element decoder
-    // leaves most of the bandwidth unused -- Q3_K measures 282 GB/s against 72
-    // GB/s for the reference, worth ~6 ms/token on this checkpoint's 0.567 GB
-    // head. Greedy cannot share the projection because its kernel is a fused
-    // argmax that never writes the logits this path needs.
-    const int hidden=static_cast<int>(runtime.model->config.hidden_size);
-    static const bool q8_head_enabled=[]{
-        const char*setting=std::getenv("FLYWEIGHT_IQ2_Q8_DECODE");
-        return !setting||setting[0]!='0';
-    }();
-    const char*q8_kernel=q8_head_enabled?
-        qwen_q8_matvec_kernel(runtime.lm_head_type):nullptr;
-    const std::uint64_t q8_input=
-        runtime.decode_workspace_layout.dense_q8.address(runtime.workspace);
-    const std::uint64_t q8_scales=
-        runtime.decode_workspace_layout.dense_q8_scales.address(runtime.workspace);
-    int projected=-1;
-    if(runtime.gemma4){
-        // Gemma 4's head is the tied Q4_0 embedding table, which the generic
-        // dispatch below carries no kernel for; project with the same matvec
-        // the Gemma decode path uses for its dense Q4_0 projections.
-        int vocabulary_rows=static_cast<int>(vocabulary);
-        void*matvec_args[]={const_cast<std::uint64_t*>(&lm_head),
-            &runtime.last_sampling_normalized,
-            &runtime.last_sampling_logits,
-            const_cast<int*>(&hidden),&vocabulary_rows};
-        projected=flyweight_gpu_launch_named("gemma_q4_0_matvec",
-                (vocabulary_rows+7)/8,1,256,0,runtime.stream,matvec_args);
-        if(projected!=0)
-            throw std::runtime_error(
-                "native Gemma 4 sampling LM-head projection failed");
-    }else if(q8_kernel&&qwen_q8_row_fits(runtime.lm_head_type, hidden)&&
-            q8_input&&q8_scales){
-        void*quantize_args[]={
-            const_cast<std::uint64_t*>(&runtime.last_sampling_normalized),
-            const_cast<std::uint64_t*>(&q8_input),
-            const_cast<std::uint64_t*>(&q8_scales),const_cast<int*>(&hidden)};
-        int vocabulary_rows=static_cast<int>(vocabulary);
-        void*matvec_args[]={const_cast<std::uint64_t*>(&lm_head),
-            const_cast<std::uint64_t*>(&q8_input),
-            const_cast<std::uint64_t*>(&q8_scales),
-            const_cast<std::uint64_t*>(&runtime.last_sampling_logits),
-            const_cast<int*>(&hidden),&vocabulary_rows};
-        projected=flyweight_gpu_launch_named("quantize_q8_blocks",
-                (hidden+31)/32,1,32,0,runtime.stream,quantize_args);
-        if(projected==0)
-            projected=flyweight_gpu_launch_named(q8_kernel,
-                    vocabulary_rows,1,128,0,runtime.stream,matvec_args);
-    }
-    if(projected!=0)
-        projected=runtime.lm_head_type==30?
-            flyweight_gpu_bf16_matvec_transposed(
-                lm_head,runtime.last_sampling_normalized,runtime.last_sampling_logits,
-                hidden,static_cast<std::int32_t>(vocabulary),runtime.stream):
-            qwen_gpu_matvec_by_type(
-                runtime.lm_head_type,lm_head,runtime.last_sampling_normalized,
-                runtime.last_sampling_logits,hidden,
-                static_cast<std::int32_t>(vocabulary),runtime.stream);
-    if(projected!=0)
-        throw std::runtime_error(
-            "native Qwen sampling LM-head projection failed for tensor type "+
-            std::to_string(runtime.lm_head_type));
-    // Muse Glimmer scales the head output and then tanh-softcaps it, and
-    // Gemma 4 softcaps without the scale. Both are monotonic, so the greedy
-    // argmax path above is unaffected and skips this entirely -- but
-    // temperature and top-p read the actual distribution, and the softcap
-    // compresses it, so it has to run before candidate selection.
-    if((runtime.muse||runtime.gemma4)&&
-       (runtime.model->config.logit_scale!=0.0f||
-        runtime.model->config.final_logit_softcap!=0.0f)){
-        const float scale=runtime.model->config.logit_scale!=0.0f
-            ?runtime.model->config.logit_scale:1.0f;
-        const float softcap=runtime.model->config.final_logit_softcap;
-        int vocabulary_count=static_cast<int>(vocabulary);
-        void*args[]={const_cast<std::uint64_t*>(&runtime.last_sampling_logits),
-                     &vocabulary_count,const_cast<float*>(&scale),
-                     const_cast<float*>(&softcap)};
-        if(flyweight_gpu_launch_named("muse_logit_softcap",
-                (vocabulary_count+255)/256,1,256,0,runtime.stream,args)!=0)
-            throw std::runtime_error("native Muse Glimmer logit softcap failed");
-    }
     // Scratch reused across calls: the sampler runs once per generated token,
     // and fresh vectors here were pure allocator churn -- worst in the
     // full-download fallback below, which sized one to the vocabulary every
@@ -35126,76 +35353,183 @@ static std::uint32_t qwen_sample_last_logits(
     static thread_local std::vector<float> candidate_logits;
     candidates.clear();
     candidate_logits.clear();
-    static const bool gpu_topk_enabled=[]{
-        const char*setting=std::getenv("FLYWEIGHT_SAMPLING_GPU_TOPK");
-        return !setting||setting[0]!='0';
-    }();
-    if(gpu_topk_enabled&&sampling.top_k&&
-       count<=flyweight::v2::workspace::kSamplingTopKCapacity&&
-       vocabulary<=flyweight::v2::workspace::kSamplingSortItemsPerBlock*
-                   flyweight::v2::workspace::kSamplingSortBlockCapacity){
-        const auto selected_device=runtime.decode_workspace_layout.
-            sampling_selected.address(runtime.workspace);
-        const auto values_device=runtime.decode_workspace_layout.
-            sampling_logits.address(runtime.workspace);
-        const auto sort_indices_a=runtime.decode_workspace_layout.
-            sampling_sort_indices_a.address(runtime.workspace);
-        const auto sort_values_a=runtime.decode_workspace_layout.
-            sampling_sort_values_a.address(runtime.workspace);
-        const auto sort_indices_b=runtime.decode_workspace_layout.
-            sampling_sort_indices_b.address(runtime.workspace);
-        const auto sort_values_b=runtime.decode_workspace_layout.
-            sampling_sort_values_b.address(runtime.workspace);
-        if(flyweight_gpu_sampling_topk(
-                runtime.last_sampling_logits,selected_device,values_device,
-                sort_indices_a,sort_values_a,sort_indices_b,sort_values_b,
-                static_cast<std::int32_t>(vocabulary),
-                static_cast<std::int32_t>(count),runtime.stream)!=0)
-            throw std::runtime_error("native Qwen sampling top-k reduction failed");
-        const auto candidate_bytes=count*sizeof(std::uint32_t);
-        const auto value_offset=device_align(candidate_bytes);
-        const auto value_bytes=count*sizeof(float);
-        if(value_offset+value_bytes>runtime.host_staging_bytes)
-            throw std::runtime_error("native Qwen sampling candidate workspace is too small");
-        auto*selected_host=static_cast<std::uint32_t*>(runtime.host_staging);
-        auto*values_host=reinterpret_cast<float*>(
-            static_cast<std::uint8_t*>(runtime.host_staging)+value_offset);
-        if(flyweight_gpu_download(
-                selected_host,selected_device,candidate_bytes,runtime.stream)!=0||
-           flyweight_gpu_download(
-                values_host,values_device,value_bytes,runtime.stream)!=0||
-           flyweight_gpu_stream_sync(runtime.stream)!=0)
-            throw std::runtime_error("native Qwen sampling candidate transfer failed");
-        candidates.assign(selected_host,selected_host+count);
-        candidate_logits.assign(values_host,values_host+count);
-        if(candidates.empty()||candidates.front()>=vocabulary){
-            return commit(greedy_token);}
-        ++runtime.sampling_gpu_topk_calls;
-        runtime.sampling_gpu_topk_bytes+=candidate_bytes+value_bytes;
-    }else{
-        if(bytes>runtime.host_staging_bytes)
-            throw std::runtime_error("native Qwen sampling workspace is too small");
-        auto*logits=static_cast<float*>(runtime.host_staging);
-        if(flyweight_gpu_download(
-                logits,runtime.last_sampling_logits,bytes,runtime.stream)!=0||
-           flyweight_gpu_stream_sync(runtime.stream)!=0)
-            throw std::runtime_error("native Qwen sampling logits transfer failed");
-        runtime.sampling_full_download_bytes+=bytes;
-        candidates.resize(vocabulary);
-        for(std::uint32_t token=0;token<vocabulary;++token)candidates[token]=token;
-        auto greater=[&](std::uint32_t left,std::uint32_t right){
-            const float a=logits[left],b=logits[right];
-            if(std::isnan(a))return false;
-            if(std::isnan(b))return true;
-            return a!=b?a>b:left<right;
-        };
-        if(count<candidates.size()){
-            std::partial_sort(candidates.begin(),candidates.begin()+count,
-                              candidates.end(),greater);
-            candidates.resize(count);
-        }else std::sort(candidates.begin(),candidates.end(),greater);
-        candidate_logits.reserve(candidates.size());
-        for(const auto token:candidates)candidate_logits.push_back(logits[token]);
+    // Already here when the forward was asked for them. A row the card could
+    // not reduce (too many equal scores) has no first token.
+    if(runtime.pick_row<runtime.pick_rows&&count<=runtime.pick_count){
+        const std::size_t first=static_cast<std::size_t>(runtime.pick_row)*runtime.pick_count;
+        const std::size_t held=static_cast<std::size_t>(runtime.pick_rows)*runtime.pick_count;
+        const auto*tokens=static_cast<const std::uint32_t*>(runtime.pick_host);
+        const auto*scores=reinterpret_cast<const float*>(tokens+held);
+        if(tokens[first]<vocabulary){
+            candidates.assign(tokens+first,tokens+first+count);
+            candidate_logits.assign(scores+first,scores+first+count);
+            ++runtime.sampling_gpu_topk_calls;
+            runtime.sampling_gpu_topk_bytes+=count*(sizeof(std::uint32_t)+sizeof(float));
+        }
+    }
+    if(candidates.empty()){
+        const auto lm_head=runtime.device_tensors[runtime.lm_head];
+        // The head type picks the kernel, exactly as it does for the greedy argmax
+        // above. This used to name Q4_K, Q6_K and bf16 and read every other type as
+        // Q8_0, which reinterprets the bytes of the head outright: a Q3_K head
+        // decodes to noise and pins the distribution to a handful of tokens. It
+        // stayed hidden because greedy decode never calls this -- it runs a fused
+        // argmax kernel that does dispatch on the type -- so the corruption only
+        // appeared once temperature was nonzero.
+        //
+        // Prefer the group-decode kernel, for the reason greedy decode does: the
+        // head is the largest tensor read per token, and the per-element decoder
+        // leaves most of the bandwidth unused -- Q3_K measures 282 GB/s against 72
+        // GB/s for the reference, worth ~6 ms/token on this checkpoint's 0.567 GB
+        // head. Greedy cannot share the projection because its kernel is a fused
+        // argmax that never writes the logits this path needs.
+        const int hidden=static_cast<int>(runtime.model->config.hidden_size);
+        static const bool q8_head_enabled=[]{
+            const char*setting=std::getenv("FLYWEIGHT_IQ2_Q8_DECODE");
+            return !setting||setting[0]!='0';
+        }();
+        const char*q8_kernel=q8_head_enabled?
+            qwen_q8_matvec_kernel(runtime.lm_head_type):nullptr;
+        const std::uint64_t q8_input=
+            runtime.decode_workspace_layout.dense_q8.address(runtime.workspace);
+        const std::uint64_t q8_scales=
+            runtime.decode_workspace_layout.dense_q8_scales.address(runtime.workspace);
+        int projected=-1;
+        if(runtime.gemma4){
+            // Gemma 4's head is the tied Q4_0 embedding table, which the generic
+            // dispatch below carries no kernel for; project with the same matvec
+            // the Gemma decode path uses for its dense Q4_0 projections.
+            int vocabulary_rows=static_cast<int>(vocabulary);
+            void*matvec_args[]={const_cast<std::uint64_t*>(&lm_head),
+                &runtime.last_sampling_normalized,
+                &runtime.last_sampling_logits,
+                const_cast<int*>(&hidden),&vocabulary_rows};
+            projected=flyweight_gpu_launch_named("gemma_q4_0_matvec",
+                    (vocabulary_rows+7)/8,1,256,0,runtime.stream,matvec_args);
+            if(projected!=0)
+                throw std::runtime_error(
+                    "native Gemma 4 sampling LM-head projection failed");
+        }else if(q8_kernel&&qwen_q8_row_fits(runtime.lm_head_type, hidden)&&
+                q8_input&&q8_scales){
+            void*quantize_args[]={
+                const_cast<std::uint64_t*>(&runtime.last_sampling_normalized),
+                const_cast<std::uint64_t*>(&q8_input),
+                const_cast<std::uint64_t*>(&q8_scales),const_cast<int*>(&hidden)};
+            int vocabulary_rows=static_cast<int>(vocabulary);
+            void*matvec_args[]={const_cast<std::uint64_t*>(&lm_head),
+                const_cast<std::uint64_t*>(&q8_input),
+                const_cast<std::uint64_t*>(&q8_scales),
+                const_cast<std::uint64_t*>(&runtime.last_sampling_logits),
+                const_cast<int*>(&hidden),&vocabulary_rows};
+            projected=flyweight_gpu_launch_named("quantize_q8_blocks",
+                    (hidden+31)/32,1,32,0,runtime.stream,quantize_args);
+            if(projected==0)
+                projected=flyweight_gpu_launch_named(q8_kernel,
+                        vocabulary_rows,1,128,0,runtime.stream,matvec_args);
+        }
+        if(projected!=0)
+            projected=runtime.lm_head_type==30?
+                flyweight_gpu_bf16_matvec_transposed(
+                    lm_head,runtime.last_sampling_normalized,runtime.last_sampling_logits,
+                    hidden,static_cast<std::int32_t>(vocabulary),runtime.stream):
+                qwen_gpu_matvec_by_type(
+                    runtime.lm_head_type,lm_head,runtime.last_sampling_normalized,
+                    runtime.last_sampling_logits,hidden,
+                    static_cast<std::int32_t>(vocabulary),runtime.stream);
+        if(projected!=0)
+            throw std::runtime_error(
+                "native Qwen sampling LM-head projection failed for tensor type "+
+                std::to_string(runtime.lm_head_type));
+        // Muse Glimmer scales the head output and then tanh-softcaps it, and
+        // Gemma 4 softcaps without the scale. Both are monotonic, so the greedy
+        // argmax path above is unaffected and skips this entirely -- but
+        // temperature and top-p read the actual distribution, and the softcap
+        // compresses it, so it has to run before candidate selection.
+        if((runtime.muse||runtime.gemma4)&&
+           (runtime.model->config.logit_scale!=0.0f||
+            runtime.model->config.final_logit_softcap!=0.0f)){
+            const float scale=runtime.model->config.logit_scale!=0.0f
+                ?runtime.model->config.logit_scale:1.0f;
+            const float softcap=runtime.model->config.final_logit_softcap;
+            int vocabulary_count=static_cast<int>(vocabulary);
+            void*args[]={const_cast<std::uint64_t*>(&runtime.last_sampling_logits),
+                         &vocabulary_count,const_cast<float*>(&scale),
+                         const_cast<float*>(&softcap)};
+            if(flyweight_gpu_launch_named("muse_logit_softcap",
+                    (vocabulary_count+255)/256,1,256,0,runtime.stream,args)!=0)
+                throw std::runtime_error("native Muse Glimmer logit softcap failed");
+        }
+        static const bool gpu_topk_enabled=[]{
+            const char*setting=std::getenv("FLYWEIGHT_SAMPLING_GPU_TOPK");
+            return !setting||setting[0]!='0';
+        }();
+        if(gpu_topk_enabled&&sampling.top_k&&
+           count<=flyweight::v2::workspace::kSamplingTopKCapacity&&
+           vocabulary<=flyweight::v2::workspace::kSamplingSortItemsPerBlock*
+                       flyweight::v2::workspace::kSamplingSortBlockCapacity){
+            const auto selected_device=runtime.decode_workspace_layout.
+                sampling_selected.address(runtime.workspace);
+            const auto values_device=runtime.decode_workspace_layout.
+                sampling_logits.address(runtime.workspace);
+            const auto sort_indices_a=runtime.decode_workspace_layout.
+                sampling_sort_indices_a.address(runtime.workspace);
+            const auto sort_values_a=runtime.decode_workspace_layout.
+                sampling_sort_values_a.address(runtime.workspace);
+            const auto sort_indices_b=runtime.decode_workspace_layout.
+                sampling_sort_indices_b.address(runtime.workspace);
+            const auto sort_values_b=runtime.decode_workspace_layout.
+                sampling_sort_values_b.address(runtime.workspace);
+            if(flyweight_gpu_sampling_topk(
+                    runtime.last_sampling_logits,selected_device,values_device,
+                    sort_indices_a,sort_values_a,sort_indices_b,sort_values_b,
+                    static_cast<std::int32_t>(vocabulary),
+                    static_cast<std::int32_t>(count),runtime.stream)!=0)
+                throw std::runtime_error("native Qwen sampling top-k reduction failed");
+            const auto candidate_bytes=count*sizeof(std::uint32_t);
+            const auto value_offset=device_align(candidate_bytes);
+            const auto value_bytes=count*sizeof(float);
+            if(value_offset+value_bytes>runtime.host_staging_bytes)
+                throw std::runtime_error("native Qwen sampling candidate workspace is too small");
+            auto*selected_host=static_cast<std::uint32_t*>(runtime.host_staging);
+            auto*values_host=reinterpret_cast<float*>(
+                static_cast<std::uint8_t*>(runtime.host_staging)+value_offset);
+            if(flyweight_gpu_download(
+                    selected_host,selected_device,candidate_bytes,runtime.stream)!=0||
+               flyweight_gpu_download(
+                    values_host,values_device,value_bytes,runtime.stream)!=0||
+               flyweight_gpu_stream_sync(runtime.stream)!=0)
+                throw std::runtime_error("native Qwen sampling candidate transfer failed");
+            candidates.assign(selected_host,selected_host+count);
+            candidate_logits.assign(values_host,values_host+count);
+            if(candidates.empty()||candidates.front()>=vocabulary){
+                return commit(greedy_token);}
+            ++runtime.sampling_gpu_topk_calls;
+            runtime.sampling_gpu_topk_bytes+=candidate_bytes+value_bytes;
+        }else{
+            if(bytes>runtime.host_staging_bytes)
+                throw std::runtime_error("native Qwen sampling workspace is too small");
+            auto*logits=static_cast<float*>(runtime.host_staging);
+            if(flyweight_gpu_download(
+                    logits,runtime.last_sampling_logits,bytes,runtime.stream)!=0||
+               flyweight_gpu_stream_sync(runtime.stream)!=0)
+                throw std::runtime_error("native Qwen sampling logits transfer failed");
+            runtime.sampling_full_download_bytes+=bytes;
+            candidates.resize(vocabulary);
+            for(std::uint32_t token=0;token<vocabulary;++token)candidates[token]=token;
+            auto greater=[&](std::uint32_t left,std::uint32_t right){
+                const float a=logits[left],b=logits[right];
+                if(std::isnan(a))return false;
+                if(std::isnan(b))return true;
+                return a!=b?a>b:left<right;
+            };
+            if(count<candidates.size()){
+                std::partial_sort(candidates.begin(),candidates.begin()+count,
+                                  candidates.end(),greater);
+                candidates.resize(count);
+            }else std::sort(candidates.begin(),candidates.end(),greater);
+            candidate_logits.reserve(candidates.size());
+            for(const auto token:candidates)candidate_logits.push_back(logits[token]);
+        }
     }
     // Inside a tool call, keep only the candidates that leave it well-formed.
     //
@@ -36971,10 +37305,16 @@ static int qwen_prefill_unit(FlyweightV2QwenRuntime* runtime, const uint32_t* pr
        index+3<=prompt_count&&!runtime->cancelled){
         // A long remainder goes as one wide chunk (see wide_chunk_rows).
         auto chunk_rows=[&](uint64_t remaining){
-            const uint64_t cap=qwen_wide_chunk_fits(*runtime,index)&&
-                remaining>=runtime->wide_chunk_min_rows
-                    ?runtime->wide_chunk_rows:runtime->prefill_rows;
-            return std::min<uint64_t>(cap,remaining);
+            const bool wide=qwen_wide_chunk_fits(*runtime,index)&&
+                remaining>=runtime->wide_chunk_min_rows;
+            const uint64_t cap=wide?runtime->wide_chunk_rows:runtime->prefill_rows;
+            // FLYWEIGHT_PREFILL_EVEN_CHUNKS=0 fills wide chunks up instead.
+            static const bool even=[]{
+                const char*setting=std::getenv("FLYWEIGHT_PREFILL_EVEN_CHUNKS");
+                return !setting||setting[0]!='0';
+            }();
+            return wide&&even?flyweight::v2::workspace::equal_chunk_rows(remaining,cap)
+                             :std::min<uint64_t>(cap,remaining);
         };
         uint64_t rows=chunk_rows(prompt_count-1-index);
         // Stop the chunk exactly at the next checkpoint target so checkpoints
@@ -37158,6 +37498,138 @@ struct QwenSeedEvents{
     ~QwenSeedEvents(){for(const auto item:event)if(item)flyweight_gpu_event_destroy(item);}
 };
 
+struct QwenExpertPick{std::uint32_t layer,expert;};
+
+// Moves the picks, best first, into their layers' shares of the cache and pins
+// them; one that is there already is only pinned. `bounded` stops at the
+// automatic seed's upload budget.
+static std::uint64_t qwen_place_experts(
+        FlyweightV2QwenRuntime& runtime,const std::vector<QwenExpertPick>& picks,
+        bool bounded) {
+    const auto experts=runtime.model->config.expert_count;
+    // Release the previous prompt's pins while retaining its pages as
+    // ordinary LRU candidates.
+    for(auto& slot:runtime.expert_slots)slot.pinned=false;
+    auto* staging=static_cast<std::uint8_t*>(runtime.host_staging);
+    std::uint64_t seeded=0,selected=0,uploaded_bytes=0;
+    struct PendingUpload{std::uint64_t device,host_offset,bytes;};
+    std::vector<PendingUpload> pending;
+    std::vector<QwenSeedCopy> copies;
+    QwenSeedEvents events;
+    const auto half_bytes=runtime.host_staging_bytes/2/64*64;
+    const int copy_threads=qwen_cpu_thread_count(runtime);
+    int half=0;
+    std::uint64_t cursor=0;
+    // FLYWEIGHT_PREFILL_CACHE_SEED_MIB overrides the automatic seed's upload
+    // budget; FLYWEIGHT_PREFILL_CACHE_SEED_DIRECT=0 stages every expert.
+    static const std::uint64_t upload_budget=[]{
+        const char*value=std::getenv("FLYWEIGHT_PREFILL_CACHE_SEED_MIB");
+        const long mib=value?std::strtol(value,nullptr,10):0;
+        return mib>0?static_cast<std::uint64_t>(mib)*1024*1024
+                    :flyweight::v2::expert_seed::kAutoMaxUploadBytes;
+    }();
+    static const bool direct_enabled=[]{
+        const char*value=std::getenv("FLYWEIGHT_PREFILL_CACHE_SEED_DIRECT");
+        return !value||value[0]!='0';
+    }();
+    bool uploads=false;
+    auto flush=[&](){
+        if(pending.empty())return;
+        // The half's last upload has to land before it is written again.
+        if(events.recorded[half]&&flyweight_gpu_event_sync(events.event[half])!=0)
+            throw std::runtime_error("native Qwen prefill cache seed synchronization failed");
+        qwen_seed_copy(copies,copy_threads);
+        for(const auto& upload:pending)
+            if(flyweight_gpu_upload(upload.device,staging+upload.host_offset,
+                                  upload.bytes,runtime.stream)!=0)
+                throw std::runtime_error("native Qwen prefill cache seed upload failed");
+        if((!events.event[half]&&flyweight_gpu_event_create(&events.event[half])!=0)||
+           flyweight_gpu_event_record(events.event[half],runtime.stream)!=0)
+            throw std::runtime_error("native Qwen prefill cache seed synchronization failed");
+        events.recorded[half]=true;
+        pending.clear();copies.clear();
+        half=1-half;cursor=0;
+    };
+    // Hottest first in, last out: until they are used, equals leave in the
+    // order they were stamped.
+    auto stamp=runtime.expert_clock+=picks.size()+1;
+    for(const auto selection:picks){
+        --stamp;
+        // Bytes, not elapsed time: the stop point decides which experts get
+        // pinned, and pinning decides placement, so it must be a pure function
+        // of the selection list. The wall-clock bound this replaces made the
+        // pinned set -- and therefore greedy output -- vary with upload speed.
+        if(bounded&&uploaded_bytes>=upload_budget){
+            ++runtime.prefill_cache_seed_budget_stops;break;
+        }
+        const auto layer=selection.layer,expert=selection.expert;
+        const auto key=(static_cast<std::uint64_t>(layer)<<32)|expert;
+        const auto resident=runtime.expert_residency.find(key);
+        if(resident!=runtime.expert_residency.end()){
+            runtime.expert_slots[resident->second].pinned=true;
+            runtime.expert_slots[resident->second].last_used=stamp;
+            ++selected;
+            continue;
+        }
+        const auto& plan=runtime.layers[layer];
+        const int roles=runtime.nemotron?2:3;
+        const auto layer_experts=plan.expert_count?plan.expert_count:experts;
+        std::uint64_t bundle_bytes=0;
+        for(int role=0;role<roles;++role)
+            bundle_bytes+=runtime.model->tensors[plan.expert_tensors[role]].size/layer_experts;
+        const auto slot_index=select_expert_cache_slot(
+            runtime,layer,expert,false,false);
+        if(slot_index==kNoExpertSlot)continue;
+        // A registered layer uploads straight from the file mapping; the rest
+        // are copied through the staging ring. Which way an expert goes
+        // changes neither the selection nor the bytes counted against the
+        // budget, so placement stays independent of registration's progress.
+        const bool direct=direct_enabled&&plan.expert_dma;
+        if(!direct){
+            if(bundle_bytes>half_bytes)
+                throw std::runtime_error("native Qwen prefill cache seed expert exceeds staging capacity");
+            if(cursor+bundle_bytes>half_bytes)flush();
+        }
+        const auto bundle_start=static_cast<std::uint64_t>(half)*half_bytes+cursor;
+        auto device=runtime.expert_cache+slot_index*runtime.expert_slot_bytes;
+        for(int role=0;role<roles;++role){
+            const auto& tensor=runtime.model->tensors[plan.expert_tensors[role]];
+            const auto bytes=tensor.size/layer_experts;
+            const auto* source=tensor_data(*runtime.model,tensor)+
+                static_cast<std::uint64_t>(expert)*bytes;
+            if(direct){
+                if(flyweight_gpu_upload(device,source,bytes,runtime.stream)!=0)
+                    throw std::runtime_error("native Qwen prefill cache seed upload failed");
+                device+=bytes;
+            }else{
+                copies.push_back({staging+static_cast<std::uint64_t>(half)*half_bytes+cursor,
+                                  source,bytes});
+                cursor+=bytes;
+            }
+        }
+        cursor=(cursor+63)/64*64;
+        uploads=true;
+        auto& slot=runtime.expert_slots[slot_index];
+        if(slot.valid)runtime.expert_residency.erase(slot.key);
+        slot.key=key;slot.valid=true;slot.pinned=true;
+        slot.prefetch_pins=0;slot.last_used=stamp;
+        runtime.expert_residency[key]=slot_index;
+        if(!direct)
+            pending.push_back({runtime.expert_cache+slot_index*runtime.expert_slot_bytes,
+                               bundle_start,bundle_bytes});
+        ++seeded;
+        ++selected;
+        uploaded_bytes+=bundle_bytes;
+    }
+    flush();
+    if(uploads&&flyweight_gpu_stream_sync(runtime.stream)!=0)
+        throw std::runtime_error("native Qwen prefill cache seed synchronization failed");
+    runtime.prefill_cache_seeded_experts+=seeded;
+    runtime.prefill_cache_seed_selected_experts+=selected;
+    runtime.prefill_cache_seed_bytes+=uploaded_bytes;
+    return seeded;
+}
+
 static void qwen_seed_prefill_experts(
         FlyweightV2QwenRuntime& runtime,
         std::uint64_t requested_generation_tokens) {
@@ -37290,8 +37762,7 @@ static void qwen_seed_prefill_experts(
         });
         if(candidates.size()>layer_budget)candidates.resize(layer_budget);
     }
-    struct Selection{std::uint32_t layer,expert;};
-    std::vector<Selection> selections;
+    std::vector<QwenExpertPick> selections;
     for(std::size_t rank=0;rank<per_layer;++rank)
         for(std::uint32_t layer=0;layer<ranked.size();++layer)
             if(rank<ranked[layer].size())
@@ -37303,121 +37774,7 @@ static void qwen_seed_prefill_experts(
 
     runtime.wide_chunk_emptied_cache=false;
 
-    // The replacement is now known to be useful. Release the previous prompt's
-    // pins while retaining its pages as ordinary LRU candidates.
-    for(auto& slot:runtime.expert_slots)slot.pinned=false;
-    auto* staging=static_cast<std::uint8_t*>(runtime.host_staging);
-    std::uint64_t seeded=0,selected=0,uploaded_bytes=0;
-    struct PendingUpload{std::uint64_t device,host_offset,bytes;};
-    std::vector<PendingUpload> pending;
-    std::vector<QwenSeedCopy> copies;
-    QwenSeedEvents events;
-    const auto half_bytes=runtime.host_staging_bytes/2/64*64;
-    const int copy_threads=qwen_cpu_thread_count(runtime);
-    int half=0;
-    std::uint64_t cursor=0;
-    // FLYWEIGHT_PREFILL_CACHE_SEED_MIB overrides the automatic seed's upload
-    // budget; FLYWEIGHT_PREFILL_CACHE_SEED_DIRECT=0 stages every expert.
-    static const std::uint64_t upload_budget=[]{
-        const char*value=std::getenv("FLYWEIGHT_PREFILL_CACHE_SEED_MIB");
-        const long mib=value?std::strtol(value,nullptr,10):0;
-        return mib>0?static_cast<std::uint64_t>(mib)*1024*1024
-                    :flyweight::v2::expert_seed::kAutoMaxUploadBytes;
-    }();
-    static const bool direct_enabled=[]{
-        const char*value=std::getenv("FLYWEIGHT_PREFILL_CACHE_SEED_DIRECT");
-        return !value||value[0]!='0';
-    }();
-    bool uploads=false;
-    auto flush=[&](){
-        if(pending.empty())return;
-        // The half's last upload has to land before it is written again.
-        if(events.recorded[half]&&flyweight_gpu_event_sync(events.event[half])!=0)
-            throw std::runtime_error("native Qwen prefill cache seed synchronization failed");
-        qwen_seed_copy(copies,copy_threads);
-        for(const auto& upload:pending)
-            if(flyweight_gpu_upload(upload.device,staging+upload.host_offset,
-                                  upload.bytes,runtime.stream)!=0)
-                throw std::runtime_error("native Qwen prefill cache seed upload failed");
-        if((!events.event[half]&&flyweight_gpu_event_create(&events.event[half])!=0)||
-           flyweight_gpu_event_record(events.event[half],runtime.stream)!=0)
-            throw std::runtime_error("native Qwen prefill cache seed synchronization failed");
-        events.recorded[half]=true;
-        pending.clear();copies.clear();
-        half=1-half;cursor=0;
-    };
-    for(const auto selection:selections){
-        // Bytes, not elapsed time: the stop point decides which experts get
-        // pinned, and pinning decides placement, so it must be a pure function
-        // of the selection list. The wall-clock bound this replaces made the
-        // pinned set -- and therefore greedy output -- vary with upload speed.
-        if(automatic&&uploaded_bytes>=upload_budget){
-            ++runtime.prefill_cache_seed_budget_stops;break;
-        }
-        const auto layer=selection.layer,expert=selection.expert;
-        const auto key=(static_cast<std::uint64_t>(layer)<<32)|expert;
-        const auto resident=runtime.expert_residency.find(key);
-        if(resident!=runtime.expert_residency.end()){
-            runtime.expert_slots[resident->second].pinned=true;
-            ++selected;
-            continue;
-        }
-        const auto& plan=runtime.layers[layer];
-        const int roles=runtime.nemotron?2:3;
-        const auto layer_experts=plan.expert_count?plan.expert_count:experts;
-        std::uint64_t bundle_bytes=0;
-        for(int role=0;role<roles;++role)
-            bundle_bytes+=runtime.model->tensors[plan.expert_tensors[role]].size/layer_experts;
-        const auto slot_index=select_expert_cache_slot(
-            runtime,layer,expert,false,false);
-        if(slot_index==kNoExpertSlot)continue;
-        // A registered layer uploads straight from the file mapping; the rest
-        // are copied through the staging ring. Which way an expert goes
-        // changes neither the selection nor the bytes counted against the
-        // budget, so placement stays independent of registration's progress.
-        const bool direct=direct_enabled&&plan.expert_dma;
-        if(!direct){
-            if(bundle_bytes>half_bytes)
-                throw std::runtime_error("native Qwen prefill cache seed expert exceeds staging capacity");
-            if(cursor+bundle_bytes>half_bytes)flush();
-        }
-        const auto bundle_start=static_cast<std::uint64_t>(half)*half_bytes+cursor;
-        auto device=runtime.expert_cache+slot_index*runtime.expert_slot_bytes;
-        for(int role=0;role<roles;++role){
-            const auto& tensor=runtime.model->tensors[plan.expert_tensors[role]];
-            const auto bytes=tensor.size/layer_experts;
-            const auto* source=tensor_data(*runtime.model,tensor)+
-                static_cast<std::uint64_t>(expert)*bytes;
-            if(direct){
-                if(flyweight_gpu_upload(device,source,bytes,runtime.stream)!=0)
-                    throw std::runtime_error("native Qwen prefill cache seed upload failed");
-                device+=bytes;
-            }else{
-                copies.push_back({staging+static_cast<std::uint64_t>(half)*half_bytes+cursor,
-                                  source,bytes});
-                cursor+=bytes;
-            }
-        }
-        cursor=(cursor+63)/64*64;
-        uploads=true;
-        auto& slot=runtime.expert_slots[slot_index];
-        if(slot.valid)runtime.expert_residency.erase(slot.key);
-        slot.key=key;slot.valid=true;slot.pinned=true;
-        slot.prefetch_pins=0;slot.last_used=++runtime.expert_clock;
-        runtime.expert_residency[key]=slot_index;
-        if(!direct)
-            pending.push_back({runtime.expert_cache+slot_index*runtime.expert_slot_bytes,
-                               bundle_start,bundle_bytes});
-        ++seeded;
-        ++selected;
-        uploaded_bytes+=bundle_bytes;
-    }
-    flush();
-    if(uploads&&flyweight_gpu_stream_sync(runtime.stream)!=0)
-        throw std::runtime_error("native Qwen prefill cache seed synchronization failed");
-    runtime.prefill_cache_seeded_experts+=seeded;
-    runtime.prefill_cache_seed_selected_experts+=selected;
-    runtime.prefill_cache_seed_bytes+=uploaded_bytes;
+    qwen_place_experts(runtime,selections,automatic);
     runtime.prefill_cache_seed_nanoseconds+=
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-started).count();
@@ -38017,6 +38374,7 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
         // same state an ordinary step leaves for the next round.
         runtime.mtp_cache_tokens=base_cache_tokens+1;
         uint32_t produced=0;
+        const QwenPickRequest picks(runtime,sampling);
         if(flyweight_v2_qwen_runtime_decode(&runtime,next_token,&produced)!=0)
             throw std::runtime_error("native Qwen decode failed");
         if(sampling&&sampling->active())
@@ -38061,6 +38419,7 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
     runtime.mtp_fold_rows=rows;
     const auto batch_started=std::chrono::steady_clock::now();
     std::uint64_t batch_hidden=0;
+    QwenPickRequest picks(runtime,sampling);
     qwen_verify_target_rows(runtime,inputs.data(),static_cast<int>(rows),verified.data(),&batch_hidden);
     runtime.mtp_fold_capture=false;
     runtime.mtp_verify_nanoseconds+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-batch_started).count();
@@ -38094,6 +38453,7 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
             runtime.last_sampling_logits=logits;
             runtime.last_output_token=verified[row];
             runtime.last_output_greedy=true;
+            runtime.pick_row=row;
             const auto chosen=qwen_sample_last_logits(runtime,*sampling,verified[row]);
             verified[row]=chosen;
             // Rows past a disagreement were computed on the draft's prefix,
@@ -38104,6 +38464,7 @@ static uint32_t qwen_mtp_round(FlyweightV2QwenRuntime&runtime,uint32_t next_toke
         }
         last_greedy=runtime.last_output_greedy;
     }
+    picks.release();
     uint32_t valid=0;
     bool rejected=false;
     for(;valid<wanted;++valid)if(verified[valid]!=drafts[valid]){++valid;rejected=true;break;}
@@ -39782,6 +40143,7 @@ int flyweight_v2_qwen_engine_step(FlyweightV2QwenRuntime*runtime,FlyweightV2Qwen
                     for(uint32_t index=1;index<valid;++index)task->drafted.push_back(produced[index]);
                 }else{
                     const auto decode_started=std::chrono::steady_clock::now();
+                    const QwenPickRequest picks(*runtime,&task->sampling);
                     const int status=flyweight_v2_qwen_runtime_decode(runtime,task->next_token,&task->next_token);
                     if(status)throw std::runtime_error("native Qwen decode failed");
                     if(task->sampling.active())
@@ -39828,6 +40190,71 @@ int flyweight_v2_qwen_engine_step(FlyweightV2QwenRuntime*runtime,FlyweightV2Qwen
     }
     if(runtime->engine_tasks.empty())
         qwen_unfreeze_expert_residency(*runtime);
+    return 0;
+});}
+
+int flyweight_v2_qwen_expert_profile_read(
+    FlyweightV2QwenRuntime*runtime,float*uses,uint64_t capacity,uint64_t*count
+){return guarded([&]{
+    if(!runtime||!count)throw std::runtime_error("invalid native Qwen expert profile arguments");
+    const auto& counted=runtime->run_expert_uses;
+    *count=counted.size();
+    if(!uses)return 0;
+    if(capacity<counted.size())throw std::runtime_error("native Qwen expert profile buffer is too small");
+    std::copy(counted.begin(),counted.end(),uses);
+    return 0;
+});}
+
+int flyweight_v2_qwen_expert_profile_load(
+    FlyweightV2QwenRuntime*runtime,const float*uses,uint64_t count,uint64_t*placed
+){return guarded([&]{
+    if(!runtime||!uses||!placed)throw std::runtime_error("invalid native Qwen expert profile arguments");
+    *placed=0;
+    if(!runtime->decode_ready)throw std::runtime_error("load an expert profile after preparing the runtime");
+    if(!count||count!=runtime->expert_history.size())
+        throw std::runtime_error("the expert profile was recorded on another model");
+    for(std::uint64_t index=0;index<count;++index)
+        if(!std::isfinite(uses[index])||uses[index]<0.0f)
+            throw std::runtime_error("the expert profile holds an invalid count");
+    const auto policy=qwen_expert_policy(
+        *runtime,flyweight::v2::ExpertExecutionPhase::prepare);
+    if(runtime->gemma4||!policy.is_hybrid()||runtime->expert_slots.empty()||
+       runtime->expert_residency_frozen||runtime->options.strict_resident||
+       !runtime->whole_expert_layer_slots.empty())return 0;
+    // Weighed as kProfileTokens of replies, so this run's own soon count more.
+    const std::uint64_t experts=runtime->model->config.expert_count;
+    const double weight=static_cast<double>(flyweight::v2::expert_seed::kProfileTokens)*
+        runtime->model->config.expert_used_count;
+    const auto slices=qwen_cache_slice_count(*runtime);
+    runtime->reply_expert_uses.assign(count,0.0f);
+    std::vector<std::vector<std::uint32_t>> ranked(runtime->layers.size());
+    std::size_t deepest=0;
+    for(std::uint32_t layer=0;layer<runtime->layers.size();++layer){
+        const auto layer_experts=qwen_layer_expert_count(*runtime,runtime->layers[layer]);
+        if(!layer_experts)continue;
+        const auto first=static_cast<std::uint64_t>(layer)*experts;
+        const double total=std::accumulate(uses+first,uses+first+layer_experts,0.0);
+        if(!(total>0.0))continue;
+        auto& order=ranked[layer];
+        for(std::uint32_t expert=0;expert<layer_experts;++expert){
+            runtime->reply_expert_uses[first+expert]=
+                static_cast<float>(uses[first+expert]*weight/total);
+            if(uses[first+expert]>0.0f)order.push_back(expert);
+        }
+        std::stable_sort(order.begin(),order.end(),[&](std::uint32_t left,std::uint32_t right){
+            return uses[first+left]>uses[first+right];
+        });
+        const auto slice=qwen_cache_slice(*runtime,layer);
+        order.resize(std::min(order.size(),
+            qwen_cache_slice_begin(*runtime,slice+1,slices)-
+            qwen_cache_slice_begin(*runtime,slice,slices)));
+        deepest=std::max(deepest,order.size());
+    }
+    std::vector<QwenExpertPick> picks;
+    for(std::size_t rank=0;rank<deepest;++rank)
+        for(std::uint32_t layer=0;layer<ranked.size();++layer)
+            if(rank<ranked[layer].size())picks.push_back({layer,ranked[layer][rank]});
+    *placed=qwen_place_experts(*runtime,picks,false);
     return 0;
 });}
 

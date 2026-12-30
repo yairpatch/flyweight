@@ -1621,6 +1621,8 @@ extern "C" int flyweight_gpu_compile(
              "qwen_q8_embedding", "qwen_f32_matvec",
              "bf16_matvec_warp", "bf16_matvec_long_rows", "bf16_matvec_rows_warp", "bf16_matvec_rows_split", "bf16_matvec_rows_short",
              "route_topk_prior_rows", "expert_tables_from_routes",
+             "sampling_rows_maxima", "sampling_rows_floor",
+             "sampling_rows_collect", "sampling_rows_finish",
              "qwen4_hc_down_inject", "qwen4_hc_up_mix",
              "qwen_f32_matvec_warp",
              "qwen_f16_matvec_warp", "qwen_f16_embedding",

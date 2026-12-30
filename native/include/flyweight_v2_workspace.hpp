@@ -29,6 +29,16 @@ constexpr std::uint64_t align(std::uint64_t bytes) {
     return (bytes + kDeviceAlignment - 1) / kDeviceAlignment * kDeviceAlignment;
 }
 
+// Rows of a prompt's next chunk when chunks hold up to `cap`. Equal chunks
+// rather than full ones and a remainder: a remainder's few rows wait for nearly
+// every expert the chunk before them evicted. 318 of them took 0.58 s behind
+// 16,384 on Qwen4-35B-A3B.
+constexpr std::uint64_t equal_chunk_rows(std::uint64_t remaining, std::uint64_t cap) {
+    if (remaining <= cap) return remaining;
+    const auto chunks = (remaining + cap - 1) / cap;
+    return (remaining + chunks - 1) / chunks;
+}
+
 struct Region {
     std::uint64_t offset = 0;
     std::uint64_t size = 0;

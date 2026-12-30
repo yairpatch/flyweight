@@ -4398,10 +4398,10 @@ void qwen_forward_rows(
                 weights_host[route]=0.0f;
             }
             if(stream_total&&
-               (flyweight_gpu_upload(stream_idx_dev,stream_tokens.data(),
-                    stream_total*sizeof(std::int32_t),runtime.stream)!=0||
-                flyweight_gpu_upload(stream_wts_dev,stream_route_weights.data(),
-                    stream_total*sizeof(float),runtime.stream)!=0))
+               (qwen_table_upload(runtime,stream_idx_dev,stream_tokens.data(),
+                    stream_total*sizeof(std::int32_t))!=0||
+                qwen_table_upload(runtime,stream_wts_dev,stream_route_weights.data(),
+                    stream_total*sizeof(float))!=0))
                 throw std::runtime_error(
                     "native Qwen prefill expert stream index upload failed");
             }
@@ -4813,10 +4813,9 @@ void qwen_forward_rows(
                             role_table[role].push_back(
                                 group.matrix+role_offset[role]);
                     for(int role=0;role<3;++role)
-                        if(flyweight_gpu_upload(routed_role_ptrs[role],
+                        if(qwen_table_upload(runtime,routed_role_ptrs[role],
                                role_table[role].data(),
-                               role_table[role].size()*sizeof(std::uint64_t),
-                               runtime.stream)!=0)
+                               role_table[role].size()*sizeof(std::uint64_t))!=0)
                             throw std::runtime_error(
                                 "native Qwen routed MoE pointer upload failed");
                     // Staging only admits a scaled expert where the kernels
@@ -4831,28 +4830,23 @@ void qwen_forward_rows(
                             qwen_expert_role_scale(runtime,layer.expert_down_scale,group.expert));
                     }
                     for(int role=0;role<2;++role)
-                        if(flyweight_gpu_upload(routed_role_scales[role],
+                        if(qwen_table_upload(runtime,routed_role_scales[role],
                                scale_table[role].data(),
-                               scale_table[role].size()*sizeof(float),
-                               runtime.stream)!=0)
+                               scale_table[role].size()*sizeof(float))!=0)
                             throw std::runtime_error(
                                 "native Qwen routed MoE scale upload failed");
-                    if(flyweight_gpu_upload(routed_block_experts,
+                    if(qwen_table_upload(runtime,routed_block_experts,
                            aligned.block_experts.data(),
-                           aligned.block_experts.size()*sizeof(std::int32_t),
-                           runtime.stream)!=0||
-                       flyweight_gpu_upload(routed_sorted,
+                           aligned.block_experts.size()*sizeof(std::int32_t))!=0||
+                       qwen_table_upload(runtime,routed_sorted,
                            aligned.sorted_routes.data(),
-                           aligned.sorted_routes.size()*sizeof(std::int32_t),
-                           runtime.stream)!=0||
-                       flyweight_gpu_upload(routed_slot_of_route,
+                           aligned.sorted_routes.size()*sizeof(std::int32_t))!=0||
+                       qwen_table_upload(runtime,routed_slot_of_route,
                            slot_of_route.data(),
-                           slot_of_route.size()*sizeof(std::int32_t),
-                           runtime.stream)!=0||
-                       flyweight_gpu_upload(routed_weights,
+                           slot_of_route.size()*sizeof(std::int32_t))!=0||
+                       qwen_table_upload(runtime,routed_weights,
                            routed_route_weights.data(),
-                           routed_route_weights.size()*sizeof(float),
-                           runtime.stream)!=0)
+                           routed_route_weights.size()*sizeof(float))!=0)
                         throw std::runtime_error(
                             "native Qwen routed MoE table upload failed");
                     // Once per layer, not once per expert: every routed token
@@ -5379,16 +5373,16 @@ void qwen_forward_rows(
         if(moe&&span.count>0){
             const auto row=static_cast<std::uint64_t>(span.begin);
             const auto routes=static_cast<std::uint64_t>(span.count)*top_k;
-            if(flyweight_gpu_download(
-                   reinterpret_cast<std::int32_t*>(staging+host_layout.selected.offset)+row*top_k,
+            if(qwen_table_download(runtime,
+                   host_layout.selected.offset+row*top_k*sizeof(std::int32_t),
                    workspace_layout.selected_device.address(rows_workspace)+
                        row*top_k*sizeof(std::int32_t),
-                   routes*sizeof(std::int32_t),runtime.stream)!=0||
-               flyweight_gpu_download(
-                   reinterpret_cast<float*>(staging+host_layout.weights.offset)+row*top_k,
+                   routes*sizeof(std::int32_t))!=0||
+               qwen_table_download(runtime,
+                   host_layout.weights.offset+row*top_k*sizeof(float),
                    workspace_layout.route_weights.address(rows_workspace)+
                        row*top_k*sizeof(float),
-                   routes*sizeof(float),runtime.stream)!=0||
+                   routes*sizeof(float))!=0||
                (!lend_wide&&flyweight_gpu_download(
                    reinterpret_cast<float*>(staging+host_layout.input.offset)+row*hidden_size,
                    workspace_layout.normalized.address(rows_workspace)+
@@ -5512,18 +5506,8 @@ void qwen_forward_rows(
         const char*lm_q8_kernel=qwen_q8_lm_head_kernel(runtime.lm_head_type);
         const bool lm_q8=lm_q8_kernel&&qwen_q8_head_enabled()&&
             qwen_q8_row_fits(runtime.lm_head_type, hidden_size);
-        const char*lm_q8_rows=nullptr;
-        if(lm_q8){
-            static std::map<std::string,std::string> interned[3];
-            const int variant=rows<=2?0:(rows<=4?1:2);
-            static const char* const suffixes[]={"_rows_r2","_rows_r4","_rows"};
-            auto it=interned[variant].find(lm_q8_kernel);
-            if(it==interned[variant].end())
-                it=interned[variant].emplace(lm_q8_kernel,
-                    std::string(lm_q8_kernel)+suffixes[variant]).first;
-            if(flyweight_gpu_kernel_available(it->second.c_str()))
-                lm_q8_rows=it->second.c_str();
-        }
+        const char*lm_q8_rows=lm_q8?qwen_q8_lm_head_rows_kernel(runtime.lm_head_type,rows):nullptr;
+        const bool picking=lm_q8_rows&&runtime.pick_want&&qwen_pick_reserve(runtime);
         if(lm_q8){
             int scale_stride=(hidden_size/32)*2;
             void*quant_args[]={const_cast<std::uint64_t*>(&normalized),&small_q8,
@@ -5532,10 +5516,13 @@ void qwen_forward_rows(
                    static_cast<std::uint32_t>(rows),256,quant_args);
             q8_cached_input=0;q8_cached_width=0;
             if(lm_q8_rows){
+                std::uint64_t scores=picking?QwenPickLayout(
+                    runtime.pick_device,runtime.model->config.vocabulary_size).scores:0;
                 void*rows_args[]={&lm_head,&small_q8,&small_q8_scales,
                     const_cast<std::uint64_t*>(&winners),const_cast<int*>(&hidden_size),
-                    &vocabulary,&rows,&scale_stride};
+                    &vocabulary,&rows,&scale_stride,&scores};
                 launch(lm_q8_rows,(vocabulary+7)/8,1,256,rows_args);
+                if(picking)qwen_pick_queue(runtime,rows);
             }else for(int row=0;row<rows;++row){
                 auto row_q8=small_q8+static_cast<std::uint64_t>(row)*hidden_size;
                 auto row_scales=small_q8_scales+

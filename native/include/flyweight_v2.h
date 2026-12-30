@@ -1123,6 +1123,13 @@ FLYWEIGHT_V2_API int flyweight_v2_qwen_engine_step(FlyweightV2QwenRuntime* runti
    the host prompt cache, which admission would otherwise do in front of the
    next prompt. Call from the engine thread when a step produced no work. */
 FLYWEIGHT_V2_API int flyweight_v2_qwen_engine_idle_maintenance(FlyweightV2QwenRuntime* runtime);
+/* How often this run's replies used each expert, layer by layer (`count` is
+   layers * experts, or 0 before the first reply); a null `uses` only queries
+   it. Loading such counts after prepare fills the GPU expert cache with the
+   most used ones, so the first reply starts with them; `placed` is how many
+   moved in. Call both from the engine thread, or before it starts. */
+FLYWEIGHT_V2_API int flyweight_v2_qwen_expert_profile_read(FlyweightV2QwenRuntime* runtime, float* uses, uint64_t capacity, uint64_t* count);
+FLYWEIGHT_V2_API int flyweight_v2_qwen_expert_profile_load(FlyweightV2QwenRuntime* runtime, const float* uses, uint64_t count, uint64_t* placed);
 FLYWEIGHT_V2_API int flyweight_v2_qwen_task_cancel(FlyweightV2QwenRuntime* runtime, uint64_t task_id);
 /* Why a task reported kind 2 (error): the native exception text, retained
    until read. `length` receives the byte count without the NUL; a null or

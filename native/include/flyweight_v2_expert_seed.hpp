@@ -31,6 +31,8 @@ constexpr double kTailWeight = 0.3;
 constexpr double kPromptWeight = 0.2;
 constexpr std::uint32_t kTailTokens = 16;
 constexpr std::uint64_t kReplyHalfLifeTokens = 1000;
+// How many tokens of this run's replies a profile from earlier runs counts as.
+constexpr std::uint64_t kProfileTokens = 250;
 constexpr std::uint32_t kMinimumPromptTokens = 32;
 constexpr std::uint32_t kUsefulHistoryFrequency = 8;
 
