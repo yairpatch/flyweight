@@ -3279,6 +3279,9 @@ __device__ __forceinline__ float q5k_value(
     return d * (float)scale * (float)quant - dmin * (float)minimum;
 }
 
+// The split Q8_0 word table (q80p_split below): not a stride but a mark.
+#define Q80_SPLIT_STRIDE 1
+
 // Row base for the Q8-activation matvecs. `stride` is bytes per 256 values.
 // Super-block formats only arrive with input_size a multiple of 256, so the
 // tail is zero and this is `row * (input_size/256) * stride`. A flat 32-wide
@@ -3287,6 +3290,9 @@ __device__ __forceinline__ float q5k_value(
 __device__ __forceinline__ const unsigned char* q8_weight_row(
     const unsigned char* packed, int row, int input_size, int stride
 ) {
+    if (stride == Q80_SPLIT_STRIDE)
+        return packed + (long long)(row >> 4) * (16 * (input_size >> 5) * 34)
+            + (row & 7) * 32 + ((row >> 3) & 1) * 4;
     const int groups = input_size >> 5;
     const int full = groups >> 3;
     const int tail = groups & 7;
@@ -11137,6 +11143,276 @@ FLYWEIGHT_Q8_MATVEC(q80_q8_matvec_transposed_warp, q80_q8_group, 272)
 FLYWEIGHT_Q8_LM_HEAD(q80_q8_lm_head_argmax_warp, q80_q8_group, 272)
 FLYWEIGHT_Q8_MATVEC_ROWS(q80_q8_matvec_transposed_rows, q80_q8_decode, 272)
 FLYWEIGHT_Q8_LM_HEAD_ROWS(q80_q8_lm_head_argmax_warp, q80_q8_decode, 272)
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// Q8_0 split by bits, for a word table that is read whole for every word. The
+// upper four bits of its codes rule out all but a few hundred of 250,000 words
+// at half the reads; only those need the lower four. The table keeps its size:
+// 16 rows of 64 groups stay in the 34,816 bytes they had, as
+//   16,384  upper bits: [group][row & 7][4 words][row >> 3], a word holding
+//           values 8w..8w+3 in its low nibbles and 8w+4..8w+7 in its high ones
+//    2,048  scales: [group >> 3][row & 7][(group >> 1) & 3][row >> 3][group & 1]
+//   16,384  lower bits, as the upper ones
+// so every offset of a row is its first one plus a constant (q8_weight_row),
+// and what a warp reads of a group lies side by side. Codes are stored + 128.
+#define Q80P_GROUPS 64
+#define Q80P_PLANE 16384
+#define Q80P_TILE 34816
+
+__device__ __forceinline__ void q80p_q8_decode(
+    const unsigned char* row_data, const int group,
+    int* words, float* scale_low, float* scale_high) {
+    const unsigned int* upper = (const unsigned int*)(row_data + group * 256);
+    const unsigned int* lower =
+        (const unsigned int*)(row_data + Q80P_PLANE + 2048 + group * 256);
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const unsigned int high = upper[2 * w], low = lower[2 * w];
+        words[2 * w] = (int)((((high & 0x0f0f0f0fu) << 4) | (low & 0x0f0f0f0fu))
+                             ^ 0x80808080u);
+        words[2 * w + 1] = (int)(((high & 0xf0f0f0f0u) | ((low >> 4) & 0x0f0f0f0fu))
+                                 ^ 0x80808080u);
+    }
+    const float d = __half2float(*(const __half*)(
+        row_data + Q80P_PLANE + (group >> 3) * 256 + ((group >> 1) & 3) * 8 + (group & 1) * 2));
+    *scale_low = d;
+    *scale_high = d;
+}
+
+__device__ __forceinline__ float q80p_q8_group(
+    const unsigned char* row_data, const signed char* vector,
+    const __half* vector_scales, const int linear_group
+) {
+    int words[8];
+    float d = 0.0f, unused = 0.0f;
+    q80p_q8_decode(row_data, linear_group, words, &d, &unused);
+    const int4* activation_vectors = (const int4*)(vector + linear_group * 32);
+    const int4 low = activation_vectors[0];
+    const int4 high = activation_vectors[1];
+    int dot_low = 0, dot_high = 0;
+    dot_low = __dp4a(words[0], low.x, dot_low);
+    dot_low = __dp4a(words[1], low.y, dot_low);
+    dot_low = __dp4a(words[2], low.z, dot_low);
+    dot_low = __dp4a(words[3], low.w, dot_low);
+    dot_high = __dp4a(words[4], high.x, dot_high);
+    dot_high = __dp4a(words[5], high.y, dot_high);
+    dot_high = __dp4a(words[6], high.z, dot_high);
+    dot_high = __dp4a(words[7], high.w, dot_high);
+    return ((float)dot_low * d + (float)dot_high * d)
+        * __half2float(vector_scales[linear_group]);
+}
+
+FLYWEIGHT_Q8_MATVEC(q80p_q8_matvec_transposed_warp, q80p_q8_group, Q80_SPLIT_STRIDE)
+FLYWEIGHT_Q8_LM_HEAD(q80p_q8_lm_head_argmax_warp, q80p_q8_group, Q80_SPLIT_STRIDE)
+FLYWEIGHT_Q8_LM_HEAD_ROWS(q80p_q8_lm_head_argmax_warp, q80p_q8_decode, Q80_SPLIT_STRIDE)
+
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// Rearranges a plain Q8_0 table in place, a block of 256 threads per 16 rows,
+// and leaves each row's rounding distance: the length of what its upper bits
+// leave out.
+extern "C" __global__
+void q80p_split(unsigned char* packed, float* distances) {
+    __shared__ unsigned int tile[Q80P_TILE / 4];
+    __shared__ float partial[16][Q80P_GROUPS];
+    unsigned int* words = (unsigned int*)(packed + (long long)blockIdx.x * Q80P_TILE);
+    for (int i = threadIdx.x; i < Q80P_TILE / 4; i += blockDim.x) tile[i] = words[i];
+    __syncthreads();
+    const unsigned char* bytes = (const unsigned char*)tile;
+    for (int i = threadIdx.x; i < 16 * Q80P_GROUPS; i += blockDim.x) {
+        const int row = i / Q80P_GROUPS, group = i % Q80P_GROUPS;
+        const unsigned char* block = bytes + (row * Q80P_GROUPS + group) * 34;
+        const unsigned short scale = *(const unsigned short*)block;
+        unsigned char* row_data = (unsigned char*)words + (row & 7) * 32 + (row >> 3) * 4;
+        *(unsigned short*)(row_data + Q80P_PLANE + (group >> 3) * 256
+                           + ((group >> 1) & 3) * 8 + (group & 1) * 2) = scale;
+        int squares = 0;
+        for (int w = 0; w < 4; ++w) {
+            unsigned int upper = 0, lower = 0;
+            for (int v = 0; v < 8; ++v) {
+                const int code = block[2 + w * 8 + v] ^ 0x80;
+                const int at = (v & 3) * 8 + (v >> 2) * 4;
+                upper |= (unsigned int)(code >> 4) << at;
+                lower |= (unsigned int)(code & 15) << at;
+                const int off = 2 * (code & 15) - 15;
+                squares += off * off;
+            }
+            *(unsigned int*)(row_data + group * 256 + w * 8) = upper;
+            *(unsigned int*)(row_data + Q80P_PLANE + 2048 + group * 256 + w * 8) = lower;
+        }
+        const float d = __half2float(__ushort_as_half(scale));
+        partial[row][group] = 0.25f * d * d * (float)squares;
+    }
+    __syncthreads();
+    if (threadIdx.x < 16) {
+        float sum = 0.0f;
+        for (int group = 0; group < Q80P_GROUPS; ++group) sum += partial[threadIdx.x][group];
+        distances[(long long)blockIdx.x * 16 + threadIdx.x] = sqrtf(sum);
+    }
+}
+
+// Up to eight activation rows against the upper bits: a code counts as the
+// middle of the sixteen it may be. Without `distances`, scores[r][word] is that
+// estimate. With them it is the most the word's exact score can be, and
+// maxima[r][block] the best of what the block's 256 words score at least, in
+// sampling_order's order. The error is a sum of 2,048 roundings: "at most" is
+// `margin` times the product of the two lengths, 45 of its standard deviations
+// times margin. Grid count / 256, 128 threads.
+extern "C" __global__ __launch_bounds__(128)
+void q80p_screen_rows(
+    const unsigned char* packed, const signed char* vectors,
+    const __half* vector_scales, const float* distances,
+    float* scores, unsigned int* maxima,
+    const int count, const int rows, const int scale_stride, const float margin
+) {
+    __shared__ int codes[8][Q80P_GROUPS * 8];
+    __shared__ float factors[Q80P_GROUPS][8];
+    __shared__ float offsets[Q80P_GROUPS][8];
+    __shared__ float squares[8][Q80P_GROUPS];
+    __shared__ float reach[8];
+    __shared__ unsigned int best[4][8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int quad = lane >> 2;
+    const int tig = lane & 3;
+    for (int i = threadIdx.x; i < 8 * Q80P_GROUPS * 8; i += 128) {
+        const int r = i / (Q80P_GROUPS * 8), w = i % (Q80P_GROUPS * 8);
+        codes[r][w] = r < rows
+            ? ((const int*)(vectors + (long long)r * Q80P_GROUPS * 32))[w] : 0;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 8 * Q80P_GROUPS; i += 128) {
+        const int r = i / Q80P_GROUPS, g = i % Q80P_GROUPS;
+        int sum = 0, square = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            sum = __dp4a(codes[r][g * 8 + w], 0x01010101, sum);
+            square = __dp4a(codes[r][g * 8 + w], codes[r][g * 8 + w], square);
+        }
+        const float s = r < rows ? __half2float(vector_scales[(long long)r * scale_stride + g]) : 0.0f;
+        factors[g][r] = 16.0f * s;
+        offsets[g][r] = 120.5f * s * (float)sum;
+        squares[r][g] = s * s * (float)square;
+    }
+    __syncthreads();
+    if (threadIdx.x < 8) {
+        float sum = 0.0f;
+        for (int g = 0; g < Q80P_GROUPS; ++g) sum += squares[threadIdx.x][g];
+        reach[threadIdx.x] = margin * sqrtf(sum);
+    }
+    __syncthreads();
+    unsigned int top[2] = {0u, 0u};
+    for (int step = 0; step < 4; ++step) {
+        const int first = blockIdx.x * 256 + (step * 4 + warp) * 16;
+        const unsigned char* tile = packed + (long long)(first >> 4) * Q80P_TILE;
+        const int2* words = (const int2*)tile + lane;
+        const __half* scales = (const __half*)(tile + Q80P_PLANE + quad * 32);
+        float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll 4
+        for (int g = 0; g < Q80P_GROUPS; ++g) {
+            const int2 w = words[g * 32];
+            const int low[2] = {w.x & 0x0f0f0f0f, w.y & 0x0f0f0f0f};
+            const int high[2] = {(w.x >> 4) & 0x0f0f0f0f, (w.y >> 4) & 0x0f0f0f0f};
+            int dot[4] = {0, 0, 0, 0};
+            mma_m16n8k32_s8(dot, low, high, codes[quad][g * 8 + 2 * tig],
+                            codes[quad][g * 8 + 2 * tig + 1]);
+            const int at = (g >> 3) * 128 + ((g >> 1) & 3) * 4 + (g & 1);
+            const float d0 = __half2float(scales[at]);
+            const float d1 = __half2float(scales[at + 2]);
+            const float f0 = factors[g][tig * 2], f1 = factors[g][tig * 2 + 1];
+            const float o0 = offsets[g][tig * 2], o1 = offsets[g][tig * 2 + 1];
+            sums[0] += d0 * ((float)dot[0] * f0 - o0);
+            sums[1] += d0 * ((float)dot[1] * f1 - o1);
+            sums[2] += d1 * ((float)dot[2] * f0 - o0);
+            sums[3] += d1 * ((float)dot[3] * f1 - o1);
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = tig * 2 + (i & 1);
+            const int word = first + quad + (i >> 1) * 8;
+            if (r >= rows) continue;
+            float slack = 0.0f;
+            if (distances) {
+                slack = distances[word] * reach[r];
+                top[i & 1] = max(top[i & 1], sampling_order(sums[i] - slack));
+            }
+            scores[(long long)r * count + word] = sums[i] + slack;
+        }
+    }
+    if (!distances) return;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        for (int offset = 16; offset >= 4; offset >>= 1)
+            top[i] = max(top[i], __shfl_xor_sync(0xffffffffu, top[i], offset));
+        if (quad == 0) best[warp][tig * 2 + i] = top[i];
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < rows && threadIdx.x < 8) {
+        unsigned int value = best[0][threadIdx.x];
+        for (int w = 1; w < 4; ++w) value = max(value, best[w][threadIdx.x]);
+        maxima[(long long)threadIdx.x * (count / 256) + blockIdx.x] = value;
+    }
+}
+
+// The words q80p_screen_rows could not rule out, scored exactly: the sum of
+// q80p_q8_lm_head_argmax_warp_rows, bit for bit. winners[r] takes the best in
+// that kernel's form. The floor is the k-th best of the blocks' lower limits,
+// so no word below it is among the best k. With `maxima`, the scores and their
+// blocks' maxima are left as sampling_rows_floor and sampling_rows_collect read
+// them: a word ruled out counts as minus infinity, a block of them as the
+// floor. Grid ceil(count / 2048) x rows, 256 threads.
+extern "C" __global__
+void q80p_settle_rows(
+    const unsigned char* packed, const signed char* vectors,
+    const __half* vector_scales, float* scores, const unsigned int* floors,
+    unsigned int* maxima, unsigned long long* winners,
+    const int count, const int scale_stride
+) {
+    __shared__ unsigned short list[2048];
+    __shared__ unsigned int best[8];
+    __shared__ int listed;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int r = blockIdx.y;
+    const int first = blockIdx.x * 2048;
+    const unsigned int floor = floors[r];
+    float* own_scores = scores + (long long)r * count + first;
+    if (threadIdx.x == 0) listed = 0;
+    if (threadIdx.x < 8) best[threadIdx.x] = floor;
+    __syncthreads();
+    for (int i = threadIdx.x; i < min(2048, count - first); i += blockDim.x) {
+        if (sampling_order(own_scores[i]) >= floor)
+            list[atomicAdd(&listed, 1)] = (unsigned short)i;
+        else if (maxima)
+            own_scores[i] = __uint_as_float(0xff800000u);
+    }
+    __syncthreads();
+    const int total = listed;
+    const signed char* vector = vectors + (long long)r * Q80P_GROUPS * 32;
+    const __half* own_scales = vector_scales + (long long)r * scale_stride;
+    for (int i = warp; i < total; i += blockDim.x >> 5) {
+        const int word = first + list[i];
+        const unsigned char* row_data =
+            q8_weight_row(packed, word, Q80P_GROUPS * 32, Q80_SPLIT_STRIDE);
+        float value = 0.0f;
+        for (int g = lane; g < Q80P_GROUPS; g += 32)
+            value += q80p_q8_group(row_data, vector, own_scales, g);
+        for (int offset = 16; offset > 0; offset >>= 1)
+            value += __shfl_down_sync(0xffffffffu, value, offset);
+        if (lane != 0) continue;
+        const unsigned int bits = __float_as_uint(value);
+        const unsigned int ordered = bits ^ (((int)bits < 0) ? 0xffffffffu : 0x80000000u);
+        atomicMax(winners + r, ((unsigned long long)ordered << 32)
+                                   | (unsigned int)(0xffffffffu - (unsigned int)word));
+        if (!maxima) continue;
+        own_scores[list[i]] = value;
+        atomicMax(&best[list[i] >> 8], sampling_order(value));
+    }
+    if (!maxima) return;
+    __syncthreads();
+    if (threadIdx.x < 8 && first + (int)threadIdx.x * 256 < count)
+        maxima[(long long)r * (count / 256) + blockIdx.x * 8 + threadIdx.x] = best[threadIdx.x];
+}
 FLYWEIGHT_Q8_MATMUL_TILED(q80_q8_matmul_tiled, q80_q8_decode, 272)
 FLYWEIGHT_Q8_MMQ_ONE(q80_q8_mmq, q80_q8_decode, 272)
 FLYWEIGHT_Q8_MMQ_ONE_SHAPED(q80_q8_mmq_k32, q80_q8_decode, 34, 5, 0)

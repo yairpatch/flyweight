@@ -5515,7 +5515,8 @@ void qwen_forward_rows(
             launch("quantize_q8_blocks_rows",(hidden_size+255)/256,
                    static_cast<std::uint32_t>(rows),256,quant_args);
             q8_cached_input=0;q8_cached_width=0;
-            if(lm_q8_rows){
+            if(qwen_settle_words(runtime,small_q8,small_q8_scales,scale_stride,winners,rows)){
+            }else if(lm_q8_rows){
                 std::uint64_t scores=picking?QwenPickLayout(
                     runtime.pick_device,runtime.model->config.vocabulary_size).scores:0;
                 void*rows_args[]={&lm_head,&small_q8,&small_q8_scales,

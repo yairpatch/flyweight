@@ -94,6 +94,10 @@ struct QwenFormatKernels {
     bool q8_flat32 = false;
 };
 
+// Not a GGML type: a Q8_0 word table split by bits on the card (q80p_split).
+// Only the head's readers know it.
+inline constexpr std::uint32_t kQ80SplitType = 1008;
+
 inline constexpr QwenFormatKernels kQwenFormats[] = {
     {.type = 0, .family = "f32",
      .matmul_rows = "qwen_f32_matmul_rows",
@@ -152,6 +156,9 @@ inline constexpr QwenFormatKernels kQwenFormats[] = {
      .lm_head_argmax_q8 = "q80_q8_lm_head_argmax_warp",
      .embedding = "qwen_q8_embedding", .embedding_rows = "qwen_q8_embedding_rows",
      .cpu_expert = true},
+    {.type = kQ80SplitType, .family = "q80p",
+     .matvec_q8_warp = "q80p_q8_matvec_transposed_warp",
+     .lm_head_argmax_q8 = "q80p_q8_lm_head_argmax_warp"},
     {.type = 10, .family = "q2k",
      .matvec_q8_warp = "q2k_q8_matvec_transposed_warp", .rows_q8_gate = true,
      .matvec_q8_rows = "q2k_q8_matvec_transposed_rows",

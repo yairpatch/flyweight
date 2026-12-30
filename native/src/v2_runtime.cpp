@@ -1771,6 +1771,8 @@ struct FlyweightV2QwenRuntime {
     void* pick_host = nullptr;        // mapped: tokens, then scores
     std::uint64_t pick_host_device = 0;
     bool pick_failed = false;
+    // Per word of a split table (q80p_split), how far its upper bits may be off.
+    std::uint64_t head_distances = 0;
     // Pinned ring behind qwen_table_upload: two halves, each with an event for
     // the last kernel that reads it.
     void* table_ring = nullptr;
@@ -3037,6 +3039,8 @@ void release_qwen_device(FlyweightV2QwenRuntime& runtime) {
     flyweight_gpu_host_free(runtime.embedding_host);
     flyweight_gpu_free(runtime.mtp_sampling_rows);
     runtime.mtp_sampling_rows = 0;
+    flyweight_gpu_free(runtime.head_distances);
+    runtime.head_distances = 0;
     flyweight_gpu_free(runtime.pick_device);
     runtime.pick_device = 0;
     if (runtime.pick_host) flyweight_gpu_host_free(runtime.pick_host);
@@ -8589,9 +8593,57 @@ bool qwen_pick_reserve(FlyweightV2QwenRuntime& runtime) {
     return !runtime.pick_failed;
 }
 
+bool qwen_q8_head_enabled();
+
+// Whether prepare may split the word table by bits (q80p_split). The kernels
+// are built for Qwen4's width; a tied table is also gathered from, as Q8_0.
+// FLYWEIGHT_SPLIT_HEAD=0 keeps it whole.
+bool qwen_head_may_split(const FlyweightV2QwenRuntime& runtime) {
+    const char* setting = std::getenv("FLYWEIGHT_SPLIT_HEAD");
+    const auto vocabulary = runtime.model->config.vocabulary_size;
+    return !(setting && setting[0] == '0') && runtime.qwen4exp &&
+        !flyweight_backend_is_cpu() && qwen_q8_head_enabled() &&
+        runtime.lm_head_type == 8 && runtime.lm_head != runtime.token_embeddings &&
+        runtime.model->config.hidden_size == 2048 && vocabulary % 256 == 0 &&
+        vocabulary <= 256 * QwenPickLayout::kCollected &&
+        flyweight_gpu_kernel_available("q80p_settle_rows");
+}
+
+// Splits the table prepare has just uploaded, in place.
+void qwen_split_head(FlyweightV2QwenRuntime& runtime) {
+    const auto vocabulary = runtime.model->config.vocabulary_size;
+    auto table = runtime.device_tensors[runtime.lm_head];
+    flyweight_gpu_free(runtime.head_distances);
+    runtime.head_distances = 0;
+    if (flyweight_gpu_alloc(vocabulary * sizeof(float), &runtime.head_distances) != 0)
+        throw std::runtime_error("failed to allocate the split word table's distances");
+    void* args[] = {&table, &runtime.head_distances};
+    if (flyweight_gpu_launch_named("q80p_split", static_cast<std::uint32_t>(vocabulary / 16),
+                                   1, 256, 0, runtime.stream, args) != 0 ||
+        flyweight_gpu_stream_sync(runtime.stream) != 0)
+        throw std::runtime_error("failed to split the word table");
+    std::fprintf(stderr, "[flyweight] word table split by bits, to choose words in two steps\n");
+}
+
+// The upper half of a split table against `rows` quantized rows, for a guess:
+// estimates of the first `count` words' scores. Nothing settles them: they only
+// decide between words as good as level, and a pass checks the guess.
+int qwen_estimate_words(FlyweightV2QwenRuntime& runtime, std::uint64_t vectors,
+                        std::uint64_t scales, std::uint64_t scores, int count) {
+    auto table = runtime.device_tensors[runtime.lm_head];
+    std::uint64_t none = 0;
+    int rows = 1, stride = 64;
+    float margin = 0.0f;
+    void* args[] = {&table, &vectors, &scales, &none, &scores, &none,
+                    &count, &rows, &stride, &margin};
+    return flyweight_gpu_launch_named("q80p_screen_rows",
+        static_cast<std::uint32_t>(count / 256), 1, 128, 0, runtime.stream, args);
+}
+
 // Behind a head that wrote `rows` rows of scores: each row's best `pick_want`,
 // straight into host memory. They are there once the stream has been synced.
-void qwen_pick_queue(FlyweightV2QwenRuntime& runtime, int rows) {
+// `maxima_ready`: q80p_settle_rows has left the blocks' maxima.
+void qwen_pick_queue(FlyweightV2QwenRuntime& runtime, int rows, bool maxima_ready = false) {
     int vocabulary = static_cast<int>(runtime.model->config.vocabulary_size);
     QwenPickLayout at(runtime.pick_device, runtime.model->config.vocabulary_size);
     int top_k = static_cast<int>(runtime.pick_want);
@@ -8605,7 +8657,7 @@ void qwen_pick_queue(FlyweightV2QwenRuntime& runtime, int rows) {
     };
     const int blocks = (at.groups + 7) / 8;
     void* maxima_args[] = {&at.scores, &at.maxima, &vocabulary, &at.groups};
-    launch("sampling_rows_maxima", blocks, rows, maxima_args);
+    if (!maxima_ready) launch("sampling_rows_maxima", blocks, rows, maxima_args);
     void* floor_args[] = {&at.maxima, &at.floors, &at.counts, &at.groups, &top_k};
     launch("sampling_rows_floor", rows, 1, floor_args);
     void* collect_args[] = {&at.scores, &at.maxima, &at.floors, &at.counts,
@@ -8615,6 +8667,40 @@ void qwen_pick_queue(FlyweightV2QwenRuntime& runtime, int rows) {
     launch("sampling_rows_finish", rows, 1, finish_args);
     runtime.pick_rows = static_cast<std::uint32_t>(rows);
     runtime.pick_count = runtime.pick_want;
+}
+
+// The head of a pass over a split table: its upper half for every word, then
+// all of the few that may still win. Same winners and picks as the whole table.
+// False, with nothing launched, where the caller has to read all of it.
+bool qwen_settle_words(FlyweightV2QwenRuntime& runtime, std::uint64_t vectors,
+                       std::uint64_t scales, int scale_stride, std::uint64_t winners,
+                       int rows) {
+    if (runtime.lm_head_type != flyweight::v2::kQ80SplitType || rows > 8 ||
+        !qwen_pick_reserve(runtime)) return false;
+    // Eight standard errors. Over 470 million scores from three replies the
+    // largest was six, as a normal distribution has it.
+    float margin = 0.18f;
+    int vocabulary = static_cast<int>(runtime.model->config.vocabulary_size);
+    QwenPickLayout at(runtime.pick_device, runtime.model->config.vocabulary_size);
+    auto table = runtime.device_tensors[runtime.lm_head];
+    int top_k = std::max(1, static_cast<int>(runtime.pick_want));
+    const auto launch = [&](const char* name, int grid_x, int grid_y, int block, void** args) {
+        if (flyweight_gpu_launch_named(name, static_cast<std::uint32_t>(grid_x),
+                static_cast<std::uint32_t>(grid_y), static_cast<std::uint32_t>(block), 0,
+                runtime.stream, args) != 0)
+            throw std::runtime_error(std::string("native Qwen word choice failed: ") + name);
+    };
+    void* screen_args[] = {&table, &vectors, &scales, &runtime.head_distances, &at.scores,
+                           &at.maxima, &vocabulary, &rows, &scale_stride, &margin};
+    launch("q80p_screen_rows", at.groups, 1, 128, screen_args);
+    void* floor_args[] = {&at.maxima, &at.floors, &at.counts, &at.groups, &top_k};
+    launch("sampling_rows_floor", rows, 1, 256, floor_args);
+    std::uint64_t maxima = runtime.pick_want ? at.maxima : 0;
+    void* settle_args[] = {&table, &vectors, &scales, &at.scores, &at.floors, &maxima,
+                           &winners, &vocabulary, &scale_stride};
+    launch("q80p_settle_rows", (at.groups + 7) / 8, rows, 256, settle_args);
+    if (runtime.pick_want) qwen_pick_queue(runtime, rows, true);
+    return true;
 }
 
 // Q8-activation group-decode matvec, or null where the type has none. This is
@@ -8803,7 +8889,8 @@ std::uint64_t qwen_device_tensor_size(
 ) {
     const auto& tensor = runtime.model->tensors[index];
     const auto device_type = qwen_device_type(runtime, index);
-    if (device_type == 8 && tensor.type != 8) {
+    if ((device_type == 8 || device_type == flyweight::v2::kQ80SplitType) &&
+        tensor.type != 8) {
         std::uint64_t elements = 1;
         for (auto dimension : tensor.shape) elements *= dimension;
         return (elements / 32) * kQ8BlockSize;
@@ -24786,6 +24873,10 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
         // lm_head_type is captured from the checkpoint at plan time, so it has
         // to follow the head through requantization.
         runtime->lm_head_type=qwen_device_type(*runtime,runtime->lm_head);
+        if(qwen_head_may_split(*runtime)){
+            runtime->lm_head_type=flyweight::v2::kQ80SplitType;
+            runtime->device_tensor_types[runtime->lm_head]=runtime->lm_head_type;
+        }
         if(runtime->requantized_tensors){
             runtime->static_tensor_bytes-=runtime->requantized_saved_bytes;
             std::fprintf(stderr,
@@ -26056,7 +26147,8 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                 ?runtime->expert_cache+runtime->elastic.front_slots*runtime->expert_slot_bytes+
                     device_align(runtime->expert_cache_bytes)+tail_cursor
                 :runtime->static_arena+cursor;
-            if(qwen_device_type(*runtime,index)==8&&t.type!=8){
+            const auto device_type=qwen_device_type(*runtime,index);
+            if((device_type==8||device_type==flyweight::v2::kQ80SplitType)&&t.type!=8){
                 const std::uint64_t elements=device_bytes/kQ8BlockSize*32;
                 widened.resize(elements);
                 packed.resize(device_bytes);
@@ -26089,6 +26181,7 @@ static int qwen_runtime_prepare_once(FlyweightV2QwenRuntime*runtime){return guar
                     widened[i]=tensor_value(source,t.type,i);
                 if(flyweight_gpu_upload_sync(runtime->device_tensors[index],widened.data(),device_bytes)!=0)throw std::runtime_error("failed to upload widened native Qwen static tensor");
             }else if(flyweight_gpu_upload_sync(runtime->device_tensors[index],tensor_data(*runtime->model,t),t.size)!=0)throw std::runtime_error("failed to upload native Qwen static tensor");
+            if(device_type==flyweight::v2::kQ80SplitType)qwen_split_head(*runtime);
             (in_tail?tail_cursor:cursor)+=device_align(device_bytes);
         }
         if(runtime->aliased_tensors)
@@ -28761,8 +28854,11 @@ std::uint32_t qwen4exp_mtp_draft(
             projected = flyweight_gpu_launch_named("quantize_q8_blocks", (hidden_size + 31) / 32,
                                                    1, 32, 0, runtime.stream, quant_args);
             if (projected == 0)
-                projected = flyweight_gpu_launch_named(q8_matvec, static_cast<std::uint32_t>(scored),
-                                                       1, 128, 0, runtime.stream, matvec_args);
+                projected = runtime.lm_head_type == flyweight::v2::kQ80SplitType
+                    ? qwen_estimate_words(runtime, draft_q8, draft_q8_scales,
+                                          runtime.mtp_draft_logits, scored)
+                    : flyweight_gpu_launch_named(q8_matvec, static_cast<std::uint32_t>(scored),
+                                                 1, 128, 0, runtime.stream, matvec_args);
         }
         if (projected != 0)
             projected = runtime.lm_head_type == 30
@@ -35113,7 +35209,9 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
             const_cast<int*>(&hidden_size),&vocabulary};
         const char*picks_kernel=runtime->pick_want
             ?qwen_q8_lm_head_rows_kernel(runtime->lm_head_type,1):nullptr;
-        if(picks_kernel&&qwen_pick_reserve(*runtime)){
+        if(qwen_settle_words(*runtime,dense_q8,dense_q8_scales,hidden_size/32,
+                             argmax_device,1)){
+        }else if(picks_kernel&&qwen_pick_reserve(*runtime)){
             int one=1,scale_stride=(hidden_size/32)*2;
             std::uint64_t scores=QwenPickLayout(
                 runtime->pick_device,runtime->model->config.vocabulary_size).scores;
@@ -39706,7 +39804,11 @@ static void qwen_decode_multi(FlyweightV2QwenRuntime* runtime, std::size_t n,
             void* quant_args[] = {const_cast<std::uint64_t*>(&s.normalized), const_cast<std::uint64_t*>(&s.dense_q8), const_cast<std::uint64_t*>(&s.dense_q8_scales), const_cast<int*>(&hidden_size)};
             launch_named("quantize_q8_blocks", (hidden_size + 31) / 32, 1, 32, quant_args);
             void* lm_args[] = {&lm_head, const_cast<std::uint64_t*>(&s.dense_q8), const_cast<std::uint64_t*>(&s.dense_q8_scales), const_cast<std::uint64_t*>(&s.argmax_device), const_cast<int*>(&hidden_size), &vocabulary};
-            launch_named(lm_q8_kernel, (vocabulary + 7) / 8, 1, 256, lm_args);
+            // Picks are one sequence's; a batch leaves them to the sampler.
+            if (runtime->pick_want ||
+                !qwen_settle_words(*runtime, s.dense_q8, s.dense_q8_scales,
+                                   hidden_size / 32, s.argmax_device, 1))
+                launch_named(lm_q8_kernel, (vocabulary + 7) / 8, 1, 256, lm_args);
         } else {
             void* argmax_args[] = {&lm_head, const_cast<std::uint64_t*>(&s.normalized), const_cast<std::uint64_t*>(&s.argmax_device), const_cast<int*>(&hidden_size), &vocabulary};
             launch_named(qwen_lm_head_argmax_kernel(runtime->lm_head_type), (vocabulary + 7) / 8, 1, 256, argmax_args);
