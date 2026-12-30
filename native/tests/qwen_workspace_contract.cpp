@@ -196,6 +196,22 @@ int main() {
             return 4;
     }
 
+    // A prompt in equal chunks: as few as full ones would take, none over the
+    // cap, and no two more than a row apart.
+    for (const auto cap : {std::uint64_t{1}, std::uint64_t{7}, std::uint64_t{16384}}) {
+        for (std::uint64_t prompt = 1; prompt < 4 * cap; prompt += 1 + cap / 50) {
+            std::uint64_t chunks = 0, first = 0, last = 0;
+            for (auto left = prompt; left; left -= last, ++chunks) {
+                last = ws::equal_chunk_rows(left, cap);
+                if (!last || last > cap || last > left) return 6;
+                if (!chunks) first = last;
+            }
+            if (chunks != (prompt + cap - 1) / cap || first - last > 1) return 6;
+        }
+    }
+    if (ws::equal_chunk_rows(0, 7) != 0 ||
+        ws::equal_chunk_rows(16702, 16384) != 8351) return 6;
+
     const auto host = ws::qwen_decode_host(hidden, top_k, intermediate);
     const std::array host_regions{
         host.selected, host.weights, host.input, host.activated, host.output,

@@ -678,6 +678,118 @@ void sampling_block_topk_pairs(
     }
 }
 
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(// The best `top_k` of several rows of vocabulary scores, exactly as
+// sampling_block_topk_logits and sampling_block_topk_pairs order them, without
+// sorting a row whole. The top_k-th best of the group maxima is a floor that at
+// least top_k scores reach, so the answer is among the scores at or above it --
+// a few dozen, which one block sorts. Four launches for every row together:
+// maxima, floors, collect, finish.
+__device__ __forceinline__ unsigned int sampling_order(const float value) {
+    return static_cast<unsigned int>(sampling_sort_key(value, 0) >> 32);
+}
+
+// Each warp takes 256 scores. Grid ceil(count / 2048) x rows, 256 threads.
+extern "C" __global__
+void sampling_rows_maxima(
+    const float* scores, unsigned int* maxima, const int count, const int groups
+) {
+    const int group = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
+    if (group >= groups) return;
+    const float* row = scores + static_cast<long long>(blockIdx.y) * count;
+    unsigned int best = 0;
+    for (int item = group * 256 + static_cast<int>(threadIdx.x & 31);
+         item < min(count, (group + 1) * 256); item += 32)
+        best = max(best, sampling_order(row[item]));
+    for (int offset = 16; offset > 0; offset >>= 1)
+        best = max(best, __shfl_down_sync(0xffffffffu, best, offset));
+    if ((threadIdx.x & 31) == 0)
+        maxima[static_cast<int>(blockIdx.y) * groups + group] = best;
+}
+
+// One block a row, 256 threads, at most 1,024 groups. With fewer groups than
+// top_k the floor is zero and every score is collected.
+extern "C" __global__
+void sampling_rows_floor(
+    const unsigned int* maxima, unsigned int* floors, int* counts,
+    const int groups, const int top_k
+) {
+    using Sort = cub::BlockRadixSort<unsigned int, 256, 4, int>;
+    __shared__ typename Sort::TempStorage storage;
+    unsigned int keys[4];
+    int unused[4];
+#pragma unroll
+    for (int item = 0; item < 4; ++item) {
+        const int group = static_cast<int>(threadIdx.x) * 4 + item;
+        keys[item] = group < groups
+            ? maxima[static_cast<int>(blockIdx.x) * groups + group] : 0;
+        unused[item] = 0;
+    }
+    Sort(storage).SortDescending(keys, unused);
+    if (static_cast<int>(threadIdx.x) == (top_k - 1) >> 2)
+        floors[blockIdx.x] = keys[(top_k - 1) & 3];
+    if (threadIdx.x == 0) counts[blockIdx.x] = 0;
+}
+
+// Grid as sampling_rows_maxima. A row keeps at most 1,024 scores; its count
+// goes on past that, which tells sampling_rows_finish to give the row up.
+extern "C" __global__
+void sampling_rows_collect(
+    const float* scores, const unsigned int* maxima, const unsigned int* floors,
+    int* counts, int* tokens, float* values, const int count,
+    const int groups
+) {
+    const int group = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
+    if (group >= groups) return;
+    const int row = static_cast<int>(blockIdx.y);
+    const unsigned int floor = floors[row];
+    if (maxima[row * groups + group] < floor) return;
+    const float* source = scores + static_cast<long long>(row) * count;
+    for (int token = group * 256 + static_cast<int>(threadIdx.x & 31);
+         token < min(count, (group + 1) * 256); token += 32) {
+        const float value = source[token];
+        if (sampling_order(value) < floor) continue;
+        // In any order: sampling_rows_finish sorts them.
+        const int place = atomicAdd(counts + row, 1);
+        if (place < 1024) {
+            tokens[row * 1024 + place] = token;
+            values[row * 1024 + place] = value;
+        }
+    }
+}
+
+// One block a row, 256 threads. A row with more than 1,024 scores at or above
+// its floor gets -1 for its first token; the host then sorts it whole.
+extern "C" __global__
+void sampling_rows_finish(
+    const int* tokens, const float* values, const int* counts,
+    int* output_tokens, float* output_values, const int top_k
+) {
+    using Sort = cub::BlockRadixSort<unsigned long long, 256, 4, int>;
+    __shared__ typename Sort::TempStorage storage;
+    const int row = static_cast<int>(blockIdx.x);
+    const int count = counts[row];
+    unsigned long long keys[4];
+    int picked[4];
+#pragma unroll
+    for (int item = 0; item < 4; ++item) {
+        const int place = static_cast<int>(threadIdx.x) * 4 + item;
+        const bool filled = place < count;
+        picked[item] = filled ? tokens[row * 1024 + place] : -1;
+        keys[item] = filled
+            ? sampling_sort_key(values[row * 1024 + place], picked[item]) : 0;
+    }
+    Sort(storage).SortDescending(keys, picked);
+#pragma unroll
+    for (int item = 0; item < 4; ++item) {
+        const int rank = static_cast<int>(threadIdx.x) * 4 + item;
+        if (rank >= top_k) continue;
+        output_tokens[row * top_k + rank] = count > 1024 ? -1 : picked[item];
+        output_values[row * top_k + rank] = sampling_key_value(keys[item]);
+    }
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
 // Pointer and scale tables for the grouped expert kernels, straight from the
 // router's device output: rank r's gate/up/down rows live at
 // base + selected[r] * stride. Lets a fully resident expert set (qwen4exp's
@@ -3436,7 +3548,9 @@ R"FLYWEIGHT_CUDA(
 // it runs well under DRAM bandwidth -- is not repeated per row either.
 // Activation r starts at vectors + r*input_size, its scales at
 // vector_scales + r*scale_stride (halves); winners[r] receives row r's packed
-// (ordered-float << 32 | ~vocab_row) result. cap bounds rows.
+// (ordered-float << 32 | ~vocab_row) result. `scores`, when set, receives the
+// logits themselves, a row of output_size after another, for the sampler's
+// candidates (sampling_rows_*). cap bounds rows.
 #define FLYWEIGHT_Q8_LM_HEAD_ROWS_PROLOGUE(cap)                                 \
     __shared__ unsigned long long warp_best[8][cap];                           \
     const int lane = threadIdx.x & 31;                                         \
@@ -3460,6 +3574,8 @@ R"FLYWEIGHT_CUDA(
                 ? (((unsigned long long)ordered << 32)                         \
                    | (unsigned int)(0xffffffffu - (unsigned int)row))          \
                 : 0ull;                                                        \
+            if (scores && row < output_size && r < rows)                       \
+                scores[(long long)r * output_size + row] = value;              \
         }                                                                      \
     }                                                                          \
     __syncthreads();                                                           \
@@ -3475,7 +3591,7 @@ extern "C" __global__ void name(                                               \
     const unsigned char* packed, const signed char* vectors,                   \
     const __half* vector_scales, unsigned long long* winners,                  \
     const int input_size, const int output_size,                               \
-    const int rows, const int scale_stride                                     \
+    const int rows, const int scale_stride, float* scores                      \
 ) {                                                                            \
     FLYWEIGHT_Q8_LM_HEAD_ROWS_PROLOGUE(cap)                                    \
     if (row < output_size) {                                                   \
@@ -3521,7 +3637,7 @@ extern "C" __global__ void name(                                               \
     const unsigned char* packed, const signed char* vectors,                   \
     const __half* vector_scales, unsigned long long* winners,                  \
     const int input_size, const int output_size,                               \
-    const int rows, const int scale_stride                                     \
+    const int rows, const int scale_stride, float* scores                      \
 ) {                                                                            \
     FLYWEIGHT_Q8_LM_HEAD_ROWS_PROLOGUE(cap)                                    \
     if (row < output_size) {                                                   \

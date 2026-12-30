@@ -3478,6 +3478,11 @@ class NativeV2InferenceService(InferenceService):
                 ),
             )
             self.v2_runtime.prepare()
+            remembered = self.v2_runtime.open_expert_profile(model_path)
+            if remembered:
+                print(f"[flyweight] expert cache: starts with the {remembered} experts "
+                      "earlier replies used most (FLYWEIGHT_EXPERT_PROFILE=0 starts empty, "
+                      "for repeatable replies)", file=sys.stderr)
         except Exception:
             if self.v2_runtime is not None:
                 self.v2_runtime.close()
@@ -3838,6 +3843,15 @@ class NativeV2InferenceService(InferenceService):
             )
         _prune_prompt_caches(directory)
 
+    def _save_expert_profile(self) -> None:
+        profile = getattr(self.v2_runtime, "expert_profile", None)
+        if profile is None:
+            return
+        try:
+            profile.save(self.v2_runtime)
+        except Exception:  # noqa: BLE001 - never in the way of a shutdown
+            pass
+
     def close(self) -> None:
         generator_close = getattr(self.generator, "close", None)
         if callable(generator_close):
@@ -3845,6 +3859,7 @@ class NativeV2InferenceService(InferenceService):
         # After the engine has stopped touching the runtime, before the
         # runtime goes: saving reads every slot's arena.
         self._save_prompt_cache()
+        self._save_expert_profile()
         images = getattr(self, "images", None)
         if images is not None:
             images.close()

@@ -431,7 +431,6 @@ class DraftStepTests(Q8KernelHarness, unittest.TestCase):
                     float(got[1]), 1 / np.exp(known - known.max()).sum(), delta=1e-5)
 
 
-@unittest.skipUnless(_cuda_available(), "CUDA is unavailable")
 class SwigluFewTests(Q8KernelHarness, unittest.TestCase):
     """q80_q8_swiglu_few_*: gate, up and their product for a verify pass's rows."""
 
@@ -476,6 +475,7 @@ class SwigluFewTests(Q8KernelHarness, unittest.TestCase):
                     self._download(fused, rows * outputs).view(np.uint32), left.view(np.uint32))
 
 
+@unittest.skipUnless(_cuda_available(), "CUDA is unavailable")
 class BackendSwitchTests(unittest.TestCase):
     def test_gpu_kernels_do_not_outlive_a_switch_to_the_cpu(self) -> None:
         # A process that ran on the GPU keeps its module loaded. On the CPU
@@ -1075,6 +1075,7 @@ class BatchedLmHeadTests(Q8KernelHarness, unittest.TestCase):
                     quantized = self._alloc(batch * COLUMNS)
                     scales = self._alloc(batch * scale_stride * 2)
                     winners = self._alloc(9 * 8)
+                    scores = self._alloc(batch * ROWS * 4)
                     stride = ctypes.c_int32(scale_stride)
                     q8_ptr = ctypes.c_uint64(quantized)
                     scale_ptr = ctypes.c_uint64(scales)
@@ -1092,7 +1093,8 @@ class BatchedLmHeadTests(Q8KernelHarness, unittest.TestCase):
                             kernel, (ROWS + 7) // 8, 256,
                             [packed_ptr, q8_ptr, scale_ptr,
                              ctypes.c_uint64(winners), ctypes.c_int32(COLUMNS),
-                             ctypes.c_int32(ROWS), ctypes.c_int32(batch), stride])
+                             ctypes.c_int32(ROWS), ctypes.c_int32(batch), stride,
+                             ctypes.c_uint64(0)])
                         self.assertEqual(self._lib.flyweight_gpu_stream_sync(0), 0)
                         packed = (ctypes.c_uint64 * 9)()
                         self.assertEqual(self._lib.flyweight_gpu_download(
@@ -1111,6 +1113,29 @@ class BatchedLmHeadTests(Q8KernelHarness, unittest.TestCase):
                         for row in range(batch, 9):
                             self.assertEqual(packed[row], 0,
                                              f"{kernel} wrote past the batch")
+                        # Asked for the scores as well, it keeps every one and
+                        # picks the same winners.
+                        self._launch(
+                            kernel, (ROWS + 7) // 8, 256,
+                            [packed_ptr, q8_ptr, scale_ptr,
+                             ctypes.c_uint64(winners), ctypes.c_int32(COLUMNS),
+                             ctypes.c_int32(ROWS), ctypes.c_int32(batch), stride,
+                             ctypes.c_uint64(scores)])
+                        kept = self._download(scores, batch * ROWS).reshape(batch, ROWS)
+                        np.testing.assert_allclose(
+                            kept, expected.reshape(batch, ROWS), rtol=2e-4,
+                            # Small scores are what is left of large terms.
+                            atol=1e-6 * float(np.abs(expected).max()),
+                            err_msg=f"{kernel} scores")
+                        again = (ctypes.c_uint64 * 9)()
+                        self.assertEqual(self._lib.flyweight_gpu_download(
+                            again, winners, 9 * 8, 0), 0)
+                        self.assertEqual(self._lib.flyweight_gpu_stream_sync(0), 0)
+                        self.assertEqual(list(again), list(packed), kernel)
+                        for row in range(batch):
+                            self.assertEqual(
+                                _unpack_winner(packed[row])[1], float(kept[row].max()),
+                                f"{kernel} row {row} kept another score than it picked by")
 
 
 if __name__ == "__main__":

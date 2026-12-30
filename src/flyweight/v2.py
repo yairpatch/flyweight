@@ -15,7 +15,10 @@ import re
 import struct
 import sys
 from pathlib import Path
-from typing import Any, ClassVar, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar, Iterator, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from .expert_profile import ExpertProfile
 
 try:  # optional: only used to keep the logits path off the Python interpreter
     import numpy as _numpy
@@ -1319,6 +1322,20 @@ def _library() -> ctypes.CDLL:
                     ctypes.c_void_p,
                 ]
                 lib.flyweight_v2_qwen_engine_idle_maintenance.restype = ctypes.c_int
+                lib.flyweight_v2_qwen_expert_profile_read.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_float),
+                    ctypes.c_uint64,
+                    ctypes.POINTER(ctypes.c_uint64),
+                ]
+                lib.flyweight_v2_qwen_expert_profile_read.restype = ctypes.c_int
+                lib.flyweight_v2_qwen_expert_profile_load.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_float),
+                    ctypes.c_uint64,
+                    ctypes.POINTER(ctypes.c_uint64),
+                ]
+                lib.flyweight_v2_qwen_expert_profile_load.restype = ctypes.c_int
                 lib.flyweight_v2_qwen_task_cancel.argtypes = [
                     ctypes.c_void_p,
                     ctypes.c_uint64,
@@ -4219,6 +4236,8 @@ class V2QwenRuntime:
         self.requested_expert_mode = requested_expert_mode
         self.expert_mode = resolved_expert_mode
         self._handle = ctypes.c_void_p()
+        # Set by open_expert_profile.
+        self.expert_profile: ExpertProfile | None = None
         options = _QwenRuntimeOptions(
             device,
             native_expert_mode,
@@ -4730,6 +4749,51 @@ class V2QwenRuntime:
         self.model._check(
             self._lib.flyweight_v2_qwen_engine_idle_maintenance(self._handle)
         )
+        if self.expert_profile is not None:
+            self.expert_profile.save(self)
+
+    def open_expert_profile(self, model_path: str | os.PathLike[str]) -> int:
+        """Start with the experts earlier runs of this model used most.
+
+        Call after :meth:`prepare`. From then on the engine's idle moments save
+        what this run adds. Returns how many experts moved to the GPU.
+        """
+        from .expert_profile import ExpertProfile, profile_path
+
+        path = profile_path(model_path)
+        if path is None or not int(self.info["expert_cache_slots"]):
+            return 0
+        self.expert_profile = ExpertProfile(path)
+        return self.expert_profile.load(self)
+
+    def read_expert_profile(self) -> array.array[float]:
+        """How often this run's replies used each expert, layer by layer."""
+        count = ctypes.c_uint64()
+        read = self._lib.flyweight_v2_qwen_expert_profile_read
+        self.model._check(read(self._handle, None, 0, ctypes.byref(count)))
+        uses = (ctypes.c_float * count.value)()
+        if count.value:
+            self.model._check(
+                read(self._handle, uses, count.value, ctypes.byref(count))
+            )
+        return array.array("f", uses)
+
+    def load_expert_profile(self, uses: Sequence[float]) -> int:
+        """Fill the GPU expert cache with the experts such counts rank highest.
+
+        Call after :meth:`prepare` and before the first request. Returns how
+        many moved in: 0 where the runtime has no expert cache to fill.
+        """
+        placed = ctypes.c_uint64()
+        self.model._check(
+            self._lib.flyweight_v2_qwen_expert_profile_load(
+                self._handle,
+                (ctypes.c_float * len(uses))(*uses),
+                len(uses),
+                ctypes.byref(placed),
+            )
+        )
+        return placed.value
 
     def task_cancel(self, task_id: int) -> None:
         self.model._check(self._lib.flyweight_v2_qwen_task_cancel(self._handle, task_id))

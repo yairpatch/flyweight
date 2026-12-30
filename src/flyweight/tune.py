@@ -336,7 +336,10 @@ class Server:
             engine_command() + argv + ["--host", "127.0.0.1", "--port", str(self.port)],
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log,
             # Not on the command line, which other programs can read.
-            env={**os.environ, "FLYWEIGHT_API_KEY": api_key or ""},
+            # No expert profile either: a server that starts with what the one
+            # before it learned would beat it whatever the setting.
+            env={**os.environ, "FLYWEIGHT_API_KEY": api_key or "",
+                 "FLYWEIGHT_EXPERT_PROFILE": "0"},
         )
 
     def url(self, path: str) -> str:
