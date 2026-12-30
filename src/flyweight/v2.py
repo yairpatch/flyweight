@@ -1206,6 +1206,14 @@ def _library() -> ctypes.CDLL:
                     ctypes.POINTER(ctypes.c_uint32),
                 ]
                 lib.flyweight_v2_qwen_runtime_decode.restype = ctypes.c_int
+                if hasattr(lib, "flyweight_v2_qwen_runtime_score"):
+                    lib.flyweight_v2_qwen_runtime_score.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64,
+                        ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32,
+                        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ]
+                    lib.flyweight_v2_qwen_runtime_score.restype = ctypes.c_int
                 lib.flyweight_v2_qwen_runtime_generate.argtypes = [
                     ctypes.c_void_p,
                     ctypes.POINTER(ctypes.c_uint32),
@@ -4576,6 +4584,55 @@ class V2QwenRuntime:
             )
         )
         return int(output.value)
+
+    def score(
+        self,
+        tokens: Sequence[int],
+        first: int,
+        *,
+        window: int = 1,
+        top: int = 0,
+        ids: Any = None,
+    ) -> dict[str, Any]:
+        """What the model gives each token of a text it is made to read.
+
+        `tokens[:first]` is read as a prompt; every later token goes through
+        the reply path, `window` at a time (1, or up to drafts + 1 for the pass
+        that checks drafts). Returns numpy arrays with a row per token from
+        `first` on: `target` (its log-probability), `best` (the likeliest
+        token), `picked` (the engine's own choice), and `ids` with `logprobs`:
+        the `top` likeliest, or those of the `ids` array given (rows x n;
+        entries outside the vocabulary are skipped).
+
+        Prompt reuse applies as in a chat. Call `reset` first for a fresh read.
+        """
+        if _numpy is None:
+            raise V2Error("scoring needs numpy")
+        if not hasattr(self._lib, "flyweight_v2_qwen_runtime_score"):
+            raise V2Error("the native library has no scoring; rebuild it")
+        rows = len(tokens) - first
+        if first < 2 or rows < 1:
+            raise ValueError("scoring needs two prompt tokens and one to score")
+        text = _numpy.ascontiguousarray(tokens, dtype=_numpy.uint32)
+        if ids is not None:
+            wanted = _numpy.array(ids, dtype=_numpy.uint32, order="C")
+            if wanted.ndim != 2 or wanted.shape[0] != rows:
+                raise ValueError(f"ids must have {rows} rows")
+        else:
+            wanted = _numpy.zeros((rows, top), dtype=_numpy.uint32)
+        logprobs = _numpy.zeros(wanted.shape, dtype=_numpy.float32)
+        target = _numpy.zeros(rows, dtype=_numpy.float32)
+        best, picked = (_numpy.zeros(rows, dtype=_numpy.uint32) for _ in range(2))
+        self.model._check(
+            self._lib.flyweight_v2_qwen_runtime_score(
+                self._handle, text.ctypes.data, len(text), first, window,
+                wanted.shape[1], 0 if ids is None else 1, wanted.ctypes.data,
+                logprobs.ctypes.data, target.ctypes.data, best.ctypes.data,
+                picked.ctypes.data,
+            )
+        )
+        return {"target": target, "best": best, "picked": picked,
+                "ids": wanted, "logprobs": logprobs}
 
     def generate(self, prompt_tokens: list[int], max_tokens: int, callback) -> None:
         """Run prompt ingestion and greedy decode inside the native token loop.

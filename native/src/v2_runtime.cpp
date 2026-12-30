@@ -35377,6 +35377,103 @@ struct QwenPickRequest {
     QwenPickRequest& operator=(const QwenPickRequest&)=delete;
 };
 
+// Every word's score for the row in last_sampling_normalized, into
+// last_sampling_logits: the sampler's fallback, and the scorer.
+static void qwen_project_last_logits(FlyweightV2QwenRuntime& runtime) {
+    const auto vocabulary=runtime.model->config.vocabulary_size;
+    const auto lm_head=runtime.device_tensors[runtime.lm_head];
+    // The head type picks the kernel, exactly as it does for the greedy argmax
+    // above. This used to name Q4_K, Q6_K and bf16 and read every other type as
+    // Q8_0, which reinterprets the bytes of the head outright: a Q3_K head
+    // decodes to noise and pins the distribution to a handful of tokens. It
+    // stayed hidden because greedy decode never calls this -- it runs a fused
+    // argmax kernel that does dispatch on the type -- so the corruption only
+    // appeared once temperature was nonzero.
+    //
+    // Prefer the group-decode kernel, for the reason greedy decode does: the
+    // head is the largest tensor read per token, and the per-element decoder
+    // leaves most of the bandwidth unused -- Q3_K measures 282 GB/s against 72
+    // GB/s for the reference, worth ~6 ms/token on this checkpoint's 0.567 GB
+    // head. Greedy cannot share the projection because its kernel is a fused
+    // argmax that never writes the logits this path needs.
+    const int hidden=static_cast<int>(runtime.model->config.hidden_size);
+    static const bool q8_head_enabled=[]{
+        const char*setting=std::getenv("FLYWEIGHT_IQ2_Q8_DECODE");
+        return !setting||setting[0]!='0';
+    }();
+    const char*q8_kernel=q8_head_enabled?
+        qwen_q8_matvec_kernel(runtime.lm_head_type):nullptr;
+    const std::uint64_t q8_input=
+        runtime.decode_workspace_layout.dense_q8.address(runtime.workspace);
+    const std::uint64_t q8_scales=
+        runtime.decode_workspace_layout.dense_q8_scales.address(runtime.workspace);
+    int projected=-1;
+    if(runtime.gemma4){
+        // Gemma 4's head is the tied Q4_0 embedding table, which the generic
+        // dispatch below carries no kernel for; project with the same matvec
+        // the Gemma decode path uses for its dense Q4_0 projections.
+        int vocabulary_rows=static_cast<int>(vocabulary);
+        void*matvec_args[]={const_cast<std::uint64_t*>(&lm_head),
+            &runtime.last_sampling_normalized,
+            &runtime.last_sampling_logits,
+            const_cast<int*>(&hidden),&vocabulary_rows};
+        projected=flyweight_gpu_launch_named("gemma_q4_0_matvec",
+                (vocabulary_rows+7)/8,1,256,0,runtime.stream,matvec_args);
+        if(projected!=0)
+            throw std::runtime_error(
+                "native Gemma 4 sampling LM-head projection failed");
+    }else if(q8_kernel&&qwen_q8_row_fits(runtime.lm_head_type, hidden)&&
+            q8_input&&q8_scales){
+        void*quantize_args[]={
+            const_cast<std::uint64_t*>(&runtime.last_sampling_normalized),
+            const_cast<std::uint64_t*>(&q8_input),
+            const_cast<std::uint64_t*>(&q8_scales),const_cast<int*>(&hidden)};
+        int vocabulary_rows=static_cast<int>(vocabulary);
+        void*matvec_args[]={const_cast<std::uint64_t*>(&lm_head),
+            const_cast<std::uint64_t*>(&q8_input),
+            const_cast<std::uint64_t*>(&q8_scales),
+            const_cast<std::uint64_t*>(&runtime.last_sampling_logits),
+            const_cast<int*>(&hidden),&vocabulary_rows};
+        projected=flyweight_gpu_launch_named("quantize_q8_blocks",
+                (hidden+31)/32,1,32,0,runtime.stream,quantize_args);
+        if(projected==0)
+            projected=flyweight_gpu_launch_named(q8_kernel,
+                    vocabulary_rows,1,128,0,runtime.stream,matvec_args);
+    }
+    if(projected!=0)
+        projected=runtime.lm_head_type==30?
+            flyweight_gpu_bf16_matvec_transposed(
+                lm_head,runtime.last_sampling_normalized,runtime.last_sampling_logits,
+                hidden,static_cast<std::int32_t>(vocabulary),runtime.stream):
+            qwen_gpu_matvec_by_type(
+                runtime.lm_head_type,lm_head,runtime.last_sampling_normalized,
+                runtime.last_sampling_logits,hidden,
+                static_cast<std::int32_t>(vocabulary),runtime.stream);
+    if(projected!=0)
+        throw std::runtime_error(
+            "native Qwen sampling LM-head projection failed for tensor type "+
+            std::to_string(runtime.lm_head_type));
+    // Muse Glimmer scales the head output and then tanh-softcaps it, and
+    // Gemma 4 softcaps without the scale. Both are monotonic, so the greedy
+    // argmax path above is unaffected and skips this entirely -- but
+    // temperature and top-p read the actual distribution, and the softcap
+    // compresses it, so it has to run before candidate selection.
+    if((runtime.muse||runtime.gemma4)&&
+       (runtime.model->config.logit_scale!=0.0f||
+        runtime.model->config.final_logit_softcap!=0.0f)){
+        const float scale=runtime.model->config.logit_scale!=0.0f
+            ?runtime.model->config.logit_scale:1.0f;
+        const float softcap=runtime.model->config.final_logit_softcap;
+        int vocabulary_count=static_cast<int>(vocabulary);
+        void*args[]={const_cast<std::uint64_t*>(&runtime.last_sampling_logits),
+                     &vocabulary_count,const_cast<float*>(&scale),
+                     const_cast<float*>(&softcap)};
+        if(flyweight_gpu_launch_named("muse_logit_softcap",
+                (vocabulary_count+255)/256,1,256,0,runtime.stream,args)!=0)
+            throw std::runtime_error("native Muse Glimmer logit softcap failed");
+    }
+}
+
 static std::uint32_t qwen_sample_last_logits(
         FlyweightV2QwenRuntime& runtime,QwenSamplingState& sampling,
         std::uint32_t greedy_token) {
@@ -35466,97 +35563,7 @@ static std::uint32_t qwen_sample_last_logits(
         }
     }
     if(candidates.empty()){
-        const auto lm_head=runtime.device_tensors[runtime.lm_head];
-        // The head type picks the kernel, exactly as it does for the greedy argmax
-        // above. This used to name Q4_K, Q6_K and bf16 and read every other type as
-        // Q8_0, which reinterprets the bytes of the head outright: a Q3_K head
-        // decodes to noise and pins the distribution to a handful of tokens. It
-        // stayed hidden because greedy decode never calls this -- it runs a fused
-        // argmax kernel that does dispatch on the type -- so the corruption only
-        // appeared once temperature was nonzero.
-        //
-        // Prefer the group-decode kernel, for the reason greedy decode does: the
-        // head is the largest tensor read per token, and the per-element decoder
-        // leaves most of the bandwidth unused -- Q3_K measures 282 GB/s against 72
-        // GB/s for the reference, worth ~6 ms/token on this checkpoint's 0.567 GB
-        // head. Greedy cannot share the projection because its kernel is a fused
-        // argmax that never writes the logits this path needs.
-        const int hidden=static_cast<int>(runtime.model->config.hidden_size);
-        static const bool q8_head_enabled=[]{
-            const char*setting=std::getenv("FLYWEIGHT_IQ2_Q8_DECODE");
-            return !setting||setting[0]!='0';
-        }();
-        const char*q8_kernel=q8_head_enabled?
-            qwen_q8_matvec_kernel(runtime.lm_head_type):nullptr;
-        const std::uint64_t q8_input=
-            runtime.decode_workspace_layout.dense_q8.address(runtime.workspace);
-        const std::uint64_t q8_scales=
-            runtime.decode_workspace_layout.dense_q8_scales.address(runtime.workspace);
-        int projected=-1;
-        if(runtime.gemma4){
-            // Gemma 4's head is the tied Q4_0 embedding table, which the generic
-            // dispatch below carries no kernel for; project with the same matvec
-            // the Gemma decode path uses for its dense Q4_0 projections.
-            int vocabulary_rows=static_cast<int>(vocabulary);
-            void*matvec_args[]={const_cast<std::uint64_t*>(&lm_head),
-                &runtime.last_sampling_normalized,
-                &runtime.last_sampling_logits,
-                const_cast<int*>(&hidden),&vocabulary_rows};
-            projected=flyweight_gpu_launch_named("gemma_q4_0_matvec",
-                    (vocabulary_rows+7)/8,1,256,0,runtime.stream,matvec_args);
-            if(projected!=0)
-                throw std::runtime_error(
-                    "native Gemma 4 sampling LM-head projection failed");
-        }else if(q8_kernel&&qwen_q8_row_fits(runtime.lm_head_type, hidden)&&
-                q8_input&&q8_scales){
-            void*quantize_args[]={
-                const_cast<std::uint64_t*>(&runtime.last_sampling_normalized),
-                const_cast<std::uint64_t*>(&q8_input),
-                const_cast<std::uint64_t*>(&q8_scales),const_cast<int*>(&hidden)};
-            int vocabulary_rows=static_cast<int>(vocabulary);
-            void*matvec_args[]={const_cast<std::uint64_t*>(&lm_head),
-                const_cast<std::uint64_t*>(&q8_input),
-                const_cast<std::uint64_t*>(&q8_scales),
-                const_cast<std::uint64_t*>(&runtime.last_sampling_logits),
-                const_cast<int*>(&hidden),&vocabulary_rows};
-            projected=flyweight_gpu_launch_named("quantize_q8_blocks",
-                    (hidden+31)/32,1,32,0,runtime.stream,quantize_args);
-            if(projected==0)
-                projected=flyweight_gpu_launch_named(q8_kernel,
-                        vocabulary_rows,1,128,0,runtime.stream,matvec_args);
-        }
-        if(projected!=0)
-            projected=runtime.lm_head_type==30?
-                flyweight_gpu_bf16_matvec_transposed(
-                    lm_head,runtime.last_sampling_normalized,runtime.last_sampling_logits,
-                    hidden,static_cast<std::int32_t>(vocabulary),runtime.stream):
-                qwen_gpu_matvec_by_type(
-                    runtime.lm_head_type,lm_head,runtime.last_sampling_normalized,
-                    runtime.last_sampling_logits,hidden,
-                    static_cast<std::int32_t>(vocabulary),runtime.stream);
-        if(projected!=0)
-            throw std::runtime_error(
-                "native Qwen sampling LM-head projection failed for tensor type "+
-                std::to_string(runtime.lm_head_type));
-        // Muse Glimmer scales the head output and then tanh-softcaps it, and
-        // Gemma 4 softcaps without the scale. Both are monotonic, so the greedy
-        // argmax path above is unaffected and skips this entirely -- but
-        // temperature and top-p read the actual distribution, and the softcap
-        // compresses it, so it has to run before candidate selection.
-        if((runtime.muse||runtime.gemma4)&&
-           (runtime.model->config.logit_scale!=0.0f||
-            runtime.model->config.final_logit_softcap!=0.0f)){
-            const float scale=runtime.model->config.logit_scale!=0.0f
-                ?runtime.model->config.logit_scale:1.0f;
-            const float softcap=runtime.model->config.final_logit_softcap;
-            int vocabulary_count=static_cast<int>(vocabulary);
-            void*args[]={const_cast<std::uint64_t*>(&runtime.last_sampling_logits),
-                         &vocabulary_count,const_cast<float*>(&scale),
-                         const_cast<float*>(&softcap)};
-            if(flyweight_gpu_launch_named("muse_logit_softcap",
-                    (vocabulary_count+255)/256,1,256,0,runtime.stream,args)!=0)
-                throw std::runtime_error("native Muse Glimmer logit softcap failed");
-        }
+        qwen_project_last_logits(runtime);
         static const bool gpu_topk_enabled=[]{
             const char*setting=std::getenv("FLYWEIGHT_SAMPLING_GPU_TOPK");
             return !setting||setting[0]!='0';
@@ -38709,6 +38716,138 @@ static void qwen_mtp_record_round(
 ){
     qwen_mtp_gate_record(runtime,true,nanoseconds,committed);
 }
+
+// One scored row on the host: log-softmax in double over every word, then the
+// target's, the best word and either the caller's words or the likeliest.
+static void qwen_score_row(
+    FlyweightV2QwenRuntime& runtime,std::uint32_t target,std::uint32_t top,
+    bool given,std::uint32_t*ids,float*logprobs,float*target_logprob,
+    std::uint32_t*best
+){
+    const auto vocabulary=runtime.model->config.vocabulary_size;
+    const auto bytes=static_cast<std::uint64_t>(vocabulary)*sizeof(float);
+    if(bytes>runtime.host_staging_bytes)
+        throw std::runtime_error("native Qwen scoring workspace is too small");
+    qwen_project_last_logits(runtime);
+    const auto*logits=static_cast<const float*>(runtime.host_staging);
+    if(flyweight_gpu_download(runtime.host_staging,runtime.last_sampling_logits,
+                              bytes,runtime.stream)!=0||
+       flyweight_gpu_stream_sync(runtime.stream)!=0)
+        throw std::runtime_error("native Qwen scoring transfer failed");
+    std::uint32_t first=0;
+    for(std::uint32_t token=0;token<vocabulary;++token){
+        if(!std::isfinite(logits[token]))
+            throw std::runtime_error("native Qwen scoring found a score that is not a number");
+        if(logits[token]>logits[first])first=token;
+    }
+    double total=0.0;
+    for(std::uint32_t token=0;token<vocabulary;++token)
+        total+=std::exp(static_cast<double>(logits[token])-logits[first]);
+    const double shift=logits[first]+std::log(total);
+    const auto logprob=[&](std::uint32_t token){
+        return static_cast<float>(logits[token]-shift);};
+    *best=first;
+    *target_logprob=logprob(target);
+    if(!top)return;
+    if(!given){
+        static thread_local std::vector<std::uint32_t> order;
+        order.resize(vocabulary);
+        for(std::uint32_t token=0;token<vocabulary;++token)order[token]=token;
+        std::partial_sort(order.begin(),order.begin()+top,order.end(),
+            [&](std::uint32_t left,std::uint32_t right){
+                return logits[left]!=logits[right]?logits[left]>logits[right]:left<right;});
+        std::copy_n(order.begin(),top,ids);
+    }
+    // A caller's short row is padded with ids outside the vocabulary.
+    for(std::uint32_t index=0;index<top;++index)
+        logprobs[index]=ids[index]<vocabulary?logprob(ids[index])
+            :-std::numeric_limits<float>::infinity();
+}
+
+int flyweight_v2_qwen_runtime_score(FlyweightV2QwenRuntime*runtime,const uint32_t*tokens,uint64_t count,uint64_t first,uint32_t window,uint32_t top,int given,uint32_t*ids,float*logprobs,float*target_logprobs,uint32_t*best,uint32_t*picked){return guarded([&]{
+    if(!runtime||!tokens||first<2||first>=count||!target_logprobs||!best||!picked||(top&&(!ids||!logprobs)))
+        throw std::runtime_error("invalid native Qwen scoring arguments");
+    const auto vocabulary=runtime->model->config.vocabulary_size;
+    if(top>vocabulary)throw std::runtime_error("native Qwen scoring asks for more words than there are");
+    for(uint64_t index=0;index<count;++index)
+        if(tokens[index]>=vocabulary)
+            throw std::runtime_error("native Qwen scoring token is outside the vocabulary");
+    if(count>runtime->options.context_limit)
+        throw std::runtime_error("native Qwen scoring exceeds the context limit");
+    if(!window||window>1+std::min<uint32_t>(8,qwen_spec_drafts(*runtime)))
+        throw std::runtime_error("native Qwen scoring window must be 1 to drafts + 1");
+    if(!runtime->engine_tasks.empty()||!runtime->engine_pending.empty())
+        throw std::runtime_error("the cooperative engine is active; scoring is unavailable");
+    qwen_unfreeze_expert_residency(*runtime);
+    QwenKvOccupancyGuard kv_occupancy{*runtime};
+    runtime->pending_spans.clear();
+    // The last token before the first scored one is fed as a decode step, so
+    // that every scored row comes from the code that writes replies.
+    const uint64_t prompt_count=first-1;
+    qwen_route_sequence(*runtime,tokens,prompt_count,count);
+    QwenPromptPlan plan;
+    int status=qwen_prompt_begin(runtime,tokens,prompt_count,plan);if(status)return status;
+    uint64_t index=plan.prompt_start;
+    uint32_t next_token=plan.next_token;
+    bool prefill_done=false;
+    while(!prefill_done){
+        status=qwen_prefill_unit(runtime,tokens,prompt_count,plan,index,next_token,prefill_done);
+        if(status)return status;
+    }
+    qwen_prompt_finish(runtime,tokens,prompt_count,next_token,count-prompt_count,plan.tail_slot);
+    QwenResidencyEpochGuard residency_epoch{*runtime};
+    const auto row_bytes=static_cast<std::uint64_t>(runtime->model->config.hidden_size)*sizeof(float);
+    const auto emit=[&](uint64_t row,uint32_t chosen){
+        picked[row]=chosen;
+        qwen_score_row(*runtime,tokens[first+row],top,given!=0,
+            top?ids+row*top:nullptr,top?logprobs+row*top:nullptr,
+            target_logprobs+row,best+row);
+    };
+    const uint64_t scored=count-first;
+    for(uint64_t row=0;row<scored;){
+        if(runtime->cancelled)throw std::runtime_error("native Qwen scoring was cancelled");
+        const auto rows=static_cast<uint32_t>(std::min<uint64_t>(window,scored-row));
+        const uint32_t*inputs=tokens+prompt_count+row;
+        if(rows==1){
+            uint32_t chosen=0;
+            status=flyweight_v2_qwen_runtime_decode(runtime,inputs[0],&chosen);if(status)return status;
+            emit(row,chosen);
+            ++row;
+            continue;
+        }
+        // qwen_mtp_round with every draft held: the same pass and commit.
+        if(runtime->mtp_cache_tokens+rows+1>runtime->options.context_limit)runtime->mtp_cache_tokens=0;
+        qwen_elastic_reserve(*runtime,std::max(runtime->position,runtime->mtp_cache_tokens)+rows+1);
+        const auto base_cache_tokens=runtime->mtp_cache_tokens;
+        std::array<uint32_t,9>chosen{};
+        std::uint64_t batch_hidden=0;
+        runtime->mtp_fold_capture=false;
+        runtime->mtp_fold_valid=false;
+        qwen_verify_target_rows(*runtime,inputs,static_cast<int>(rows),chosen.data(),&batch_hidden);
+        // The scorer's scratch shares the rows workspace, as the sampler's does.
+        if(!runtime->mtp_sampling_rows&&
+           flyweight_gpu_alloc(9*row_bytes,&runtime->mtp_sampling_rows)!=0)
+            throw std::runtime_error("native MTP sampling rows allocation failed");
+        if(flyweight_gpu_copy_device(runtime->mtp_sampling_rows,
+               runtime->rows_workspace_layout.normalized.address(runtime->workspace),
+               rows*row_bytes,runtime->stream)!=0)
+            throw std::runtime_error("native Qwen scoring rows copy failed");
+        qwen_mtp_commit_true_cache(*runtime,base_cache_tokens,inputs,rows,batch_hidden);
+        runtime->processed_tokens.insert(runtime->processed_tokens.end(),inputs,inputs+rows);
+        runtime->position+=rows;
+        runtime->decode_calls+=rows;
+        runtime->last_output_token=chosen[rows-1];
+        runtime->last_output_greedy=true;
+        for(uint32_t offset=0;offset<rows;++offset){
+            runtime->last_sampling_normalized=runtime->mtp_sampling_rows+offset*row_bytes;
+            runtime->last_sampling_logits=
+                runtime->decode_workspace_layout.logits.address(runtime->workspace);
+            emit(row+offset,chosen[offset]);
+        }
+        row+=rows;
+    }
+    return 0;
+});}
 
 int flyweight_v2_qwen_runtime_generate(FlyweightV2QwenRuntime*runtime,const uint32_t*prompt,uint64_t prompt_count,uint64_t max_tokens,FlyweightV2TokenCallback callback,void*user){return guarded([&]{
     if(!runtime||!prompt||!prompt_count||!max_tokens||!callback)throw std::runtime_error("invalid native Qwen generation arguments");
