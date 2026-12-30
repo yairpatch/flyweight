@@ -630,6 +630,10 @@ class V2RuntimeTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
 
         start = runtime.index("static std::uint32_t qwen_sample_last_logits(")
+        sampler = runtime[start:runtime.index("\n}", start)]
+        self.assertIn("qwen_project_last_logits(runtime);", sampler)
+        self.assertNotIn("matvec", sampler)
+        start = runtime.index("static void qwen_project_last_logits(")
         body = runtime[start:runtime.index("\n}", start)]
 
         # The group-decode kernel is preferred, and named by type rather than

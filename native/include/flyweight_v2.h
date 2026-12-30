@@ -1059,6 +1059,16 @@ FLYWEIGHT_V2_API int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime* ru
    prepared runtime. */
 FLYWEIGHT_V2_API int flyweight_v2_qwen_vision_encode(FlyweightV2QwenRuntime* runtime, const float* pixels, uint32_t width, uint32_t height, float* output, uint64_t capacity);
 FLYWEIGHT_V2_API int flyweight_v2_qwen_runtime_generate(FlyweightV2QwenRuntime* runtime, const uint32_t* prompt_tokens, uint64_t prompt_count, uint64_t max_tokens, FlyweightV2TokenCallback callback, void* user_data);
+/* What the model gives each word of a text it is made to read, for quality
+   tests. tokens[0, first) is the prompt, read as a request's prompt is; every
+   later token is fed through the reply path, `window` at a time (1: the
+   one-token step; up to drafts + 1: the pass that checks drafts). Row r is the
+   distribution of tokens[first + r]: its log-probability in target_logprobs,
+   the likeliest token in `best`, and in `picked` the token the engine itself
+   chose, which must be a best one. With `given` nonzero, `ids` holds `top`
+   tokens a row whose log-probabilities are wanted (ids outside the vocabulary
+   are skipped); otherwise it receives the `top` likeliest, best first. */
+FLYWEIGHT_V2_API int flyweight_v2_qwen_runtime_score(FlyweightV2QwenRuntime* runtime, const uint32_t* tokens, uint64_t count, uint64_t first, uint32_t window, uint32_t top, int given, uint32_t* ids, float* logprobs, float* target_logprobs, uint32_t* best, uint32_t* picked);
 /* Writes one attention layer's live KV window as f32 for the TurboQuant
    quality harness: int32 count, int32 head_dim, then the keys and the values. */
 FLYWEIGHT_V2_API int flyweight_v2_qwen_runtime_dump_kv(FlyweightV2QwenRuntime* runtime, uint32_t layer_index, const char* path);
