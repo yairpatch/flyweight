@@ -1,21 +1,12 @@
 import { useEffect, useState } from "react";
 import { Check, FolderOpen, LayoutGrid, Pause, Play, RefreshCw, X } from "lucide-react";
 import { useDesk, clock, gb } from "../state";
-import { jobFor, stopsFor, timeLeft, why, words, type Stop } from "../pick";
-import { Gauge, useCount } from "../components/Gauge";
+import { downloadTime, expectations, jobFor, stopsFor, timeLeft, why, words, type Stop } from "../pick";
+import { Sample } from "../components/Sample";
+import { useCount } from "../components/useCount";
 import { GpuNotice } from "../components/GpuNotice";
 import { Sheet } from "../components/Sheet";
 import type { Snapshot } from "../api";
-
-function Memory({ label, used, total, tone }: { label: string; used: number; total: number; tone: "gpu" | "ram" }) {
-  return (
-    <div className="h-mem">
-      <span>{label}</span>
-      <div className="h-mem__track"><i className={`h-mem__fill h-mem__fill--${tone}`} style={{ width: `${Math.min(100, (100 * used) / total)}%` }} /></div>
-      <span className="h-mem__text">{used < 2 ** 28 ? "Not used" : `${gb(used, used < 10 * 2 ** 30 ? 1 : 0)} of ${gb(total, 0)}`}</span>
-    </div>
-  );
-}
 
 /** The one button, which turns into the progress of what it started. */
 function Action({ stop, snapshot }: { stop: Stop; snapshot: Snapshot }) {
@@ -81,7 +72,7 @@ function Action({ stop, snapshot }: { stop: Stop; snapshot: Snapshot }) {
   const note = failed ? snapshot.hint : job ? job.error
     : stop.needsSpace ? `Needs ${gb(stop.size, 0)} of free disk space. You have ${gb(snapshot.models.machine?.disk_free, 0)}.`
     : other && stop.path ? `This stops ${other.name}${other.name === stop.name ? ` (${other.quant})` : ""}${stop.quant && other.name === stop.name ? ` and starts ${stop.quant}` : ""}.`
-    : stop.path ? `Already on this computer${stop.quant ? ` · ${stop.quant}` : ""}` : "Free to download, and it stays on this computer";
+    : stop.path ? `Already on this computer${stop.quant ? ` · ${stop.quant}` : ""}` : `${downloadTime(stop.size)}. Free, and it stays on this computer.`;
   return (
     <div className="h-action">
       <button className="h-go" disabled={busy || stop.needsSpace} onClick={go}>
@@ -147,29 +138,38 @@ function useChoice(): Choice | null {
   return { snapshot, stops, best, at, choose: setChosen };
 }
 
-function Dial({ stops, at, choose, snapshot, names }: Choice & { names: boolean }) {
+function Slider({ stops, at, choose }: Choice) {
   if (stops.length < 2) return null;
-  const inset = names ? 100 / stops.length : 0;
   return (
     <>
       <div className="h-dial__ends"><span>Lighter</span><span>Smarter</span></div>
       <input type="range" min={0} max={stops.length - 1} step={1} value={at} aria-label="Lighter or smarter model" aria-valuetext={stops[at].name}
-             style={{ width: `calc(${100 - inset}% + ${names ? 28 : 0}px)`, ["--at" as string]: `${(100 * at) / (stops.length - 1)}%` }}
+             style={{ width: "100%", ["--at" as string]: `${(100 * at) / (stops.length - 1)}%` }}
              onChange={(e) => choose(stops[Number(e.target.value)].key)} />
-      {names && (
-        <div className="h-dial__stops" style={{ gridTemplateColumns: `repeat(${stops.length}, minmax(0, 1fr))` }}>
-          {stops.map((s, i) => {
-            const j = jobFor(s, snapshot.models.downloads);
-            return (
-              <button key={s.key} className={i === at ? "on" : undefined} aria-pressed={i === at} onClick={() => choose(s.key)}>
-                <span>{s.name}</span>
-                <small>{j ? `${j.total ? Math.floor((100 * j.done) / j.total) : 0}%` : s.path ? "On this computer" : gb(s.size, s.size < 10 * 2 ** 30 ? 1 : 0)}</small>
-              </button>
-            );
-          })}
-        </div>
-      )}
     </>
+  );
+}
+
+/** Every model worth offering, with its speed, from lightest to smartest. */
+function Stops({ stops, at, choose, snapshot }: Choice) {
+  if (stops.length < 2) return null;
+  return (
+    <div role="group" aria-label="Choose a model, lighter to smarter">
+      <div className="h-stops__ends" aria-hidden="true"><span>Lighter</span><span>Smarter</span></div>
+      <div className="h-stops">
+        {stops.map((s, i) => {
+          const j = jobFor(s, snapshot.models.downloads);
+          return (
+            <button key={s.key} aria-pressed={i === at} onClick={() => choose(s.key)}>
+              <span>{s.name}</span>
+              <small className={s.tokens && expectations(s, null).slow ? "h-slow" : undefined}>
+                {j ? `Downloading ${j.total ? Math.floor((100 * j.done) / j.total) : 0}%` : s.tokens ? `${words(s.tokens)} words/s` : "Speed unknown"}
+              </small>
+            </button>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 
@@ -183,7 +183,8 @@ function More() {
   );
 }
 
-/** Before there is a model: the first thing anyone sees. */
+/** Before there is a model: the first thing anyone sees. It says what the
+ *  model in view will be like to use on this computer. */
 export function HomePage() {
   const snapshot = useDesk((s) => s.snapshot);
   const choice = useChoice();
@@ -192,27 +193,36 @@ export function HomePage() {
   const { stops, best, at } = choice;
   const stop = stops[at];
   const machine = snapshot.models.machine;
+  const { slow, verdict, rows } = expectations(stop, machine);
   return (
-    <main className="h-page">
-      <GpuNotice />
-      <div className="h-hero">
-        <section className="h-model" aria-live="polite">
-          <div className="h-model__text" key={stop.key}>
+    <main className="h-first">
+      <div className="h-first__scroll">
+        <div className="h-first__in">
+          <GpuNotice />
+          <div className="h-first__head" aria-live="polite" key={stop.key}>
             <p className="h-why">{why(stop, best, at === 0, machine?.vram ?? 0)}</p>
             <h1>{stop.name}</h1>
-            <p className="h-desc">{stop.description}</p>
+            <p className={`h-verdict${slow ? " h-slow" : ""}`}>{verdict}</p>
           </div>
-          {stop.estimate && machine && (
-            <div className="h-mems">
-              {machine.vram > 0 && <Memory label="Graphics card" used={stop.estimate.gpu} total={machine.vram} tone="gpu" />}
-              <Memory label="Memory" used={stop.estimate.ram} total={machine.ram} tone="ram" />
-            </div>
-          )}
-          <Action stop={stop} snapshot={snapshot} />
-        </section>
-        <Gauge tokens={stop.tokens} measured={stop.measured} />
+          <div className="h-first__cols">
+            {stop.tokens ? <Sample id={stop.key} tokens={stop.tokens} measured={stop.measured} thinks={stop.entry?.tags?.includes("Thinking") ?? false} />
+              : <p className="h-desc">{stop.description}</p>}
+            <section>
+              <h2>What to expect on this computer</h2>
+              <dl className="h-expect">
+                {rows.map((row) => <div key={row.label}><dt>{row.label}</dt><dd>{row.value}{row.note && <small>{row.note}</small>}</dd></div>)}
+              </dl>
+              {stop.tokens !== null && <p className="h-action__note">{stop.measured ? "Speed measured on this computer. The times are a guide." : "Estimated from your hardware. After your first chat you see the real speed."}</p>}
+            </section>
+          </div>
+        </div>
       </div>
-      <section className="h-dial" aria-label="Choose a model"><Dial {...choice} names /><More /></section>
+      <footer className="h-first__foot">
+        <div className="h-first__in">
+          <Stops {...choice} />
+          <div className="h-first__go"><Action stop={stop} snapshot={snapshot} /><More /></div>
+        </div>
+      </footer>
     </main>
   );
 }
@@ -246,7 +256,7 @@ export function ModelSheet() {
           <small>{stop.tokens === null ? "Run it once to see" : stop.measured ? "Measured here" : "Estimated"}</small>
         </div>
       </div>
-      <div className="h-dial w-pick__dial"><Dial {...choice} names={false} />{uses.length > 0 && <p>Uses {uses.join(" and ")}</p>}</div>
+      <div className="h-dial w-pick__dial"><Slider {...choice} />{uses.length > 0 && <p>Uses {uses.join(" and ")}</p>}</div>
       <Action stop={stop} snapshot={snapshot} />
       <More />
     </Sheet>

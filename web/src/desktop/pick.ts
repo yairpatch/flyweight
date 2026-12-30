@@ -1,10 +1,10 @@
 // What the first page offers: a short row of models from lightest to
 // smartest, each one worth its extra memory, chosen for this computer.
-import type { CatalogEntry, DownloadJob, Estimate, LocalModel, Snapshot } from "./api";
+import type { CatalogEntry, DownloadJob, Estimate, LocalModel, Machine, Snapshot } from "./api";
 
 /** People read about 4 words a second, and a word is about 1.33 tokens. */
 const READING_WORDS = 4;
-const WORDS_PER_TOKEN = 0.75;
+export const WORDS_PER_TOKEN = 0.75;
 /** Slower than this is no fun to wait for, so it is not suggested. */
 const USABLE_TOKENS = 6.5;
 
@@ -29,20 +29,8 @@ export const words = (tokens: number): number => {
   return value < 10 ? Math.round(value * 10) / 10 : Math.round(value);
 };
 
-export function feel(tokens: number): string {
-  const times = (tokens * WORDS_PER_TOKEN) / READING_WORDS;
-  if (times < 0.8) return "Slower than you read";
-  if (times < 1.5) return "About as fast as you read";
-  if (times < 2.5) return "About twice as fast as you read";
-  return `About ${Math.round(times)} times faster than you read`;
-}
-
-/** Where a speed sits on the dial, 0 to 1, on a scale where doubling is a step. */
-export function dial(tokens: number): number {
-  const value = Math.log(Math.max(tokens, 2) / 2) / Math.log(200);
-  return Math.min(1, value);
-}
-export const READING_DIAL = dial(READING_WORDS / WORDS_PER_TOKEN);
+/** Under this many times reading speed, you sit and wait for the words. */
+const SLOW = 0.8;
 
 function memoryOf(stop: Stop): number {
   return stop.estimate ? stop.estimate.gpu + stop.estimate.ram : stop.size;
@@ -116,6 +104,74 @@ export function why(stop: Stop, best: string, first: boolean, vram: number): str
   }
   return "A balanced choice";
 }
+
+/** How long something takes, the way people say it. */
+export function took(seconds: number, rough = false): string {
+  if (seconds < 1) return "Under a second";
+  if (seconds < 55) {
+    const n = Math.round(seconds);
+    return `${rough ? "About " : ""}${n} second${n === 1 ? "" : "s"}`;
+  }
+  const hours = seconds >= 5400;
+  const n = Math.round(seconds / (hours ? 3600 : 60));
+  return `About ${n} ${hours ? "hour" : "minute"}${n === 1 ? "" : "s"}`;
+}
+
+// What everyday things come to, in tokens. How much a model thinks varies a
+// lot, so the times that include thinking are only a guide.
+const SHORT_ANSWER = 130;
+const LONG_ANSWER = 600;
+const PAGE = 670;
+const QUICK_THINKING = 400;
+const HARD_THINKING = 1400;
+
+export interface Row { label: string; value: string; note?: string }
+export interface Expectations { slow: boolean; verdict: string; rows: Row[] }
+
+/** What using a model will be like on this computer, in plain words. */
+export function expectations(stop: Stop, machine: Machine | null): Expectations {
+  const rows: Row[] = [];
+  const thinks = stop.entry?.tags?.includes("Thinking") ?? false;
+  let verdict = "Run it once to see its speed.";
+  let slow = false;
+  if (stop.tokens) {
+    const rate = stop.tokens;
+    const times = (rate * WORDS_PER_TOKEN) / READING_WORDS;
+    slow = times < SLOW;
+    verdict = `${stop.measured ? "" : "About "}${words(rate)} words a second${stop.measured ? ", measured here" : ""}. ${
+      slow ? "You will wait for it: that is slower than you read."
+        : times < 1.5 ? "That is about as fast as you read."
+        : times < 2.5 ? "That is about twice as fast as you read."
+        : `That is ${Math.round(times)} times faster than you read.`}`;
+    const quick = took(SHORT_ANSWER / rate).toLowerCase();
+    rows.push(
+      { label: "A quick question", value: took((SHORT_ANSWER + (thinks ? QUICK_THINKING : 0)) / rate, thinks),
+        note: thinks ? `It thinks first. Without thinking: ${quick}.` : undefined },
+      { label: "A hard question", value: took((LONG_ANSWER + (thinks ? HARD_THINKING : 0)) / rate, true),
+        note: thinks ? "It thinks for longer, then answers." : stop.entry ? "It answers without thinking first, so check the result." : undefined },
+      { label: "A page of text", value: `${took(PAGE / rate)} to write` },
+    );
+  }
+  if (stop.entry?.good) rows.push({ label: "Good at", value: stop.entry.good });
+  if (stop.entry?.weak) rows.push({ label: "Weak at", value: stop.entry.weak });
+  if (stop.estimate && machine) {
+    const { gpu, ram } = stop.estimate;
+    const size = (bytes: number) => (bytes / 2 ** 30).toFixed(0);
+    const uses = [
+      machine.vram > 0 && gpu > 2 ** 28 ? `${size(gpu)} of ${size(machine.vram)} GB on the graphics card` : "",
+      ram > 2 ** 28 ? `${size(ram)} of ${size(machine.ram)} GB of memory` : "",
+    ].filter(Boolean);
+    rows.push({
+      label: "While it runs",
+      value: machine.vram > 0 && gpu / machine.vram > 0.8 ? "Close your games first" : ram / machine.ram > 0.4 ? "Close big programs first" : "Room for other apps",
+      note: uses.length ? `Uses ${uses.join(" and ")}.${gpu > 2 ** 28 ? "" : " The processor does all the work, so the fan may get loud."}` : undefined,
+    });
+  }
+  return { slow, verdict, rows };
+}
+
+/** How long a download takes on a common home connection. */
+export const downloadTime = (bytes: number): string => `${took((bytes * 8) / 100e6)} to download at 100 Mbit/s`;
 
 /** The download that will bring this model, if one is under way. */
 export function jobFor(stop: Stop, downloads: DownloadJob[]): DownloadJob | null {

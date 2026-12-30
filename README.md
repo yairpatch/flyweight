@@ -13,7 +13,7 @@ option, a live monitor and benchmarks a click away. No terminal, Python or CUDA
 toolkit needed. **[Download it](#the-easy-way-download-the-app)**, or run
 `flyweight app` from a pip install.
 
-![Flyweight Desktop: the best model for this computer, its speed in words a second, and a slider from lighter to smarter models](https://raw.githubusercontent.com/yairpatch/flyweight/main/docs/images/desktop-home.png)
+![Flyweight Desktop: the best model for this computer, an example answer at the speed to expect, how long everyday things take, and the other models from lighter to smarter](https://raw.githubusercontent.com/yairpatch/flyweight/main/docs/images/desktop-home.png)
 
 | Family | Formats | Highlights |
 | --- | --- | --- |
@@ -188,15 +188,18 @@ flyweight app --install-shortcut   # add it to the applications / Start menu
 ~~~
 
 The first page answers one question: which model should this computer run? It
-picks the best one, shows how fast it should reply in words a second next to
-the speed people read at, and how much of the graphics card and memory it
-uses. A slider goes from the lightest model to the smartest, and one button
-downloads the model, starts it and opens the chat. Models already on disk are
+picks the best one and says what to expect from it here: an example answer
+written at the speed it should reply at, how long a quick question, a hard one
+and a page of text take, what it is good and weak at, and whether other apps
+still have room while it runs. The other models are one click away, from the
+lightest to the smartest, and one button downloads the model, starts it and
+opens the chat. Models already on disk are
 found and start right away.
 
 The speed is an estimate from the measured bandwidth of the card and of system
 memory. After a model's first longer reply the app shows the speed it really
-ran at, marked "Measured on this computer".
+ran at, marked "measured here". Times that include thinking assume a typical
+amount of it, so they are a guide.
 
 From then on the app opens on an empty **chat**. The first message starts the
 model. Its name at the top switches to another one, *New chat* (or

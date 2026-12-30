@@ -580,6 +580,17 @@ def _valid_catalog(data: object) -> bool:
                     and isinstance(e.get("name"), str) for e in data["models"]))
 
 
+def _filled_in(entries: list[dict[str, object]]) -> list[dict[str, object]]:
+    """A list from elsewhere may be older than this app: what its entries do
+    not say yet comes from the bundled ones."""
+    try:
+        bundled = json.loads(CATALOG_FILE.read_text(encoding="utf-8"))["models"]
+    except (OSError, ValueError, KeyError):
+        return list(entries)
+    ours = {(e.get("id"), e.get("repo")): e for e in bundled}
+    return [{**ours.get((e.get("id"), e.get("repo")), {}), **e} for e in entries]
+
+
 def load_catalog(cache: Path | None = None, fetch: bool = True) -> list[dict[str, object]]:
     """The repository's current list, else the last one fetched, else the bundled one."""
     if fetch:
@@ -594,7 +605,7 @@ def load_catalog(cache: Path | None = None, fetch: bool = True) -> list[dict[str
                         cache.write_text(json.dumps(data), encoding="utf-8")
                     except OSError:
                         pass
-                return list(data["models"])
+                return _filled_in(data["models"])
         except (OSError, ValueError):
             pass
     for source in (cache, CATALOG_FILE):
@@ -605,7 +616,7 @@ def load_catalog(cache: Path | None = None, fetch: bool = True) -> list[dict[str
         except (OSError, ValueError):
             continue
         if _valid_catalog(data):
-            return list(data["models"])
+            return _filled_in(data["models"])
     return []
 
 

@@ -137,7 +137,7 @@ class CatalogTests(unittest.TestCase):
         entries = models.load_catalog(fetch=False)
         self.assertGreater(len(entries), 3)
         for entry in entries:
-            for key in ("id", "name", "repo", "quants", "description", "rank"):
+            for key in ("id", "name", "repo", "quants", "description", "good", "weak", "rank"):
                 self.assertIn(key, entry, entry.get("id"))
             self.assertRegex(entry["repo"], r"^[\w.-]+/[\w.-]+$")
         self.assertEqual(len({e["id"] for e in entries}), len(entries))
@@ -147,6 +147,12 @@ class CatalogTests(unittest.TestCase):
             cache = Path(directory) / "catalog.json"
             cache.write_text(json.dumps({"models": [{"repo": "a/b", "name": "Cached"}]}))
             self.assertEqual(models.load_catalog(cache, fetch=False)[0]["name"], "Cached")
+            # A list older than the app: what it lacks comes from the app's own.
+            cache.write_text(json.dumps({"models": [{
+                "id": "qwen4-35b-a3b", "repo": "unsloth/Qwen4-35B-A3B-GGUF", "name": "Older"}]}))
+            entry = models.load_catalog(cache, fetch=False)[0]
+            self.assertEqual((entry["name"], entry["table_shards"]), ("Older", 1))
+            self.assertTrue(entry["good"])
             cache.write_text('{"models": "nope"}')
             self.assertNotEqual(models.load_catalog(cache, fetch=False)[0]["name"], "Cached")
 

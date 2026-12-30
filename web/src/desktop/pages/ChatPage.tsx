@@ -18,7 +18,7 @@ import { HomePage } from "./HomePage";
 
 const IDEAS = ["Why is the sky blue?", "Plan three easy dinners", "Write a polite refund email"];
 
-function Header() {
+function Header({ first }: { first: boolean }) {
   const setSheet = useDesk((s) => s.setSheet);
   const sheet = useDesk((s) => s.sheet);
   const openAdvanced = useDesk((s) => s.openAdvanced);
@@ -34,12 +34,12 @@ function Header() {
         <button className="w-quiet" aria-label="Chats" onClick={() => setSheet("chats")}><Menu size={20} /><span className="w-wide">Chats</span></button>
         {started && <button className="w-quiet w-start" aria-label="New chat" title="New chat (Ctrl+N)" onClick={newChat}><SquarePen size={19} /><span className="w-wide">New chat</span></button>}
       </div>
-      <button className="w-model" aria-haspopup="dialog" aria-expanded={sheet === "model"} onClick={() => { useDesk.setState({ picked: "" }); setSheet("model"); }}>
+      {first ? <p className="w-head__about w-wide">AI that runs on this computer. Nothing you write leaves it.</p> : <button className="w-model" aria-haspopup="dialog" aria-expanded={sheet === "model"} onClick={() => { useDesk.setState({ picked: "" }); setSheet("model"); }}>
         <b>{model?.name ?? "Choose a model"}</b>
         {downloading ? <span>Downloading {downloading.total ? Math.floor((100 * downloading.done) / downloading.total) : 0}%</span>
           : model?.tokens && <span className="w-wide">{words(model.tokens)} words a second</span>}
         <ChevronDown size={17} />
-      </button>
+      </button>}
       <div className="w-head__end">
         <UpdateNavButton />
         {power && <button className="w-quiet" aria-label="Advanced" onClick={() => openAdvanced("options")}><Code2 size={20} /><span className="w-wide">Advanced</span></button>}
@@ -211,7 +211,7 @@ export function ChatPage() {
   const images = mode === "images" && status === "running";
   return (
     <div className="w-chat">
-      <Header />
+      <Header first={known && !model && blank} />
       {!known ? <div className="w-blank" /> : !model && blank ? <HomePage /> : images ? (
         <main className="main w-body"><div className="w-imagebar"><button className="w-quiet" onClick={() => setMode("chat")}>Back to the chat</button></div><Studio /></main>
       ) : (

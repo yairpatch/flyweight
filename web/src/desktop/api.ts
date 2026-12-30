@@ -85,6 +85,8 @@ export interface CatalogEntry {
   name: string;
   repo: string;
   description?: string;
+  good?: string;
+  weak?: string;
   tags?: string[];
   rank?: number;
   moe?: boolean;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CatalogEntry, LocalModel, Snapshot } from "./api";
-import { dial, feel, jobFor, READING_DIAL, stopsFor, why, words } from "./pick";
+import { downloadTime, expectations, jobFor, stopsFor, took, why, words, type Row } from "./pick";
 
 const GB = 2 ** 30;
 const entry = (id: string, rank: number, memory: number, tokens: number, extra: Partial<CatalogEntry> = {}): CatalogEntry => ({
@@ -61,19 +61,48 @@ describe("the dial", () => {
   });
 });
 
-describe("speeds in words", () => {
-  it("compares with reading", () => {
+describe("what to expect", () => {
+  const show = (stop: Partial<ReturnType<typeof stopsFor>["stops"][number]>, vram = 12) =>
+    expectations({ ...stopsFor(snap([entry("m", 3, 7, 60, { tags: ["Thinking"], good: "Code", weak: "Facts" })])).stops[0], ...stop },
+      { ram: 62 * GB, vram: vram * GB, gpu: "", disk_free: 0 } as never);
+  const row = (rows: Row[], label: string) => rows.find((r) => r.label === label);
+
+  it("compares the speed with reading", () => {
     expect(words(125)).toBe(94);
     expect(words(3.4)).toBe(2.6);
-    expect(feel(2)).toBe("Slower than you read");
-    expect(feel(6)).toBe("About as fast as you read");
-    expect(feel(125)).toBe("About 23 times faster than you read");
+    expect(show({ tokens: 125 }).verdict).toBe("About 94 words a second. That is 23 times faster than you read.");
+    expect(show({ tokens: 6 }).verdict).toContain("about as fast as you read");
+    expect(show({ tokens: 2 })).toMatchObject({ slow: true });
+    expect(show({ tokens: 97, measured: true }).verdict).toMatch(/^73 words a second, measured here\./);
   });
-  it("keeps the needle on the dial", () => {
-    expect(dial(0.1)).toBe(0);
-    expect(dial(5000)).toBe(1);
-    expect(READING_DIAL).toBeGreaterThan(0.1);
-    expect(READING_DIAL).toBeLessThan(0.25);
+
+  it("counts the thinking, and says what it takes without", () => {
+    const { rows } = show({});
+    expect(row(rows, "A quick question")).toEqual({ label: "A quick question", value: "About 9 seconds", note: "It thinks first. Without thinking: 2 seconds." });
+    expect(row(rows, "A hard question")!.value).toBe("About 33 seconds");
+    expect(row(rows, "Good at")!.value).toBe("Code");
+    const plain = show({ entry: entry("m", 3, 7, 60, { tags: [] }) }).rows;
+    expect(row(plain, "A quick question")).toMatchObject({ value: "2 seconds", note: undefined });
+  });
+
+  it("says what stays free for other apps", () => {
+    const room = (gpu: number, ram: number, vram = 12) => row(show({ estimate: { tokens: 60, gpu: gpu * GB, ram: ram * GB } }, vram).rows, "While it runs")!;
+    expect(room(11, 16)).toMatchObject({ value: "Close your games first", note: "Uses 11 of 12 GB on the graphics card and 16 of 62 GB of memory." });
+    expect(room(4, 0).value).toBe("Room for other apps");
+    expect(room(0, 30, 0).value).toBe("Close big programs first");
+    expect(room(0, 4, 0).note).toContain("The processor does all the work");
+  });
+
+  it("promises no times for a model of unknown speed", () => {
+    const { verdict, rows } = show({ tokens: null, estimate: null, entry: null });
+    expect(verdict).toBe("Run it once to see its speed.");
+    expect(rows).toEqual([]);
+  });
+
+  it("says times the way people do", () => {
+    expect([0.4, 1.2, 40, 60, 700, 7200].map((s) => took(s))).toEqual(
+      ["Under a second", "1 second", "40 seconds", "About 1 minute", "About 12 minutes", "About 2 hours"]);
+    expect(downloadTime(37.5e9)).toBe("About 50 minutes to download at 100 Mbit/s");
   });
 });
 
