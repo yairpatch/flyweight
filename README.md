@@ -459,11 +459,12 @@ honour `stream_options.include_usage`. `usage` reports `cached_tokens` (the
 prompt prefix reused) and `reasoning_tokens`. `logprobs`, `logit_bias` and
 `n` other than 1 are rejected with 400 rather than ignored.
 
-Chat requests render through the checkpoint's own `chat_template`. A
-`generation_config.json` beside the model supplies sampling defaults;
-otherwise the defaults are llama.cpp's (temperature 0.8, `top_k` 40, `top_p`
-0.95, `min_p` 0.05, penalties off). Precedence is request, then server flag,
-then `generation_config.json`, then built-in. `GET /props` reports the
+Chat requests render through the checkpoint's own `chat_template`. Sampling
+defaults come from a `generation_config.json` beside the model, else from the
+settings inside the GGUF (`general.sampling.*`), else they are llama.cpp's
+(temperature 0.8, `top_k` 40, `top_p` 0.95, `min_p` 0.05, penalties off). A
+model that brings its own and names no `min_p` runs without one. Precedence is
+request, then server flag, then the model's, then built-in. `GET /props` reports the
 resolved defaults, the reasoning-effort levels the template accepts, and a
 `capabilities` list.
 
@@ -482,6 +483,9 @@ resolved defaults, the reasoning-effort levels the template accepts, and a
   request that thinks without a budget gets half its `max_tokens` or 2048,
   whichever is smaller. `--thinking-budget N` applies one cap everywhere; 0
   removes it.
+- A thought that keeps announcing its next step without taking it ("OK, making
+  the call now", over and over) is closed so that the model acts on it. The
+  server's log says when. `FLYWEIGHT_THINKING_LOOP_GUARD=0` turns this off.
 - The `stop_thinking` routes interrupt a live stream's thinking on the next
   token. `{id}` is the id from the stream's first event.
 - `prefill_progress: true` on a streaming request adds `ping` frames with

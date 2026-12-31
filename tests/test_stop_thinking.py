@@ -12,6 +12,7 @@ import json
 import threading
 import unittest
 from queue import Queue
+from unittest.mock import patch
 
 from flyweight.server import (
     APIError,
@@ -20,7 +21,12 @@ from flyweight.server import (
     _stop_thinking_target,
     create_handler,
 )
-from flyweight.v2_server import THINKING_BUDGET_CLOSE, ChatGenerator
+from flyweight.v2_server import (
+    THINKING_BUDGET_CLOSE,
+    THINKING_STALL_CLOSE,
+    ChatGenerator,
+    _StallGuard,
+)
 
 from tests.test_server import StubGenerator
 
@@ -176,6 +182,55 @@ class _Engine:
 
     def task_is_live(self, task_id):
         return True
+
+
+STALL = "OK, making the call now.\n\nActually, let me reconsider the port.\n\n"
+
+
+class LoopGuardTests(unittest.TestCase):
+    """A thought that announces its next step without taking it is closed."""
+
+    def _run(self, scripts, **options):
+        engine = _Engine(scripts)
+        generator = ChatGenerator(None, engine, _Tokenizer())
+        text = "".join(step.text_delta for step in
+                       generator.stream_text("Q:", max_new_tokens=6000, **options))
+        return engine, text
+
+    def test_a_stalled_thought_is_closed_and_the_reply_goes_on(self) -> None:
+        engine, text = self._run(["<think>" + STALL * 60, "The call."])
+        self.assertEqual(text.count("making the call now"), _StallGuard.LIMIT)
+        self.assertIn(THINKING_STALL_CLOSE, text)
+        self.assertNotIn(THINKING_BUDGET_CLOSE, text)
+        self.assertTrue(text.endswith("The call."))
+        self.assertEqual(engine.cancelled, [1])
+        self.assertIn(THINKING_STALL_CLOSE, "".join(chr(t) for t in engine.submits[1][1]))
+
+    def test_the_guard_can_be_turned_off(self) -> None:
+        with patch.dict("os.environ", FLYWEIGHT_THINKING_LOOP_GUARD="0"):
+            engine, text = self._run(["<think>" + STALL * 30])
+        self.assertEqual(text.count("making the call now"), 30)
+        self.assertEqual(len(engine.submits), 1)
+
+    def test_an_answer_may_repeat_itself(self) -> None:
+        engine, _ = self._run(["<think>Short.</think>" + STALL * 30])
+        self.assertEqual(len(engine.submits), 1)
+
+    def test_good_thinking_is_left_alone(self) -> None:
+        guard = _StallGuard()
+        for step in range(400):
+            self.assertFalse(guard.feed(f"Step {step} depends on the size of table {step * 7}.\n"))
+            if step % 40 == 0:
+                self.assertFalse(guard.feed("OK, writing it.\n"))
+        guard = _StallGuard()
+        self.assertFalse(guard.feed("```\n" + "let me output\n" * 50 + "```\n"))
+        self.assertFalse(guard.feed("Now I check the edges.\n"))
+
+    def test_a_line_may_arrive_in_pieces(self) -> None:
+        guard = _StallGuard()
+        fired = [guard.feed(piece) for _ in range(_StallGuard.LIMIT)
+                 for piece in ("OK, mak", "ing the c", "all now", ".\n")]
+        self.assertEqual(fired.index(True), len(fired) - 1)
 
 
 class GeneratorInterruptTests(unittest.TestCase):

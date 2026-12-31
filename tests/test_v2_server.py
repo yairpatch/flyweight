@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import struct
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from typing import cast
 from queue import Empty, Queue
 
 from flyweight.cli import _parser
@@ -613,7 +615,8 @@ class NativeV2ServerTests(unittest.TestCase):
 
         self.assertEqual(
             defaults,
-            {"temperature": 0.6, "top_k": 20, "top_p": 0.9, "max_new_tokens": 512},
+            {"temperature": 0.6, "top_k": 20, "top_p": 0.9, "min_p": 0.0,
+             "max_new_tokens": 512},
         )
         self.assertEqual(source, str(config))
 
@@ -641,8 +644,68 @@ class NativeV2ServerTests(unittest.TestCase):
 
             defaults, source = _generation_config_for_model(model)
 
-        self.assertEqual(defaults, {"temperature": 0.4, "top_p": 0.8})
+        # No min_p of its own means none, not the built-in 0.05.
+        self.assertEqual(defaults, {"temperature": 0.4, "top_p": 0.8, "min_p": 0.0})
         self.assertEqual(source, str(config))
+
+    @staticmethod
+    def _gguf(path: Path, entries: list[tuple[str, int, object]]) -> Path:
+        def text(value: str) -> bytes:
+            raw = value.encode("utf-8")
+            return struct.pack("<Q", len(raw)) + raw
+
+        body = b"GGUF" + struct.pack("<IQQ", 3, 0, len(entries))
+        for key, kind, value in entries:
+            body += text(key) + struct.pack("<I", kind)
+            if kind == 8:
+                body += text(str(value))
+            elif kind == 9:
+                items = cast(list[str], value)
+                body += struct.pack("<IQ", 8, len(items)) + b"".join(map(text, items))
+            else:
+                body += struct.pack({4: "<I", 5: "<i", 6: "<f"}[kind], value)
+        path.write_bytes(body)
+        return path
+
+    def test_a_gguf_brings_its_makers_sampling(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            model = self._gguf(Path(directory) / "model.gguf", [
+                ("general.architecture", 8, "qwen4exp"),
+                ("general.sampling.top_k", 5, 20),
+                ("general.tags", 9, ["a", "b"]),
+                ("general.sampling.top_p", 6, 0.95),
+                ("general.sampling.temp", 6, 1.0),
+                ("tokenizer.ggml.model", 8, "gpt2"),
+            ])
+            defaults, source = _generation_config_for_model(model)
+            self.assertEqual(
+                defaults, {"temperature": 1.0, "top_k": 20, "top_p": 0.95, "min_p": 0.0})
+            self.assertEqual(source, "model file")
+            merged, source = _merge_generation_defaults(defaults, source, {"min_p": 0.1})
+            self.assertEqual(merged["min_p"], 0.1)
+            self.assertEqual(source, "model file+flags(min_p)")
+
+            # A generation config beside the model is the user's own word.
+            (model.parent / "generation_config.json").write_text(
+                json.dumps({"temperature": 0.4}))
+            defaults, _ = _generation_config_for_model(model)
+            self.assertEqual(defaults, {"temperature": 0.4, "min_p": 0.0})
+
+    def test_unusable_gguf_sampling_is_left_out(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            odd = self._gguf(root / "odd.gguf", [
+                ("general.sampling.temp", 6, -1.0),
+                ("general.sampling.penalty_last_n", 5, -1),
+                ("general.sampling.min_p", 6, 0.02),
+            ])
+            self.assertEqual(_generation_config_for_model(odd), ({"min_p": 0.02}, "model file"))
+            plain = self._gguf(root / "plain.gguf", [("general.architecture", 8, "x")])
+            self.assertEqual(_generation_config_for_model(plain), ({}, "engine"))
+            for size in (0, 3, 20, 40):
+                cut = root / f"cut{size}.gguf"
+                cut.write_bytes(odd.read_bytes()[:size])
+                self.assertEqual(_generation_config_for_model(cut), ({}, "engine"))
 
     def test_every_sampling_setting_is_reachable_from_every_surface(self) -> None:
         # The point of sampling.SETTINGS: a setting the sampler honours must be
