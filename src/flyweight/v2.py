@@ -15,7 +15,9 @@ import re
 import struct
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Iterator, Mapping, Sequence
+from typing import (
+    TYPE_CHECKING, Any, Callable, ClassVar, Container, Iterator, Mapping, Sequence,
+)
 
 if TYPE_CHECKING:
     from .expert_profile import ExpertProfile
@@ -2067,6 +2069,8 @@ class _Mistral5Options(ctypes.Structure):
         ("cache_type_k", ctypes.c_int32),
         ("cache_type_v", ctypes.c_int32),
         ("vision_model", ctypes.c_void_p),
+        ("draft", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
     ]
 
 
@@ -2152,12 +2156,21 @@ class Mistral5Runtime:
     """
 
     _DEVICE_MODES = {"auto": 0, "cpu": 1, "gpu": 2}
+    # A guess is checked from this probability on: below it the second row
+    # costs more time than the words it wins.
+    DRAFT_MIN_CHANCE = 0.7
+    # In one-token steps, as measured on an RTX 5070 Ti Laptop: a guess, and
+    # the second row of a pass. Where they add up to more than the guesses
+    # win, drafting rests for a while.
+    _GUESS_COST, _CHECK_COST = 0.1, 0.45
+    _DRAFT_MEMORY, _DRAFT_REST = 32, 64
 
     def __init__(
         self, model: "V2Model", capacity: int = 4096, slots: int = 1, *,
         device: int = 0, mode: str = "auto", chunk_tokens: int = 0,
         expert_cache_bytes: int = 0, cache_type_k: str = "f16", cache_type_v: str = "f16",
         image_max_tokens: int = 0, vision_model: "V2Model | None" = None,
+        draft: bool = False,
     ):
         if mode not in self._DEVICE_MODES:
             raise ValueError(f"mode must be one of {sorted(self._DEVICE_MODES)}")
@@ -2183,6 +2196,12 @@ class Mistral5Runtime:
             (lib.flyweight_v2_mistral5_state_save, [handle, u32, ctypes.c_void_p, u64]),
             (lib.flyweight_v2_mistral5_state_load, [handle, u32, ctypes.c_char_p, u64]),
             (lib.flyweight_v2_mistral5_stats, [handle, ctypes.POINTER(_Mistral5Stats)]),
+            (lib.flyweight_v2_mistral5_drafts, [handle]),
+            (lib.flyweight_v2_mistral5_guess, [
+                handle, u32, u32, ctypes.POINTER(u32), ctypes.POINTER(ctypes.c_float)]),
+            (lib.flyweight_v2_mistral5_eval_pair, [
+                handle, u32, ctypes.POINTER(u32), ctypes.POINTER(ctypes.c_float)]),
+            (lib.flyweight_v2_mistral5_take_back, [handle, u32]),
         )
         for function, arguments in signatures:
             function.argtypes = arguments
@@ -2197,6 +2216,7 @@ class Mistral5Runtime:
             cache_type_v=CACHE_TYPE_CODES[cache_type_v],
             image_max_tokens=max(0, int(image_max_tokens)),
             vision_model=vision_model._handle.value if vision_model is not None else None,
+            draft=int(bool(draft)),
         )
         # The tower reads its tensors from this model for as long as it runs.
         self._vision_model = vision_model
@@ -2205,7 +2225,18 @@ class Mistral5Runtime:
         stats = self.stats
         self._vocabulary = int(stats["vocabulary"])
         self._chunk = int(stats["chunk_tokens"])
-        self._logits = (ctypes.c_float * self._vocabulary)()
+        # Two rows, for a token and the guess behind it; `_logits` is the one
+        # to sample from.
+        self._pair = (ctypes.c_float * (2 * self._vocabulary))()
+        self._rows = tuple(
+            (ctypes.c_float * self._vocabulary).from_buffer(
+                self._pair, row * self._vocabulary * ctypes.sizeof(ctypes.c_float))
+            for row in (0, 1))
+        self._logits = self._rows[0]
+        # Whether an attached draft block guesses the next token.
+        self.drafts = bool(draft) and bool(
+            self._lib.flyweight_v2_mistral5_drafts(self._handle))
+        self._draft_gain, self._draft_rest = 0.0, 0
         self._generator: Any = None
         self._progress: Any = None
         self.slot_count = max(1, int(slots))
@@ -2286,6 +2317,66 @@ class Mistral5Runtime:
                     self._handle, slot, buffer, len(piece), logits))
             if self._progress is not None and self._progress(end, total) is False:
                 raise V2Error("prefill cancelled")
+
+    def guess(self, token: int, slot: int = 0) -> tuple[int, float]:
+        """The likeliest token behind `token`, which is about to follow the
+        slot's last one, and its probability. Once after each evaluation."""
+        found, chance = ctypes.c_uint32(), ctypes.c_float()
+        self._check(self._lib.flyweight_v2_mistral5_guess(
+            self._handle, slot, token, ctypes.byref(found), ctypes.byref(chance)))
+        return int(found.value), float(chance.value)
+
+    def eval_pair(self, token: int, guess: int, slot: int = 0) -> None:
+        """Append `token` and a guess behind it. `sample` reads the row behind
+        `token`; `keep_guess` or `take_back` has to follow."""
+        self._check(self._lib.flyweight_v2_mistral5_eval_pair(
+            self._handle, slot, (ctypes.c_uint32 * 2)(token, guess), self._pair))
+        self._logits = self._rows[0]
+
+    def keep_guess(self) -> None:
+        """The guess was right: `sample` reads the row behind it."""
+        self._logits = self._rows[1]
+
+    def take_back(self, slot: int = 0) -> None:
+        """The guess was wrong: the slot is as if only `token` had been read."""
+        self._check(self._lib.flyweight_v2_mistral5_take_back(self._handle, slot))
+
+    def advance(
+        self, token: int, choose: "Callable[[], int]", slot: int = 0, *,
+        room: int = 2, avoid: "Container[int]" = (),
+    ) -> list[int]:
+        """Append `token` and return what `choose` picks behind it: one token,
+        or two where a guess held. All but the last returned are evaluated.
+
+        `choose` samples as it would without drafting, so a guess only decides
+        how much one pass yields. `room` is how many tokens may still come, and
+        a guess in `avoid` (tokens that end the reply) is not tried."""
+        guess, chance, tried = 0, 0.0, False
+        if self.drafts and room >= 2:
+            if self._draft_rest:
+                self._draft_rest -= 1
+            else:
+                guess, chance = self.guess(token, slot)
+                tried = True
+        if not tried or chance < self.DRAFT_MIN_CHANCE or guess in avoid:
+            self.eval_into([token], slot)
+            if tried:
+                self._count_draft(-self._GUESS_COST)
+            return [choose()]
+        self.eval_pair(token, guess, slot)
+        first = choose()
+        if first != guess:
+            self.take_back(slot)
+            self._count_draft(-self._GUESS_COST - self._CHECK_COST)
+            return [first]
+        self._count_draft(1.0 - self._GUESS_COST - self._CHECK_COST)
+        self.keep_guess()
+        return [first, choose()]
+
+    def _count_draft(self, gain: float) -> None:
+        self._draft_gain += (gain - self._draft_gain) / self._DRAFT_MEMORY
+        if self._draft_gain < -self._GUESS_COST / 2:
+            self._draft_gain, self._draft_rest = 0.0, self._DRAFT_REST
 
     @property
     def hidden_size(self) -> int:

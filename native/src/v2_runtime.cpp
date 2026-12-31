@@ -18395,9 +18395,12 @@ int flyweight_v2_model_open_ple(const char* path, const char* ple_path, Flyweigh
         } else if(m->architecture=="qwen4exp"){
             qwen4exp_split_merged_tensors(*m);
         } else if(m->architecture=="mistral5"){
-            flyweight::v2::mistral5::adapt_gguf(m->config,m->tensors);
-            m->mtp_layer=std::numeric_limits<std::uint32_t>::max();
-            finish_mistral5_config(*m);
+            const int draft=flyweight::v2::mistral5::adapt_draft_gguf(m->tensors);
+            m->mtp_layer=draft>=0?static_cast<std::uint32_t>(draft):std::numeric_limits<std::uint32_t>::max();
+            if(draft<0){
+                flyweight::v2::mistral5::adapt_gguf(m->config,m->tensors);
+                finish_mistral5_config(*m);
+            }
         }
     }
     *out=m.release(); return 0; }); }
@@ -18410,6 +18413,23 @@ int flyweight_v2_model_attach_mtp(FlyweightV2Model* m,const char*path){return gu
     std::unique_ptr<FlyweightV2Model>sidecar(opened);
     if(sidecar->mtp_layer==std::numeric_limits<std::uint32_t>::max())
         throw std::runtime_error("MTP sidecar has no draft block");
+    if(m->architecture=="mistral5"){
+        // Weights::load checks every shape against the base model's.
+        if(sidecar->architecture!=m->architecture||
+           sidecar->config.hidden_size!=m->config.hidden_size||
+           sidecar->config.expert_count!=m->config.expert_count||
+           sidecar->config.expert_used_count!=m->config.expert_used_count)
+            throw std::runtime_error("MTP sidecar model geometry does not match the base GGUF");
+        for(const auto&candidate:sidecar->tensors){
+            check_tensor_storage(candidate);
+            auto added=candidate;
+            if(!added.source)added.source=sidecar->data;
+            m->tensors.push_back(std::move(added));
+        }
+        m->mtp_layer=sidecar->mtp_layer;
+        m->mtp_sidecar=std::move(sidecar);
+        return 0;
+    }
     if(m->mtp_layer!=std::numeric_limits<std::uint32_t>::max()&&
        sidecar->mtp_layer!=m->mtp_layer)
         throw std::runtime_error("MTP sidecar draft layer does not match the base GGUF");

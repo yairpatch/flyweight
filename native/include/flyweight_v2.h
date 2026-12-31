@@ -130,6 +130,8 @@ typedef struct FlyweightV2Mistral5Options {
     /* Where the tower's tensors are: Mistral's folder opened on its own, for
        a GGUF that has none. Null = the model itself. */
     const FlyweightV2Model* vision_model;
+    /* Nonzero: keep an attached file's draft block on the GPU, to guess with. */
+    uint32_t draft, reserved;
 } FlyweightV2Mistral5Options;
 typedef struct FlyweightV2Mistral5Stats {
     uint32_t vocabulary, uses_gpu, chunk_tokens, expert_slots, expert_total, hidden;
@@ -145,6 +147,16 @@ FLYWEIGHT_V2_API int flyweight_v2_mistral5_position(const FlyweightV2Mistral5Run
 /* Append `count` tokens to a sequence; `logits` (one float per vocabulary
    entry, or null) receives the last token's. */
 FLYWEIGHT_V2_API int flyweight_v2_mistral5_eval(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, const uint32_t* tokens, uint32_t count, float* logits);
+/* Append tokens[0..2), the second a guess; `logits` receives both rows. Until
+   the next call on this runtime, take_back removes the second token again.
+   An error where the runtime does not decode on the doorbell. */
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_eval_pair(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, const uint32_t* tokens, float* logits);
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_take_back(FlyweightV2Mistral5Runtime* runtime, uint32_t slot);
+/* 1 when a draft file is attached and this runtime can guess with it. */
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_drafts(const FlyweightV2Mistral5Runtime* runtime);
+/* `token` is about to follow the sequence: the likeliest token behind it, and
+   its probability. Once after each evaluation; evaluates nothing. */
+FLYWEIGHT_V2_API int flyweight_v2_mistral5_guess(FlyweightV2Mistral5Runtime* runtime, uint32_t slot, uint32_t token, uint32_t* next, float* probability);
 /* The same, with `embedded_count` rows of the model's hidden width (`rows`,
    row-major) standing in for the embeddings of tokens at[0..embedded_count),
    positions within `tokens` in ascending order: an image's, from the vision

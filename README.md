@@ -316,7 +316,7 @@ app's **Set up GPU** button does, and `flyweight serve` uses the result.
 | `--cpu-threads N` | 0 | CPU expert workers; 0 picks the physical cores |
 | `--dense-requant auto\|q8\|off` | off | optionally repack BF16 dense weights to Q8_0 on the GPU; `auto` uses VRAM pressure and `q8` forces conversion |
 | `--mtp-drafts N` | 0 | speculative decode with the checkpoint's draft block, up to 8 |
-| `--mtp-model PATH` | | a standalone draft GGUF (Qwen MTP files, DSpark for DeepSeek-V4) |
+| `--mtp-model PATH` | | a standalone draft GGUF (Qwen MTP files, DSpark for DeepSeek-V4, Mistral 5's) |
 | `--ple PATH` | | a Qwen4 n-gram (PLE / Engram) table from its own file: a table-only GGUF, or another quant's last shard. Use it when the model's own table shard is absent or you want a different table precision |
 | `--backend auto\|cuda\|rocm\|cpu` | auto | `rocm` runs on an AMD RDNA GPU; `cpu` runs every kernel on the host |
 
@@ -662,7 +662,8 @@ which, listing sizes and marking cached ones; `--quant` or
 | DeepSeek-V4-Flash | `--mtp-model` pointing at the DSpark draft GGUF |
 | BailingMoE3 | draft block loads; the server does not drive it yet |
 | Qwen without a draft block | `FLYWEIGHT_LOOKUP_DRAFTS=N` (up to 7): prompt-lookup self-speculation, worth 10-15% on code, neutral on prose |
-| Gemma 4, Laguna, Muse Glimmer, K2-Horizon, LFM2, Nemotron H, Mistral 5 | none |
+| Mistral 5 | `--mtp-drafts 1 --mtp-model mtp-NemoChonk-....gguf`, the draft file made for the model; GPU only, one token ahead whatever `N` says. A guess is checked when the draft block gives it a chance of 0.7 or more, and drafting rests where guesses do not pay. Same replies with and without it on an RTX 5070 Ti Laptop: 62 to 74 tokens/s with MXFP4 experts, 48 to 52 with IQ3_XXS; separate runs vary and gained less. It guesses among the first 65,536 tokens of the vocabulary (`FLYWEIGHT_MISTRAL5_DRAFT_WORDS`), where the common ones are |
+| Gemma 4, Laguna, Muse Glimmer, K2-Horizon, LFM2, Nemotron H | none |
 
 Every verified token passes through the request's own sampler, so a
 drafting request answers as a non-drafting one would.

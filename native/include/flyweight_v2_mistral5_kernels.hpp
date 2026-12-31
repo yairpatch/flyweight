@@ -214,8 +214,11 @@ void mistral5_delta_chunk(
     const float* raw, const float* mixed, float* history, float* state,
     const float* rates, const float* gain, float* output,
     int rows, int stride, int heads, int key_dim, int value_dim, int updates,
-    int update_major, int conv, float lower_bound, float epsilon
+    int update_major, int conv, float lower_bound, float epsilon,
+    float* kept_state, float* kept_history
 ) {
+    // `kept_state` and `kept_history`, unless null, receive what a chunk of
+    // the first row alone would have left, for taking the others back.
     __shared__ float vectors[5 * 128];   // the updates' keys, then the query
     __shared__ float squares[8][5];
     __shared__ float outputs[8];
@@ -339,6 +342,12 @@ void mistral5_delta_chunk(
             }
             MISTRAL5_COLUMN_SUM(sum)
         }
+        if (kept_state && t == 0) {
+            float* own_kept = kept_state + (long long)head * key_dim * value_dim;
+            #pragma unroll
+            for (int k = 0; k < 32; ++k)
+                if (k < steps) own_kept[(k * 4 + part) * value_dim + column] = cells[k];
+        }
         const float result =
             sum * rsqrtf(square[updates]) * query_scale * gate * mistral5_sigmoid(gate);
         float power = first ? result * result : 0.0f;
@@ -371,6 +380,10 @@ void mistral5_delta_chunk(
         const int channel = at < key_dim ? query_at + at
             : at < vector_count ? key_at + key / key_dim * key_step + key % key_dim
                                 : value_at + value / value_dim * value_step + value % value_dim;
+        if (kept_history)
+            for (int j = 0; j < conv - 1; ++j)
+                kept_history[(long long)j * history_stride + channel] = j == conv - 2
+                    ? raw[channel] : history[(long long)(j + 1) * history_stride + channel];
         for (int j = 0; j < conv - 1; ++j) {
             const int from = rows - (conv - 1) + j;
             history[(long long)j * history_stride + channel] = from >= 0
@@ -1494,6 +1507,38 @@ void mistral5_bell_publish(
         *(volatile unsigned int*)host_seq = target;
         __threadfence_system();
     }
+}
+
+// The draft block's input: [rms(embedding) | rms(hidden)], each with its own
+// gain. Grid (rows), block 256.
+extern "C" __global__
+void mistral5_draft_input(
+    const float* embedding, const float* hidden, const float* embed_gain, const float* hidden_gain,
+    float* output, int width, float epsilon
+) {
+    const long long row = blockIdx.x;
+    const float* a = embedding + row * width;
+    const float* b = hidden + row * width;
+    float* out = output + row * 2 * width;
+    float left = 0.0f, right = 0.0f;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        left += a[i] * a[i];
+        right += b[i] * b[i];
+    }
+    left = rsqrtf(mistral5_block_sum(left) / (float)width + epsilon);
+    __syncthreads();
+    right = rsqrtf(mistral5_block_sum(right) / (float)width + epsilon);
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        out[i] = a[i] * left * embed_gain[i];
+        out[width + i] = b[i] * right * hidden_gain[i];
+    }
+}
+
+// x += a + b, `b` may be null. Grid (width / 256), block 256.
+extern "C" __global__
+void mistral5_draft_add(float* x, const float* a, const float* b, int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) x[i] += a[i] + (b ? b[i] : 0.0f);
 }
 
 // Waits until the host has answered the last ring, then copies its sums over,
