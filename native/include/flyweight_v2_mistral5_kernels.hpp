@@ -1286,7 +1286,8 @@ R"FLYWEIGHT_CUDA(
 // once: a warp per weight row, each thread decoding one 8-lane word at a time.
 // `rows_in` and `rows_out` say which row of `input` a route reads and which of
 // `output` it writes; null means the route's own number. A matrix of another
-// `type` than MXFP4 goes a 32-weight group a thread. Grid (rows / 8, routes).
+// `type` than MXFP4 goes a 32-weight group a thread. A route without a matrix
+// (0: the host computes it) is left out. Grid (rows / 8, routes).
 extern "C" __global__
 void mistral5_expert_rows(
     const unsigned long long* matrices, const int* rows_in, const int* rows_out,
@@ -1295,7 +1296,7 @@ void mistral5_expert_rows(
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
     const int route = blockIdx.y;
-    if (row >= height) return;
+    if (row >= height || !matrices[route]) return;
     const float* x = input + (long long)(rows_in ? rows_in[route] : route) * width;
     float sum = 0.0f;
     if (type != MISTRAL5_TYPE_MXFP4) {
@@ -1428,6 +1429,78 @@ void mistral5_expert_combine(
     }
     const float scale = rsqrtf(mistral5_block_sum(square) / (float)latent + epsilon);
     for (int i = threadIdx.x; i < latent; i += blockDim.x) out[i] *= scale * gain[i];
+}
+)FLYWEIGHT_CUDA"
+R"FLYWEIGHT_CUDA(
+// --- The decode doorbell (DeviceForward::forward_bell) ------------------------
+
+// Splits a decoded token's routes on the device. `table` is the layer's row of
+// the residency table: where each expert lies in device memory, 0 when it does
+// not. The matrices of those that do go to `ups` and `downs` (0 for the rest),
+// `mask` says which they are. The routes, that mask and the latents go to
+// mapped host memory, and `host_seq` is bumped last, so that a host polling it
+// sees everything it covers. One block of 256 threads; `latent` is a multiple
+// of four.
+extern "C" __global__
+void mistral5_bell_publish(
+    const int* ids, const float* weights, const float* latents,
+    const unsigned long long* table, unsigned long long* ups, unsigned long long* downs,
+    unsigned char* mask, int* host_ids, float* host_weights, unsigned char* host_mask,
+    float* host_latents, unsigned int* host_seq, unsigned int* seq,
+    const unsigned long long down_offset, int used, int latent, int experts
+) {
+    for (int i = threadIdx.x; i < latent >> 2; i += blockDim.x)
+        ((float4*)host_latents)[i] = ((const float4*)latents)[i];
+    const int rank = threadIdx.x;
+    const unsigned int target = rank == 0 ? *seq + 1 : 0;
+    if (rank < used) {
+        const int expert = ids[rank];
+        const unsigned long long matrix = expert >= 0 && expert < experts ? table[expert] : 0;
+        ups[rank] = matrix;
+        downs[rank] = matrix ? matrix + down_offset : 0;
+        mask[rank] = matrix != 0;
+        host_ids[rank] = expert;
+        host_weights[rank] = weights[rank];
+        host_mask[rank] = matrix != 0;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (rank == 0) {
+        *seq = target;
+        *(volatile unsigned int*)host_seq = target;
+        __threadfence_system();
+    }
+}
+
+// Waits until the host has answered the last ring, then copies its sums over,
+// four values a thread: each turn of the loop is a round trip to host memory.
+extern "C" __global__
+void mistral5_bell_wait(
+    const unsigned int* flag, const unsigned int* seq, const float* sums, float* out, int latent
+) {
+    if (threadIdx.x == 0) {
+        const unsigned int target = *seq;
+        while ((int)(*(volatile const unsigned int*)flag - target) < 0) {
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    for (int i = threadIdx.x; i < latent >> 2; i += blockDim.x) {
+#if defined(__CUDA_ARCH__)
+        ((float4*)out)[i] = __ldcv((const float4*)sums + i);
+#else
+        const volatile float* from = sums + (long long)i * 4;
+        ((float4*)out)[i] = make_float4(from[0], from[1], from[2], from[3]);
+#endif
+    }
+}
+
+// Changes `count` entries of the residency table.
+extern "C" __global__
+void mistral5_bell_apply(
+    unsigned long long* table, const int* keys, const unsigned long long* matrices, int count
+) {
+    for (int i = threadIdx.x; i < count; i += blockDim.x) table[keys[i]] = matrices[i];
 }
 )FLYWEIGHT_CUDA"
 R"FLYWEIGHT_CUDA(

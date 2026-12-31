@@ -384,6 +384,30 @@ def test_long_reads_borrow_their_chunk_from_the_expert_cache(tmp_path, monkeypat
         assert runtime.stats["expert_slots"] == 120
 
 
+def test_the_cache_is_ranked_for_the_reply_after_a_prompt(tmp_path, monkeypatch):
+    # Replies that use the same few tokens over and over between prompts of
+    # other text: ranked by earlier replies, the cache holds more of what the
+    # next one routes to than ranked by the prompt just read.
+    spec = make_spec(pattern="MEMEME", experts=64, used=4, latent=64, expert_hidden=96)
+    text = _tokens(spec, 1200)
+    path = write_gguf(tmp_path / "m.gguf", spec)
+    reply = (text[:6] * 10)[:50]
+    hits = {}
+    for setting in ("0", "1"):
+        monkeypatch.setenv("FLYWEIGHT_MISTRAL5_REPLY_RANK", setting)
+        with Mistral5Runtime(V2Model(path), capacity=1400, mode="gpu",
+                             expert_cache_bytes=40 * 2 * 3328) as runtime:
+            hits[setting] = 0
+            for turn in range(4):
+                runtime.eval(text[300 * turn : 300 * turn + 250])
+                before = runtime.stats["expert_hits"]
+                for token in reply:
+                    runtime.eval([token])
+                if turn:
+                    hits[setting] += runtime.stats["expert_hits"] - before
+    assert hits["1"] > 1.05 * hits["0"], hits
+
+
 def test_the_expert_cache_gives_way_to_the_video_memory_budget(tmp_path, monkeypatch):
     # Windows moves what a process holds over its video memory budget to
     # system memory. The cache frees whole segments of slots instead -- here 8
