@@ -1288,6 +1288,11 @@ R"FLYWEIGHT_CUDA(
 // `output` it writes; null means the route's own number. A matrix of another
 // `type` than MXFP4 goes a 32-weight group a thread. A route without a matrix
 // (0: the host computes it) is left out. Grid (rows / 8, routes).
+//
+// The input is read four values at a time, and for the group types from a copy
+// in shared memory where the lanes of a warp find theirs side by side. Read
+// value by value, 32 lanes 32 values apart touch 32 cache lines a load, and
+// those loads were four fifths of the kernel's time.
 extern "C" __global__
 void mistral5_expert_rows(
     const unsigned long long* matrices, const int* rows_in, const int* rows_out,
@@ -1297,19 +1302,33 @@ void mistral5_expert_rows(
     const int row = blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
     const int route = blockIdx.y;
     if (row >= height || !matrices[route]) return;
-    const float* x = input + (long long)(rows_in ? rows_in[route] : route) * width;
+    const float4* x = (const float4*)(
+        input + (long long)(rows_in ? rows_in[route] : route) * width);
     float sum = 0.0f;
     if (type != MISTRAL5_TYPE_MXFP4) {
+        __shared__ float4 copy[8][128];
+        const bool copied = width <= 8 * 128 * 4;
+        if (copied) {
+            for (int i = threadIdx.x; i < width / 4; i += blockDim.x) copy[i & 7][i >> 3] = x[i];
+            __syncthreads();
+        }
         const unsigned char* matrix = (const unsigned char*)matrices[route];
         for (int group = lane; group < width / 32; group += 32) {
             int words[8];
             const float2 scale = mistral5_expert_group(matrix, type, width, height, row, group, words);
-            const float* at = x + group * 32;
             float first = 0.0f, second = 0.0f;
             #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                first += mistral5_word_value(words, i) * at[i];
-                second += mistral5_word_value(words, i + 16) * at[i + 16];
+            for (int i = 0; i < 4; ++i) {
+                const float4 a = copied ? copy[i][group] : x[group * 8 + i];
+                const float4 b = copied ? copy[i + 4][group] : x[group * 8 + i + 4];
+                first += mistral5_word_value(words, i * 4) * a.x;
+                first += mistral5_word_value(words, i * 4 + 1) * a.y;
+                first += mistral5_word_value(words, i * 4 + 2) * a.z;
+                first += mistral5_word_value(words, i * 4 + 3) * a.w;
+                second += mistral5_word_value(words, i * 4 + 16) * b.x;
+                second += mistral5_word_value(words, i * 4 + 17) * b.y;
+                second += mistral5_word_value(words, i * 4 + 18) * b.z;
+                second += mistral5_word_value(words, i * 4 + 19) * b.w;
             }
             sum += first * scale.x + second * scale.y;
         }
@@ -1320,10 +1339,15 @@ void mistral5_expert_rows(
         scales += (long long)row * (width / 32);
         for (int word = lane; word < width / 8; word += 32) {
             const unsigned int code = codes[word];
-            const float* at = x + word * 8;
             float part = 0.0f;
             #pragma unroll
-            for (int i = 0; i < 8; ++i) part += mistral5_e2m1((code >> (i * 4)) & 15u) * at[i];
+            for (int i = 0; i < 2; ++i) {
+                const float4 at = x[word * 2 + i];
+                part += mistral5_e2m1((code >> (i * 16)) & 15u) * at.x;
+                part += mistral5_e2m1((code >> (i * 16 + 4)) & 15u) * at.y;
+                part += mistral5_e2m1((code >> (i * 16 + 8)) & 15u) * at.z;
+                part += mistral5_e2m1((code >> (i * 16 + 12)) & 15u) * at.w;
+            }
             sum += part * mistral5_e8m0(scales[word >> 2]);
         }
     }

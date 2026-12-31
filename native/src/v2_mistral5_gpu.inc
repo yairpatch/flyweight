@@ -992,8 +992,7 @@ private:
     // by what earlier replies used, the prompt's last tokens and the whole
     // prompt, each as uses a token. Replayed over an agent session's routes
     // the cache then held 47-59% of a reply's experts instead of 25-41%.
-    // FLYWEIGHT_MISTRAL5_REPLY_RANK=0 keeps the prompt's own ranking, the
-    // default where some of the cached experts are not MXFP4.
+    // FLYWEIGHT_MISTRAL5_REPLY_RANK=0 keeps the prompt's own ranking.
     void rank_for_reply() {
         ranked_ = false;
         const auto rows = static_cast<double>(prompt_rows_), tail = static_cast<double>(tail_rows_);
@@ -1475,12 +1474,7 @@ private:
         prompt_uses_.assign(total, 0.0f);
         tail_uses_.assign(total, 0.0f);
         const char* rank_setting = std::getenv("FLYWEIGHT_MISTRAL5_REPLY_RANK");
-        // An IQ expert takes the device about five times what an MXFP4 one
-        // does (mistral5_expert_rows), more than the host needs for it beside
-        // the mixer: caching more of them made decoding slower.
-        reply_rank_ = rank_setting ? rank_setting[0] != '0'
-            : std::all_of(expert_layers_.begin(), expert_layers_.end(), [](const auto* layer) {
-                  return layer->up_type == kMxfp4Type && layer->down_type == kMxfp4Type; });
+        reply_rank_ = !(rank_setting && rank_setting[0] == '0');
         pending_.assign(cache_slots_ + kRing, 0);
         for (int s = static_cast<int>(cache_slots_) - 1; s >= 0; --s) free_slots_.push_back(s);
         auto* stage = alloc_host<std::uint8_t>(kRing * slot_bytes_);

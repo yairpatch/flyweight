@@ -148,8 +148,14 @@ def test_split_q8_rows_are_bit_identical(tmp_path, monkeypatch):
         assert (ours == theirs).all(), step
 
 
-@pytest.mark.parametrize("make, slot_bytes", [(None, 2 * 3328), (_iq2_spec, IQ2_SLOT_BYTES)],
-                         ids=["mxfp4", "iq2"])
+def _wide_spec():
+    """IQ experts wider than the 4096 values mistral5_expert_rows copies."""
+    return _iq2_spec(expert_hidden=17 * 256)
+
+
+@pytest.mark.parametrize("make, slot_bytes", [(None, 2 * 3328), (_iq2_spec, IQ2_SLOT_BYTES),
+                                              (_wide_spec, 17 * IQ2_SLOT_BYTES)],
+                         ids=["mxfp4", "iq2", "wide"])
 @pytest.mark.parametrize("cache_slots", [14, 1000])
 def test_the_doorbell_decodes_as_the_reference_does(tmp_path, monkeypatch, capfd, make, slot_bytes,
                                                     cache_slots):
