@@ -9,10 +9,11 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 from queue import Empty, Full, Queue
 from typing import Any, Iterator, Mapping, Sequence, cast, overload
@@ -26,6 +27,7 @@ from .sampling import (
     SERVER_SETTINGS,
     SamplingConfig,
     coerce as sampling_coerce,
+    from_values as sampling_from_values,
 )
 from .server import (
     InferenceService,
@@ -91,10 +93,100 @@ class _GenerationExtension(Extension):
         return caller()
 
 
+# llama.cpp's names for the sampling settings a model file may carry.
+_GGUF_SAMPLING = {
+    "general.sampling.temp": "temperature",
+    "general.sampling.top_k": "top_k",
+    "general.sampling.top_p": "top_p",
+    "general.sampling.min_p": "min_p",
+    "general.sampling.penalty_repeat": "repetition_penalty",
+    "general.sampling.penalty_last_n": "penalty_window",
+}
+# GGUF's scalar value types, as struct formats.
+_GGUF_SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f",
+                 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+
+
+def _gguf_sampling(path: Path) -> dict[str, int | float]:
+    """The sampling settings the model's makers wrote into its GGUF.
+
+    They sit in the general block, ahead of the tokenizer, so reading stops
+    there. A file that cannot be read this way is the loader's to report: here
+    it only means there are no settings.
+    """
+    found: dict[str, int | float] = {}
+    try:
+        with path.open("rb") as handle:
+            def take(count: int) -> bytes:
+                data = handle.read(count)
+                if len(data) != count:
+                    raise ValueError("the file ends early")
+                return data
+
+            def text() -> str:
+                size = struct.unpack("<Q", take(8))[0]
+                if size > 1 << 24:
+                    raise ValueError("a string is too long")
+                return take(size).decode("utf-8", "replace")
+
+            if take(4) != b"GGUF":
+                return {}
+            entries = struct.unpack("<IQQ", take(20))[2]
+            for _ in range(entries):
+                key = text()
+                if key.startswith("tokenizer."):
+                    break
+                kind = struct.unpack("<I", take(4))[0]
+                if kind == 8:
+                    text()
+                elif kind == 9:
+                    inner, count = struct.unpack("<IQ", take(12))
+                    if inner == 8:
+                        for _ in range(count):
+                            text()
+                    else:
+                        handle.seek(count * struct.calcsize(_GGUF_SCALARS[inner]), 1)
+                else:
+                    form = _GGUF_SCALARS[kind]
+                    value = struct.unpack(form, take(struct.calcsize(form)))[0]
+                    if key in _GGUF_SAMPLING:
+                        # The file holds 32-bit floats: 0.95 comes back as 0.9499999...
+                        found[_GGUF_SAMPLING[key]] = (
+                            round(value, 6) if isinstance(value, float) else value)
+    except (OSError, ValueError, KeyError, struct.error):
+        return {}
+    # llama.cpp counts a negative window as the whole context.
+    if found.get("penalty_window", 0) < 0:
+        del found["penalty_window"]
+    defaults: dict[str, int | float] = {}
+    for setting in SERVER_SETTINGS:
+        value = sampling_coerce(setting, found.get(setting.name))
+        if value is None:
+            continue
+        try:
+            sampling_from_values({setting.name: value})
+        except (TypeError, ValueError):
+            continue
+        defaults[setting.name] = value
+    return defaults
+
+
+def _without_builtin_min_p(defaults: dict[str, int | float]) -> dict[str, int | float]:
+    """Turn min_p off when the model brings its own cuts and names none.
+
+    Makers list the cuts they want, and one they leave out is off: Qwen's card
+    says min_p 0.0 in words, and its files only leave the setting out.
+    """
+    if any(name in defaults for name in ("temperature", "top_k", "top_p")):
+        defaults.setdefault("min_p", 0.0)
+    return defaults
+
+
 def _generation_config_for_model(
     model_path: Path | str,
 ) -> tuple[dict[str, int | float], str]:
-    """Load Hugging Face generation defaults adjacent to a GGUF, if present.
+    """The sampling defaults the model came with, and where they were found:
+    a Hugging Face generation config beside it, else the GGUF's own settings.
 
     The two stem-specific names avoid ambiguity in directories containing more
     than one model. The conventional directory-level name supports GGUF files
@@ -108,7 +200,8 @@ def _generation_config_for_model(
     )
     config_path = next((candidate for candidate in candidates if candidate.is_file()), None)
     if config_path is None:
-        return {}, "engine"
+        own = {} if path.is_dir() else _gguf_sampling(path)
+        return (_without_builtin_min_p(own), "model file") if own else ({}, "engine")
     try:
         raw = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
@@ -131,7 +224,7 @@ def _generation_config_for_model(
     # and it wins over any temperature in the same file.
     if raw.get("do_sample") is False:
         defaults["temperature"] = 0.0
-    return defaults, str(config_path)
+    return _without_builtin_min_p(defaults), str(config_path)
 
 
 class _TokenSnapshot(Sequence[int]):
@@ -1593,6 +1686,56 @@ THINKING_BUDGET_CLOSE = (
 )
 
 
+# What closes a thought that has stalled (see _StallGuard): it points at the
+# step the model has already settled on, not at a lack of time.
+THINKING_STALL_CLOSE = (
+    "\n\nI have decided on the next step and keep repeating myself. "
+    "I will take that step now.\n</think>\n\n"
+)
+
+
+class _StallGuard:
+    """Notices a thought that announces its next step without ever taking it.
+
+    A model that meets a question it cannot settle may write "OK, making the
+    call now", then "Actually, let me reconsider", a hundred times over, until
+    the reply runs out. The wording varies, so counting repeated text misses
+    it; what gives it away is the announcements. Set on recorded agent sessions
+    of Qwen4-35B-A3B: it stops 93 of 94 stalled thoughts and none of 778 good
+    ones over 4,000 characters. Those think in English, and so does the list.
+
+    Lines inside a code fence are drafts, not announcements.
+    """
+
+    WINDOW = 80
+    LIMIT = 13
+    _ANNOUNCES = re.compile(
+        r"\b(?:making|issuing|outputting|producing|executing) "
+        r"(?:the |it\b|them\b|now\b|both\b|tool|edit)"
+        r"|^(?:ok|okay)?\W*(?:go|writing|producing|executing|issuing|outputting|doing it"
+        r"|let me (?:write|do it|produce|make|just|output|issue))\b.{0,60}$"
+        r"|\bhere goes\b|\bno more delib|\bthe call:", re.IGNORECASE)
+
+    def __init__(self) -> None:
+        self._line = ""
+        self._fenced = False
+        self._recent: deque[bool] = deque(maxlen=self.WINDOW)
+
+    def feed(self, delta: str) -> bool:
+        """Take the thought's next text; True once it has stalled."""
+        if "\n" not in delta:
+            self._line += delta
+            return False
+        *done, self._line = (self._line + delta).split("\n")
+        for line in done:
+            line = line.strip()
+            if line.startswith("```"):
+                self._fenced = not self._fenced
+            elif line and not self._fenced:
+                self._recent.append(self._ANNOUNCES.search(line) is not None)
+        return sum(self._recent) >= self.LIMIT
+
+
 class _ThinkingBudget:
     """Token meter over a stream's thinking block, for a hard budget.
 
@@ -2074,7 +2217,8 @@ class ChatGenerator:
             final.state_tokens,
         )
 
-    def _thinking_close_ids(self, open_tag: str | None = None) -> list[int]:
+    def _thinking_close_ids(self, open_tag: str | None = None,
+                            stalled: bool = False) -> list[int]:
         """The tokens that close a thinking block the caller is cutting short.
 
         Keyed on the tag that opened it: closing `<ifm|think_faster>` with
@@ -2094,7 +2238,7 @@ class ChatGenerator:
             close_text = THINKING_BUDGET_CLOSE.replace(
                 "</think>\n\n", MISTRAL_THINK_CLOSE)
         else:
-            close_text = THINKING_BUDGET_CLOSE
+            close_text = THINKING_STALL_CLOSE if stalled else THINKING_BUDGET_CLOSE
         cached = self._forced_close_ids
         if not isinstance(cached, dict):
             cached = {}
@@ -2179,7 +2323,9 @@ class ChatGenerator:
             if isinstance(budget, int) and not isinstance(budget, bool) and budget > 0
             else None
         )
-        if metered and (budget_tokens is not None or interrupt is not None):
+        guarded = metered and os.environ.get("FLYWEIGHT_THINKING_LOOP_GUARD", "1") != "0"
+        guard = _StallGuard() if guarded else None
+        if metered and (budget_tokens is not None or interrupt is not None or guarded):
             opens = options.get("thinking_open")
             prompt_tag = self._prompt_thinking_tag(prompt_ids)
             meter = _ThinkingBudget(
@@ -2271,13 +2417,17 @@ class ChatGenerator:
                 if stopped:
                     continue
                 exhausted = meter is not None and meter.spend(delta)
+                stalled = (
+                    guard is not None and meter is not None and meter.inside
+                    and guard.feed(delta)
+                )
                 interrupted = (
                     meter is not None
                     and meter.inside
                     and interrupt is not None
                     and interrupt.is_set()
                 )
-                if meter is not None and (exhausted or interrupted):
+                if meter is not None and (exhausted or interrupted or stalled):
                     # The budget is spent (or the client asked for the answer)
                     # with the block still open: force it closed and resume
                     # the answer on a fresh task whose prompt is everything
@@ -2291,6 +2441,11 @@ class ChatGenerator:
                         # reopens thinking afterwards gets to finish it.
                         interrupt.clear()
                         log_notice("thinking interrupted; closing the block")
+                    elif stalled:
+                        log_notice(
+                            f"thinking stalled after {len(generated)} tokens (the next "
+                            "step was announced again and again); closing the block"
+                        )
                     else:
                         log_notice(
                             f"thinking budget of {meter.budget} tokens spent; "
@@ -2300,7 +2455,9 @@ class ChatGenerator:
                     self.engine.forget(task_id)
                     open_tag = meter.open_tag
                     meter.close()
-                    for forced in self._thinking_close_ids(open_tag):
+                    guard = _StallGuard() if guarded else None
+                    for forced in self._thinking_close_ids(
+                            open_tag, stalled and not exhausted and not interrupted):
                         generated.append(forced)
                         try:
                             forced_delta = utf8.decode(
