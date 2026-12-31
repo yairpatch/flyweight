@@ -296,10 +296,7 @@ Two things Qwen4 already had. Measured on one session replayed word for word
   is swapped in when it is ahead by 0.05 uses a token: 230-380 of them, 0.05 to
   0.09 s. That is earned back by a reply of about 30 tokens. The best fixed set
   would hold 70-72%. `FLYWEIGHT_MISTRAL5_REPLY_RANK=0` turns it off.
-  Off by default with IQ experts: on the GSQ-RCO IQ3_XXS file it raised the
-  share cached from 35-40 to 50-54% and slowed decoding from 38.2 to 35.4
-  tok/s, as `mistral5_expert_rows` needs about 0.1 ms for an IQ expert, five
-  times an MXFP4 one. A faster IQ kernel comes first there.
+  With IQ experts it only pays since `mistral5_expert_rows` was fixed (below).
 - **The doorbell** (`forward_bell`). The device looks the routes up in its own
   table, so the host queues a whole token at once and only computes the misses
   it is asked for, through mapped memory. Queueing falls from 2.3-3.2 to 0.6 ms
@@ -308,8 +305,22 @@ Two things Qwen4 already had. Measured on one session replayed word for word
 - `FLYWEIGHT_MISTRAL5_ROUTE_TRACE=path` writes every forward's routes, for
   replaying a cache rule offline.
 
-What is left of a 16.7 ms token: the device's own work and the host's experts
-(7.5 ms) run side by side and take about the same time.
+- **IQ experts** (`mistral5_expert_rows`). A lane takes 32 inputs, and read
+  them value by value: 32 lanes, 32 values apart, touch 32 cache lines a load.
+  Neither the codebooks nor the int8 conversions mattered; taking either out
+  changed nothing. A copy of the input in shared memory, laid out so that a
+  warp's lanes read neighbours, takes a matrix from 27-28 to 6-7 us, and
+  reading four values at a time takes an MXFP4 one from 7.5 to 4-5. The results
+  are the same bits.
+
+The GSQ-RCO IQ3_XXS file, same session, 130 tokens a reply: 38.2 tok/s before
+all this, 39-40 with the doorbell, 48.4 with the kernel, 50.7 and 51.0 with the
+ranking too (50-53% of the experts cached instead of 35-40%). MXFP4, warm runs
+in turn: 59.0, 61.5, 63.8 without the kernel change, 60.2, 65.3, 65.9 with it.
+
+What was left of a 16.7 ms MXFP4 token before the kernel change: the device's
+own work and the host's experts (7.5 ms) run side by side and take about the
+same time.
 
 ## Next
 

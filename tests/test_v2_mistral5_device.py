@@ -136,10 +136,11 @@ def _iq_spec():
 IQ_SLOT_BYTES = 2 * (256 * 256 // 2 + 256 * 256 // 32)
 
 
-def _iq2_spec():
+def _iq2_spec(expert_hidden: int = 256):
     """A GSQ-RCO mix: no MXFP4 at all, every IQ2 type on both sides or beside
     an IQ3 one."""
-    spec = make_spec(pattern="MEMEME", experts=24, used=4, latent=256, expert_hidden=256)
+    spec = make_spec(pattern="MEMEME", experts=24, used=4, latent=256,
+                     expert_hidden=expert_hidden)
     return with_iq_experts(spec, {
         "blk.0.ffn_up_exps": IQ2_S, "blk.0.ffn_down_exps": IQ2_XS,
         "blk.1.ffn_up_exps": IQ2_XS, "blk.1.ffn_down_exps": IQ2_XXS,
