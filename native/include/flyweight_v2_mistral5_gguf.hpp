@@ -137,7 +137,57 @@ inline bool split_name(const std::string& name, std::size_t& block, std::string&
     return true;
 }
 
+// The draft block's own tensors; the rest of it is an attention mixer and an
+// expert feed-forward on a plain residual, under the names those have.
+inline const std::unordered_map<std::string, std::string>& draft() {
+    static const std::unordered_map<std::string, std::string> table{
+        {"nextn.eh_proj.weight", "proj.weight"},
+        {"nextn.enorm.weight", "embed_norm.weight"},
+        {"nextn.hnorm.weight", "hidden_norm.weight"},
+        {"nextn.shared_head_norm.weight", "out_norm.weight"}};
+    return table;
+}
+
 }  // namespace gguf_layout
+
+// A file with the draft block and nothing else of the model but its embedding
+// and output tables: leaves the block's tensors, as "mtp.*", and returns its
+// number. -1, and nothing touched, for any other file.
+template <typename Tensor>
+int adapt_draft_gguf(std::vector<Tensor>& tensors) {
+    namespace layout = gguf_layout;
+    std::size_t block = 0, last = 0;
+    std::string tail;
+    bool draft = false;
+    for (const auto& tensor : tensors) {
+        if (tensor.name == "output_norm.weight") return -1;
+        if (!layout::split_name(tensor.name, block, tail)) continue;
+        if (tail == "nextn.eh_proj.weight") { draft = true; last = block; }
+    }
+    if (!draft) return -1;
+    std::vector<Tensor> adapted;
+    for (auto& tensor : tensors) {
+        if (!layout::split_name(tensor.name, block, tail)) continue;
+        const std::string known = [&]() -> std::string {
+            if (block != last) return "";
+            if (const auto it = layout::draft().find(tail); it != layout::draft().end()) return it->second;
+            if (const auto it = layout::attention().find(tail); it != layout::attention().end())
+                return it->second.name;
+            if (const auto it = layout::common().find(tail); it != layout::common().end())
+                return it->second.name;
+            return "";
+        }();
+        if (known.empty())
+            throw std::runtime_error("mistral5 draft GGUF has a tensor this runtime does not know: " +
+                                     tensor.name);
+        const std::size_t rank = tensor.name.find("_exps.") != std::string::npos ? 3 : 2;
+        while (tensor.shape.size() > rank && tensor.shape.back() == 1) tensor.shape.pop_back();
+        tensor.name = "mtp." + known;
+        adapted.push_back(std::move(tensor));
+    }
+    tensors = std::move(adapted);
+    return static_cast<int>(last);
+}
 
 // Call once every shard's tensors are in `tensors`: the blocks are described by
 // which tensors they have. Leaves a file in the runtime's own layout alone.

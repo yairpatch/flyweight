@@ -2907,7 +2907,8 @@ class BailingEngine:
         return moved
 
     def _step(self, task: "_BailingActive") -> bool:
-        """One token for one slot. True when the generation is over.
+        """One token for one slot, or two where the runtime's guess held. True
+        when the generation is over.
 
         The eval and the sample are one step on purpose. The runtime keeps a
         single logits buffer that the last evaluation filled, whichever slot
@@ -2915,13 +2916,27 @@ class BailingEngine:
         since would read the wrong sequence's logits -- and produce fluent,
         confidently wrong text rather than an error.
         """
-        self.runtime.eval_into([task.pending], slot=task.slot)
-        self._slot_tokens[task.slot].append(task.pending)
+        if isinstance(self.runtime, Mistral5Runtime) and self.runtime.drafts:
+            tokens = self.runtime.advance(
+                task.pending, lambda: self._choose(task), slot=task.slot,
+                room=task.remaining, avoid=task.stops)
+        else:
+            self.runtime.eval_into([task.pending], slot=task.slot)
+            tokens = [self._choose(task)]
+        # Before anyone hears of them: the slot holds all but the last.
+        self._slot_tokens[task.slot].extend([task.pending, *tokens[:-1]])
+        return any(self._deliver(task, token) for token in tokens)
+
+    def _choose(self, task: "_BailingActive") -> int:
         try:
             token = self.runtime.sample(task.sampling, generated=task.generated)
         except TypeError:
             token = self.runtime.sample(task.sampling)
         task.generated.append(token)
+        return token
+
+    def _deliver(self, task: "_BailingActive", token: int) -> bool:
+        """Hand one token on. True when the generation is over."""
         if not self._emit(task.task_id, ("token", token)):
             return True
         task.remaining -= 1
@@ -3394,12 +3409,15 @@ class NativeV2InferenceService(InferenceService):
                 option for option, given in (
                     ("--expert-mode", (expert_mode or "auto") != "auto"),
                     ("--n-gpu-layers", gpu_layers is not None),
-                    ("--mtp-drafts", mtp_drafts > 0),
                     ("--cache-dir", prompt_cache_dir is not None),
                 ) if given
             ]
             if ignored:
                 log_notice(f"{', '.join(ignored)}: no effect on Mistral 5")
+            if mtp_drafts > 0 and mtp_model_path is None:
+                log_notice("--mtp-drafts: Mistral 5 needs its draft file as well (--mtp-model)")
+            elif mtp_model_path is not None and mtp_drafts <= 0:
+                log_notice("--mtp-model: not used without --mtp-drafts 1")
             cache_type_k, cache_type_v = mistral5_cache_types(
                 cache_type_k, cache_type_v, context_window)
             try:
@@ -3424,6 +3442,7 @@ class NativeV2InferenceService(InferenceService):
                     cache_type_k=cache_type_k,
                     cache_type_v=cache_type_v,
                     vision_path=mistral5_vision,
+                    mtp_drafts=mtp_drafts if mtp_model_path is not None else 0,
                 )
             except BaseException:
                 if self.mistral5_runtime is not None:
@@ -3436,7 +3455,8 @@ class NativeV2InferenceService(InferenceService):
                 raise
             self.generation_defaults_source = generation_defaults_source
             self.gpu_cache_mib = gpu_cache_mib
-            self.mtp_drafts = 0
+            self.mtp_drafts = int(
+                self.mistral5_runtime is not None and self.mistral5_runtime.drafts)
             return
         elif self.architecture == "dory2":
             # What NVIDIA recommends for it; the GGUF's sampling keys say the same.
@@ -3787,7 +3807,7 @@ class NativeV2InferenceService(InferenceService):
                        reasoning_effort=None, prompt_cache_mib=0,
                        parallel_sequences=1, device=0, gpu_cache_mib=0,
                        cache_type_k="f16", cache_type_v="f16",
-                       vision_path=None) -> None:
+                       vision_path=None, mtp_drafts=0) -> None:
         self.v2_runtime = None
         tokenizer = NativeV2Tokenizer(
             self.v2_model, image_max_tokens=self.image_max_tokens)
@@ -3801,8 +3821,13 @@ class NativeV2InferenceService(InferenceService):
             expert_cache_bytes=gpu_cache_mib * 1024**2,
             cache_type_k=cache_type_k, cache_type_v=cache_type_v,
             image_max_tokens=self.image_max_tokens if has_vision else 0,
-            vision_model=self._vision_source,
+            vision_model=self._vision_source, draft=mtp_drafts > 0,
         )
+        if self.mistral5_runtime.drafts:
+            log_notice("mistral5: guesses one token ahead with the draft file")
+        elif mtp_drafts > 0:
+            log_notice("--mtp-drafts: Mistral 5 guesses only on the GPU, with its experts "
+                       "looked up there (doorbell decode); drafting is off")
         image_tokens = int(self.mistral5_runtime.stats["image_max_tokens"])
         if image_tokens:
             tokenizer.attach_mistral5_vision(image_tokens)

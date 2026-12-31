@@ -73,6 +73,15 @@ struct BlockWeights {
     ExpertLayer experts;
 };
 
+// The block that guesses the token after next, from the last hidden state and
+// the next token's embedding. A plain residual instead of lanes.
+struct DraftWeights {
+    bool present = false;
+    Matrix proj;
+    std::vector<float> embed_norm, hidden_norm, out_norm;
+    BlockWeights block;
+};
+
 struct Geometry {
     std::uint32_t hidden = 0, vocab = 0, lanes = 0;
     std::uint32_t heads = 0, kv_heads = 0, head_dim = 0;
@@ -93,6 +102,7 @@ struct Weights {
     Matrix embedding, output;
     std::vector<float> readout, output_norm;
     std::vector<BlockWeights> blocks;
+    DraftWeights draft;
     std::unordered_map<std::string, const Tensor*> by_name;
 
     const Tensor* find(const std::string& name) const {
@@ -257,6 +267,9 @@ struct Weights {
         g.norm_epsilon = config.rms_norm_epsilon;
         g.clamp = own.relu_clamp;
 
+        if (!find("token_embd.weight") && find("mtp.proj.weight"))
+            throw std::runtime_error("this file holds only a mistral5 draft block: open the model "
+                                     "itself, with this file as --mtp-model");
         const auto& table = require("token_embd.weight");
         if (table.shape.size() != 2 || table.shape[0] != g.hidden)
             throw std::runtime_error("mistral5 token_embd.weight has an unexpected shape");
@@ -315,6 +328,42 @@ struct Weights {
             block.down = matrix(block.prefix + "ffn_down_shexp.weight", block.feed_hidden, g.hidden);
             load_experts(block.prefix, experts);
         }
+        if (find("mtp.proj.weight")) load_draft(config);
+    }
+
+    // The draft block of an attached GGUF (adapt_draft_gguf).
+    void load_draft(const ModelConfig& config) {
+        const auto& own = config.mistral5;
+        const auto& g = geometry;
+        auto& block = draft.block;
+        block.prefix = "mtp.";
+        block.layout = {Mixer::attention, Feed::experts};
+        draft.proj = matrix("mtp.proj.weight", 2 * static_cast<std::size_t>(g.hidden), g.hidden);
+        draft.embed_norm = vector("mtp.embed_norm.weight", g.hidden);
+        draft.hidden_norm = vector("mtp.hidden_norm.weight", g.hidden);
+        draft.out_norm = vector("mtp.out_norm.weight", g.hidden);
+        block.mixer_norm = vector("mtp.attn_norm.weight", g.hidden);
+        load_attention(block.prefix, block.mixer);
+        block.feed_norm = vector("mtp.ffn_norm.weight", g.hidden);
+        auto& experts = block.experts;
+        experts.latent = own.latent_size;
+        experts.hidden = config.expert_intermediate_size;
+        experts.count = config.expert_count;
+        experts.used = config.expert_used_count;
+        experts.scale = own.expert_scale;
+        experts.clamp = own.relu_clamp;
+        block.shortcut_norm = vector("mtp.moe_sc_norm.weight", g.hidden);
+        block.router = matrix("mtp.ffn_gate_inp.weight", g.hidden, experts.count);
+        block.router_bias = vector("mtp.ffn_exp_probs_b", experts.count);
+        block.latent_down = matrix("mtp.moe_down_proj.weight", g.hidden, experts.latent);
+        block.latent_norm = vector("mtp.moe_up_norm.weight", experts.latent);
+        block.latent_up = matrix("mtp.moe_up_proj.weight", experts.latent, g.hidden);
+        const auto& shared = require("mtp.ffn_up_shexp.weight");
+        block.feed_hidden = shared.shape.size() == 2 ? static_cast<std::uint32_t>(shared.shape[1]) : 0;
+        block.up = matrix("mtp.ffn_up_shexp.weight", g.hidden, block.feed_hidden);
+        block.down = matrix("mtp.ffn_down_shexp.weight", block.feed_hidden, g.hidden);
+        load_experts(block.prefix, experts);
+        draft.present = true;
     }
 };
 
@@ -989,6 +1038,57 @@ int flyweight_v2_mistral5_eval_embedded(FlyweightV2Mistral5Runtime* runtime, std
             }
         }
         runtime->broken[slot] = 0;
+        return 0;
+    });
+}
+
+int flyweight_v2_mistral5_eval_pair(FlyweightV2Mistral5Runtime* runtime, std::uint32_t slot,
+                                    const std::uint32_t* tokens, float* logits) {
+    return guarded([&] {
+        if (!runtime || !tokens || !logits) throw std::runtime_error("invalid mistral5 eval arguments");
+        runtime->check_slot(slot);
+        if (!runtime->device || !runtime->device->pairs())
+            throw std::runtime_error("mistral5 cannot check a guess on this device");
+        if (runtime->broken[slot])
+            throw std::runtime_error("this mistral5 sequence failed mid-evaluation; reset it first");
+        for (int t = 0; t < 2; ++t)
+            if (tokens[t] >= runtime->weights.geometry.vocab)
+                throw std::runtime_error("mistral5 token id is out of range");
+        const auto position = runtime->position(slot);
+        if (position > runtime->capacity || runtime->capacity - position < 2)
+            throw std::runtime_error("mistral5 context is full");
+        runtime->broken[slot] = 1;
+        runtime->device->run_pair(slot, tokens, logits);
+        runtime->broken[slot] = 0;
+        return 0;
+    });
+}
+
+int flyweight_v2_mistral5_drafts(const FlyweightV2Mistral5Runtime* runtime) {
+    return runtime && runtime->device && runtime->device->drafts() ? 1 : 0;
+}
+
+int flyweight_v2_mistral5_guess(FlyweightV2Mistral5Runtime* runtime, std::uint32_t slot,
+                                std::uint32_t token, std::uint32_t* next, float* probability) {
+    return guarded([&] {
+        if (!runtime || !next || !probability) throw std::runtime_error("invalid mistral5 guess arguments");
+        runtime->check_slot(slot);
+        if (!runtime->device) throw std::runtime_error("mistral5 has no draft block to guess with");
+        if (runtime->broken[slot])
+            throw std::runtime_error("this mistral5 sequence failed mid-evaluation; reset it first");
+        if (token >= runtime->weights.geometry.vocab)
+            throw std::runtime_error("mistral5 token id is out of range");
+        runtime->device->guess(slot, token, *next, *probability);
+        return 0;
+    });
+}
+
+int flyweight_v2_mistral5_take_back(FlyweightV2Mistral5Runtime* runtime, std::uint32_t slot) {
+    return guarded([&] {
+        if (!runtime) throw std::runtime_error("invalid mistral5 runtime");
+        runtime->check_slot(slot);
+        if (!runtime->device) throw std::runtime_error("mistral5 has no guess to take back");
+        runtime->device->take_back(slot);
         return 0;
     });
 }

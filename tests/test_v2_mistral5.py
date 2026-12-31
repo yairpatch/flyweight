@@ -8,7 +8,8 @@ import pytest
 
 from flyweight.v2 import Mistral5Runtime, V2Error, V2Model, mistral5_cache_types
 from tests.mistral5_gguf_fixture import (
-    make_spec, reference_logits, truncate_to_bf16, write_checkpoint, write_gguf,
+    make_draft, make_spec, reference_logits, truncate_to_bf16, write_checkpoint, write_draft_gguf,
+    write_gguf,
 )
 
 # float32 against float64 over a whole toy model; the observed error is 3e-6.
@@ -246,3 +247,117 @@ def test_what_the_other_layouts_could_get_wrong_is_named(
 ])
 def test_cache_types_resolve_auto_and_keep_the_rest(asked, capacity, given):
     assert mistral5_cache_types(*asked, capacity) == given
+
+
+def test_a_draft_file_opens_beside_its_model(tmp_path):
+    """The CPU runtime does not guess with it, and answers as without it."""
+    spec = make_spec(pattern="ME*E")
+    tokens = _tokens(spec, 12)
+    model = V2Model(write_gguf(tmp_path / "m.gguf", spec),
+                    mtp_model=write_draft_gguf(tmp_path / "mtp.gguf", make_draft(spec)))
+    with Mistral5Runtime(model, capacity=16, mode="cpu", draft=True) as runtime:
+        assert not runtime.drafts
+        assert _error(runtime.eval(tokens), reference_logits(spec, tokens)[-1]) < 3e-5
+        with pytest.raises(V2Error, match="no draft block"):
+            runtime.guess(tokens[0])
+
+
+def test_a_draft_file_is_not_a_model(tmp_path):
+    path = write_draft_gguf(tmp_path / "mtp.gguf", make_draft(make_spec(pattern="ME*E")))
+    with pytest.raises(V2Error, match="only a mistral5 draft block"):
+        Mistral5Runtime(V2Model(path), capacity=16, mode="cpu")
+
+
+@pytest.mark.parametrize("change", [{"hidden": 128}, {"experts": 16}, {"latent": 64}])
+def test_a_draft_file_of_another_model_is_refused(tmp_path, change):
+    spec = make_spec(pattern="ME*E")
+    other = make_draft(make_spec(pattern="ME*E", **change))
+    path, draft = write_gguf(tmp_path / "m.gguf", spec), write_draft_gguf(tmp_path / "mtp.gguf", other)
+    with pytest.raises(V2Error, match="does not match|unexpected shape"):
+        Mistral5Runtime(V2Model(path, mtp_model=draft), capacity=16, mode="cpu")
+
+
+class _Scripted(Mistral5Runtime):
+    """Mistral5Runtime.advance over a reply known beforehand: `guesses` maps a
+    position to (token, chance) and every other guess is unsure."""
+
+    def __init__(self, reply, guesses):
+        self.reply, self.guesses, self.held, self.log = reply, guesses, [], []
+        self.drafts, self._draft_gain, self._draft_rest, self.slot_count = True, 0.0, 0, 1
+        self.asked = 0
+
+    def __del__(self): pass
+    def close(self): pass
+    def set_progress(self, callback): pass
+    def reset(self, slot=0): self.held.clear()
+
+    def eval_into(self, tokens, slot=0, embedded=None):
+        self.held += tokens
+
+    def guess(self, token, slot=0):
+        self.asked += 1
+        return self.guesses.get(len(self.held), (0, 0.1))
+
+    def eval_pair(self, token, guess, slot=0):
+        self.held += [token, guess]
+        self.log.append(guess)
+
+    def keep_guess(self): self.log.append("kept")
+
+    def take_back(self, slot=0):
+        self.held.pop()
+        self.log.append("taken back")
+
+    def sample(self, config=None, generated=None):
+        return self.reply[len(generated)]
+
+
+def _drive(runtime, *, remaining, stops=(), events=None):
+    """The server's step loop over `runtime`, on token 7 behind an empty slot."""
+    from flyweight.v2_server import BailingEngine, _BailingActive
+
+    engine = object.__new__(BailingEngine)
+    engine.runtime, engine._slot_tokens, sent = runtime, [[]], []
+
+    def emit(task_id, event):
+        sent.append(event)
+        return events is None or len(sent) < events
+
+    engine._emit = emit
+    task = _BailingActive(1, 0, 7, set(stops), None, remaining)
+    while not engine._step(task):
+        pass
+    assert engine._slot_tokens[0] == runtime.held
+    return [event[1] for event in sent if event[0] == "token"], sent[-1][0]
+
+
+def test_the_server_takes_two_tokens_where_a_guess_holds():
+    reply = [11, 12, 13, 14, 15, 16]
+    runtime = _Scripted(reply, {0: (11, 0.9), 2: (99, 0.9), 3: (14, 0.6)})
+    assert _drive(runtime, remaining=6) == (reply, "done")
+    assert runtime.log == [11, "kept", 99, "taken back"]   # 0.6 is not worth a try
+    assert runtime.held == [7, *reply]
+
+
+def test_a_reply_ends_where_it_would_without_guesses():
+    # The end token is not evaluated, guessed or not.
+    runtime = _Scripted([11, 2, 13], {1: (2, 0.99)})
+    assert _drive(runtime, remaining=9, stops=[2]) == ([11, 2], "done")
+    assert runtime.log == [] and runtime.held == [7, 11]
+    # The budget: nothing is guessed behind the last token.
+    runtime = _Scripted([11, 12, 13], {0: (11, 0.99), 2: (13, 0.99)})
+    assert _drive(runtime, remaining=3) == ([11, 12, 13], "done")
+    assert runtime.held == [7, 11, 12, 13] and runtime.asked == 1
+    # A client that leaves between a pass's two tokens.
+    runtime = _Scripted([11, 12, 13], {0: (11, 0.99)})
+    assert _drive(runtime, remaining=3, events=1) == ([11], "token")
+    assert runtime.held == [7, 11]
+
+
+def test_drafting_rests_where_guesses_do_not_pay():
+    runtime = _Scripted([5] * 400, {})
+    _drive(runtime, remaining=400)
+    assert runtime.asked < 200
+    good = _Scripted([5] * 400, {at: (5, 0.9) for at in range(400)})
+    _drive(good, remaining=400)
+    assert good.asked == 200

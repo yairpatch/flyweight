@@ -1656,6 +1656,16 @@ def _benchmark_bailing_generate(runtime, prompt, tokens, config):
     started = time.perf_counter()
     step = prompt
     runtime.reset()
+    if getattr(runtime, "drafts", False):
+        runtime.eval_into(prompt)
+        generated.append(runtime.sample(config))
+        arrivals.append(time.perf_counter() - started)
+        while len(generated) < tokens:
+            found = runtime.advance(generated[-1], lambda: runtime.sample(config),
+                                    room=tokens - len(generated))
+            generated += found
+            arrivals += [time.perf_counter() - started] * len(found)
+        return generated, arrivals, time.perf_counter() - started
     for _ in range(tokens):
         runtime.eval_into(step)
         token = runtime.sample(config)
@@ -1712,6 +1722,7 @@ def _plan(args: argparse.Namespace) -> int:
                     cache_type_k=cache_type_k, cache_type_v=cache_type_v,
                     image_max_tokens=image_tokens if has_vision else 0,
                     vision_model=vision_source,
+                    draft=bool(args.mtp_model and args.mtp_drafts > 0),
                 ) as mistral5:
                     stats, cache_types = mistral5.stats, mistral5.cache_types
             finally:
@@ -1798,6 +1809,7 @@ def _benchmark(args: argparse.Namespace) -> int:
                 model, capacity=args.context, device=getattr(args, "device", 0),
                 expert_cache_bytes=getattr(args, "gpu_cache_mib", 0) * 1024**2,
                 cache_type_k=cache_type_k, cache_type_v=cache_type_v,
+                draft=bool(args.mtp_model and args.mtp_drafts > 0),
             )
             prepare_seconds = time.perf_counter() - started
             try:

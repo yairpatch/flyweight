@@ -400,6 +400,8 @@ _SHARED_NAMES = {
     "idx_q_norm.bias": ("indexer.q_norm.bias",) * 2,
     "idx_k_norm.weight": ("indexer.k_norm.weight",) * 2,
     "idx_k_norm.bias": ("indexer.k_norm.bias",) * 2,
+    **{f"nextn.{name}.weight": (f"nextn.{name}.weight",) * 2 for name in (
+        "eh_proj", "enorm", "hnorm", "shared_head_norm")},
 }
 
 
@@ -613,6 +615,30 @@ def write_gguf(path: Path | str, spec: Mistral5Spec, *, expert_type: int = MXFP4
     header += b"\0" * (-len(header) % ALIGNMENT)
     Path(path).write_bytes(header + data)
     return Path(path)
+
+
+def make_draft(spec: Mistral5Spec, seed: int = 23) -> Mistral5Spec:
+    """A draft block for `spec`: an attention block with experts, blk.0, on a
+    plain residual, and the nextn.* tensors around it."""
+    same = {name: getattr(spec, name) for name in (
+        "hidden", "heads", "kv_heads", "head_dim", "index_heads", "index_dim", "index_top_k",
+        "experts", "used", "latent", "expert_hidden", "expert_scale", "clamp", "epsilon")}
+    draft = make_spec(seed, pattern="*E", **same)
+    for name in list(draft.tensors):
+        if name.startswith("output") or name.endswith(
+                ("_read.weight", "_write.weight", "_retain.weight")):
+            del draft.tensors[name]
+    random, n = np.random.default_rng(seed + 1), spec.hidden
+    draft.tensors["blk.0.nextn.eh_proj.weight"] = (
+        random.standard_normal((n, 2 * n)) / np.sqrt(n)).astype(np.float32)
+    for name in ("enorm", "hnorm", "shared_head_norm"):
+        draft.tensors[f"blk.0.nextn.{name}.weight"] = random.uniform(0.5, 1.5, n).astype(np.float32)
+    return draft
+
+
+def write_draft_gguf(path: Path | str, draft: Mistral5Spec) -> Path:
+    """The draft block in a file of its own, as llama.cpp's converter writes it."""
+    return write_gguf(path, draft, layout="llama")
 
 
 def _q8_0_blocks(values: np.ndarray) -> bytes:
@@ -978,12 +1004,18 @@ def mx8_round(x: np.ndarray) -> np.ndarray:
 def reference_logits(
     spec: Mistral5Spec, tokens: list[int], cache_types: tuple[str, str] = ("f32", "f32"),
     embedded: tuple[list[int], np.ndarray] | None = None, mx_experts: bool = False,
+    draft: Mistral5Spec | None = None,
 ) -> np.ndarray:
     """float64 logits for every position: [tokens, vocabulary]. `embedded`,
     (positions, rows), replaces those tokens' embeddings. `mx_experts` rounds
-    the routed experts' inputs to MXFP8 (mx8_round), as the MX kernel does."""
+    the routed experts' inputs to MXFP8 (mx8_round), as the MX kernel does.
+    With `draft`, its logits too: row t guesses token t + 2 (the last row has
+    no next token and means nothing)."""
     quantize = mx8_round if mx_experts else (lambda x: x)
     w = {name: values.astype(np.float64) for name, values in spec.tensors.items()}
+    if draft is not None:
+        w |= {name.replace("blk.0.", "mtp."): values.astype(np.float64)
+              for name, values in draft.tensors.items() if name.startswith("blk.0.")}
     count = len(tokens)
     inputs = w["token_embd.weight"][tokens]
     if embedded is not None:
@@ -1084,4 +1116,18 @@ def reference_logits(
             update = update + routed(stem, before)
         lanes = write(stem + "ffn", update)
     hidden = _rms(read(w["output_wide_read.weight"]), w["output_norm.weight"], spec.epsilon)
-    return hidden @ w["output.weight"].T
+    logits = hidden @ w["output.weight"].T
+    if draft is None:
+        return logits
+
+    def norm(name, x):
+        return _rms(x, w[f"mtp.{name}.weight"], spec.epsilon)
+
+    following = np.concatenate([inputs[1:], np.zeros((1, spec.hidden))])
+    x = np.concatenate([norm("nextn.enorm", following), norm("nextn.hnorm", hidden)], -1)
+    x = x @ w["mtp.nextn.eh_proj.weight"].T
+    experts = routed("mtp.", norm("moe_sc_norm", x))
+    x = x + attend("mtp.", norm("attn_norm", x))
+    shared = activate(norm("ffn_norm", x) @ w["mtp.ffn_up_shexp.weight"].T)
+    x = x + shared @ w["mtp.ffn_down_shexp.weight"].T + experts
+    return logits, norm("nextn.shared_head_norm", x) @ w["output.weight"].T
