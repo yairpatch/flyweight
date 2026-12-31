@@ -58,10 +58,13 @@ public:
     }
 
     ~DeviceForward() {
+        if (route_trace_) std::fclose(route_trace_);
         if (stream_) flyweight_gpu_stream_sync(stream_);
         if (copy_stream_) flyweight_gpu_stream_sync(copy_stream_);
         if (expert_stream_) flyweight_gpu_stream_sync(expert_stream_);
         for (const auto graph : graphs_)
+            if (graph && graph != kNoGraph) flyweight_gpu_graph_destroy(graph);
+        for (const auto graph : bell_.graphs)
             if (graph && graph != kNoGraph) flyweight_gpu_graph_destroy(graph);
         for (const auto event : events_) flyweight_gpu_event_destroy(event);
         for (const auto pointer : device_memory_) flyweight_gpu_free(pointer);
@@ -101,6 +104,10 @@ public:
                 forward(sequences_[slot], tokens + at, take, at + take == count ? logits : nullptr,
                         embedded, static_cast<std::uint32_t>(at));
             }
+            // Before the lent slots are filled again, which goes by score.
+            if (logits) rank_for_reply();
+            give_back();
+            if (logits) load_for_reply();
             return;
         }
         for (int at = 0; at < count; at += chunk_) {
@@ -108,6 +115,10 @@ public:
             const int take = std::min(chunk_, count - at);
             forward(sequences_[slot], tokens + at, take, at + take == count ? logits : nullptr,
                     embedded, static_cast<std::uint32_t>(at));
+        }
+        if (logits && count > 1) {
+            rank_for_reply();
+            load_for_reply();
         }
     }
 
@@ -319,6 +330,14 @@ private:
     std::vector<std::uint64_t> pending_;   // slot -> upload to wait for, or 0
     std::vector<double> score_;
     double tick_ = 1.0;
+    // What rank_for_reply goes by, by expert key: the uses of decoded tokens,
+    // counted like score_ in units that grow (reply_tick_), and those of the
+    // prompt being read and of its last kTailRows tokens.
+    std::vector<double> reply_uses_;
+    double reply_tick_ = 1.0, reply_words_ = 0.0;
+    std::vector<float> prompt_uses_, tail_uses_;
+    std::uint64_t prompt_rows_ = 0, tail_rows_ = 0;
+    bool reply_rank_ = true, ranked_ = false;
     std::vector<RingEntry> ring_;
     std::size_t ring_next_ = 0;
     HostExperts host_experts_;
@@ -345,6 +364,10 @@ private:
         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
     std::unique_ptr<VisionTower> vision_;
+    std::FILE* route_trace_ = [] {
+        const char* path = std::getenv("FLYWEIGHT_MISTRAL5_ROUTE_TRACE");
+        return path && *path ? std::fopen(path, "wb") : nullptr;
+    }();
 
     // A one-row forward queues the same kernels with the same arguments
     // every token, but for attention, which depends on the position, and the
@@ -387,6 +410,14 @@ private:
     // computing it for a few tokens: a newcomer has to be ahead by that many.
     static constexpr double kAdmitMargin = 4.0;
     static constexpr int kAdmitPerChunk = 8;
+    // Ranking for a reply: prompts of fewer tokens leave the cache alone.
+    static constexpr int kRankRows = 64, kTailRows = 16;
+    static constexpr double kReplyHalfLife = 1000.0, kTailWeight = 0.3, kPromptWeight = 0.2;
+    // The uses a token an expert has to be ahead by to be swapped in, and how
+    // many tokens of use the ranking stands for beside the reply's own: as many
+    // as make that lead kAdmitMargin uses, or decoding would admit at once
+    // what the swap has just left out.
+    static constexpr double kSwapMargin = 0.05, kRankedWords = kAdmitMargin / kSwapMargin;
 
     DeviceForward(const Weights& weights, const FlyweightV2Mistral5Options& options,
                   std::uint32_t capacity)
@@ -775,6 +806,8 @@ private:
     // least used experts. The free list keeps only slots that stay.
     template <typename Leaving>
     void vacate(const Leaving& leaving) {
+        settle_admissions();
+        bell_.table_stale = true;
         // Nothing queued may still read or write a slot that moves.
         for (const auto stream : {stream_, copy_stream_, expert_stream_})
             check(flyweight_gpu_stream_sync(stream), "finish before moving experts");
@@ -787,14 +820,7 @@ private:
             if (!leaving(slot_of_[key])) outside.push_back(key);
         std::sort(outside.begin(), outside.end(),
                   [&](int a, int b) { return score_[a] > score_[b]; });
-        const auto evict = [&](int key) {
-            slot_of_[key] = -1;
-            const int at = resident_at_[key];
-            resident_[at] = resident_.back();
-            resident_at_[resident_[at]] = at;
-            resident_.pop_back();
-            resident_at_[key] = -1;
-        };
+        const auto evict = [&](int key) { forget(key); };
         // A slot outside for something that has to leave: a spare one, or the
         // weakest resident's when `score` beats it (a ring entry always does).
         const auto room = [&](double score) {
@@ -932,6 +958,7 @@ private:
     // Allocate up to `count` of the yielded segments again and fill them.
     // Returns how many came back.
     int grow(int count) {
+        settle_admissions();
         int taken = 0;
         for (; taken < count; ++taken) {
             const int segment = static_cast<int>(segments_.size()) - yielded_;
@@ -960,6 +987,74 @@ private:
         workspace(base_chunk_, true, base_region_);
         refill();
     }
+    // A prompt is mostly file contents, which route to other experts than the
+    // reply does. So once it is read, the experts are ranked for the reply:
+    // by what earlier replies used, the prompt's last tokens and the whole
+    // prompt, each as uses a token. Replayed over an agent session's routes
+    // the cache then held 47-59% of a reply's experts instead of 25-41%.
+    // FLYWEIGHT_MISTRAL5_REPLY_RANK=0 keeps the prompt's own ranking, the
+    // default where some of the cached experts are not MXFP4.
+    void rank_for_reply() {
+        ranked_ = false;
+        const auto rows = static_cast<double>(prompt_rows_), tail = static_cast<double>(tail_rows_);
+        prompt_rows_ = tail_rows_ = 0;
+        if (!device_experts_ || !reply_rank_ || rows < kRankRows) {
+            std::fill(prompt_uses_.begin(), prompt_uses_.end(), 0.0f);
+            std::fill(tail_uses_.begin(), tail_uses_.end(), 0.0f);
+            return;
+        }
+        const double words = reply_words_ / reply_tick_;
+        // A reply of a few words says little yet.
+        const double reply_weight = words / (words + 8.0);
+        const double sum = reply_weight + kTailWeight + kPromptWeight;
+        for (std::size_t key = 0; key < score_.size(); ++key) {
+            const double reply = words > 0 ? reply_uses_[key] / reply_words_ : 0.0;
+            const double rate = (reply_weight * reply + kTailWeight * tail_uses_[key] / tail +
+                                 kPromptWeight * prompt_uses_[key] / rows) / sum;
+            score_[key] = rate * kRankedWords * tick_;
+            prompt_uses_[key] = tail_uses_[key] = 0.0f;
+        }
+        ranked_ = true;
+    }
+    // Swap the cached experts the ranking puts last for the ones it puts
+    // first, as long as a reply of some thirty words earns the copy back.
+    void load_for_reply() {
+        if (!ranked_) return;
+        settle_admissions();
+        std::vector<int> in, out;
+        for (int key = 0; key < static_cast<int>(slot_of_.size()); ++key)
+            if (slot_of_[key] < 0 && score_[key] > 0) in.push_back(key);
+        out = resident_;
+        // Ties by key, so that the same requests keep the same experts.
+        std::sort(in.begin(), in.end(), [&](int a, int b) {
+            return score_[a] != score_[b] ? score_[a] > score_[b] : a < b; });
+        std::sort(out.begin(), out.end(), [&](int a, int b) {
+            return score_[a] != score_[b] ? score_[a] < score_[b] : a < b; });
+        const double margin = kSwapMargin * kRankedWords * tick_;
+        std::size_t count = 0;
+        while (count < in.size() && count < out.size() &&
+               score_[in[count]] > score_[out[count]] + margin) ++count;
+        if (!count) return;
+        // Nothing queued may still read a slot that is written over.
+        for (const auto stream : {stream_, copy_stream_, expert_stream_})
+            check(flyweight_gpu_stream_sync(stream), "finish before swapping experts");
+        std::fill(pending_.begin(), pending_.end(), 0);
+        for (std::size_t i = 0; i < count; ++i) {
+            free_slots_.push_back(slot_of_[out[i]]);
+            forget(out[i]);
+        }
+        in.resize(count);
+        load(in);
+    }
+    void forget(int key) {
+        slot_of_[key] = -1;
+        const int at = resident_at_[key];
+        resident_[at] = resident_.back();
+        resident_at_[resident_[at]] = at;
+        resident_.pop_back();
+        resident_at_[key] = -1;
+    }
+
     // Fill the free slots with the best scored experts not cached. Left
     // empty, they would be filled by decoding instead, an upload in the way
     // of each token that misses.
@@ -973,6 +1068,11 @@ private:
             keys.resize(free_slots_.size());
         }
         std::sort(keys.begin(), keys.end(), stronger);
+        load(keys);
+    }
+    // Copy `keys` into free slots, of which there are enough.
+    void load(const std::vector<int>& keys) {
+        bell_.table_stale = true;
         const double mark = timing_.on ? now() : 0.0;
         const int experts = static_cast<int>(expert_layers_[0]->count);
         constexpr int kParts = 8;
@@ -1208,15 +1308,17 @@ private:
             lend_max_ = rows > chunk ? rows : 0;
         }
         stage_host(std::max(chunk, lend_max_));
+        prepare_bell();
         std::fprintf(stderr,
                      "[flyweight] mistral5: GPU ready (dense %.1f GiB, %u sequence(s) %.2f GiB with "
                      "%s keys and %s values, room for %u of %zu experts, %.1f GiB, chunk %d in %.2f GiB, "
-                     "up to %d lent)\n",
+                     "up to %d lent%s)\n",
                      static_cast<double>(dense_bytes_) / (1ull << 30), slots,
                      static_cast<double>(sequence_bytes_) / (1ull << 30), type_name(key_type_),
                      type_name(value_type_), cache_slots_,
                      expert_total_, static_cast<double>(cache_slots_ * slot_bytes_) / (1ull << 30),
-                     chunk_, static_cast<double>(scratch) / (1ull << 30), lend_max_);
+                     chunk_, static_cast<double>(scratch) / (1ull << 30), lend_max_,
+                     bell_.on ? ", doorbell decode" : "");
         if (host_layers_)
             std::fprintf(stderr, "[flyweight] mistral5: the GPU caches MXFP4, IQ2 and IQ3 experts only; "
                                  "%zu of %zu expert layers run on the CPU\n",
@@ -1369,6 +1471,16 @@ private:
         slot_of_.assign(total, -1);
         resident_at_.assign(total, -1);
         score_.assign(total, 0.0);
+        reply_uses_.assign(total, 0.0);
+        prompt_uses_.assign(total, 0.0f);
+        tail_uses_.assign(total, 0.0f);
+        const char* rank_setting = std::getenv("FLYWEIGHT_MISTRAL5_REPLY_RANK");
+        // An IQ expert takes the device about five times what an MXFP4 one
+        // does (mistral5_expert_rows), more than the host needs for it beside
+        // the mixer: caching more of them made decoding slower.
+        reply_rank_ = rank_setting ? rank_setting[0] != '0'
+            : std::all_of(expert_layers_.begin(), expert_layers_.end(), [](const auto* layer) {
+                  return layer->up_type == kMxfp4Type && layer->down_type == kMxfp4Type; });
         pending_.assign(cache_slots_ + kRing, 0);
         for (int s = static_cast<int>(cache_slots_) - 1; s >= 0; --s) free_slots_.push_back(s);
         auto* stage = alloc_host<std::uint8_t>(kRing * slot_bytes_);
@@ -1559,6 +1671,8 @@ private:
         const bool step = timing_.on && count == 1;
         const double started = timing_.on ? now() : 0.0;
         if (timed || step) timing_ = Timing{true};
+        const bool bell = bell_.on && count == 1 && logits && !lent_slots_;
+        if (!bell) settle_admissions();
         const auto stride = row_bytes(w_.embedding.type, n);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(matvec_threads()) if (count >= 32)
@@ -1581,6 +1695,29 @@ private:
         if (tick_ > 1e100) {
             for (auto& score : score_) score /= tick_;
             tick_ = 1.0;
+        }
+        if (count == 1) {
+            reply_tick_ *= std::exp2(1.0 / kReplyHalfLife);
+            if (reply_tick_ > 1e100) {
+                for (auto& uses : reply_uses_) uses /= reply_tick_;
+                reply_words_ /= reply_tick_;
+                reply_tick_ = 1.0;
+            }
+            reply_words_ += reply_tick_;
+        } else {
+            // The tail is the last chunk's: a later one starts it over.
+            prompt_rows_ += count;
+            tail_rows_ = std::min(count, kTailRows);
+            std::fill(tail_uses_.begin(), tail_uses_.end(), 0.0f);
+        }
+        if (bell) {
+            try {
+                forward_bell(sequence, logits, started);
+            } catch (...) {
+                release_bell();
+                throw;
+            }
+            return;
         }
         int admissions = kAdmitPerChunk;
 
@@ -1659,29 +1796,398 @@ private:
         const double queued = step ? now() : 0.0;
         check(flyweight_gpu_stream_sync(stream_), "finish the forward");
         std::memcpy(logits, stage_logits_, bytes);
-        if (step) {
-            const double done = now();
-            steps_.total += done - started;
-            steps_.tail += done - queued;
-            steps_.routes += timing_.routes;
-            steps_.host += timing_.host;
-            steps_.stage += timing_.stage + timing_.ring;
-            steps_.uploads += timing_.uploads;
-            if (++steps_.tokens == 128) {
-                const double ms = 1000.0 / steps_.tokens;
-                const auto hits = hits_ - steps_.hits, misses = misses_ - steps_.misses;
-                std::fprintf(stderr, "[flyweight] mistral5 timing: 128 steps of %.2f ms; waits for routes "
-                             "%.2f, computes experts %.2f, waits for the logits %.2f, stages %.1f experts %.2f, "
-                             "queues %.2f; %.1f%% of the experts cached\n",
-                             steps_.total * ms, steps_.routes * ms, steps_.host * ms, steps_.tail * ms,
-                             steps_.uploads * ms / 1000.0, steps_.stage * ms,
-                             (steps_.total - steps_.routes - steps_.host - steps_.tail - steps_.stage) * ms,
-                             hits + misses ? 100.0 * hits / (hits + misses) : 0.0);
-                steps_ = StepTiming{};
-                steps_.hits = hits_;
-                steps_.misses = misses_;
+        if (step) count_step(started, queued);
+    }
+
+    void count_step(double started, double queued) {
+        const double done = now();
+        steps_.total += done - started;
+        steps_.tail += done - queued;
+        steps_.routes += timing_.routes;
+        steps_.host += timing_.host;
+        steps_.stage += timing_.stage + timing_.ring;
+        steps_.uploads += timing_.uploads;
+        if (++steps_.tokens < 128) return;
+        const double ms = 1000.0 / steps_.tokens;
+        const auto hits = hits_ - steps_.hits, misses = misses_ - steps_.misses;
+        std::fprintf(stderr, "[flyweight] mistral5 timing: 128 steps of %.2f ms; waits for routes "
+                     "%.2f, computes experts %.2f, waits for the logits %.2f, stages %.1f experts %.2f, "
+                     "queues %.2f; %.1f%% of the experts cached\n",
+                     steps_.total * ms, steps_.routes * ms, steps_.host * ms, steps_.tail * ms,
+                     steps_.uploads * ms / 1000.0, steps_.stage * ms,
+                     (steps_.total - steps_.routes - steps_.host - steps_.tail - steps_.stage) * ms,
+                     hits + misses ? 100.0 * hits / (hits + misses) : 0.0);
+        steps_ = StepTiming{};
+        steps_.hits = hits_;
+        steps_.misses = misses_;
+    }
+
+    // --- The decode doorbell --------------------------------------------------
+    //
+    // The forward above asks the host where each layer's experts are, so a
+    // token stops 28 times until the routes have come over, been looked up and
+    // the kernels been queued; under WDDM that was a third of a token. Here the
+    // device looks them up itself (mistral5_bell_publish), rings a word in
+    // mapped memory, and waits for the host's sums only where it adds them
+    // (mistral5_bell_wait). Nothing the host queues depends on the routes: the
+    // whole token goes out as a few graphs, cut at the attention mixers, whose
+    // arguments move with the position. FLYWEIGHT_DOORBELL=0 turns it off.
+    //
+    // The experts a token moves into the cache are chosen once its last layer
+    // is served, and copied while the device finishes the token. The device
+    // table names them at the start of the second token after, whatever the
+    // copies took, so that a run repeats. Nothing overwrites an expert on its
+    // way out before that: it only then gives its slot to the ring.
+
+    // Mapped block: the device's ring, the host's answer, then the layer's
+    // routes, mask, latents and sums, table changes and the logits.
+    static constexpr std::uint64_t kBellFlag = 64, kBellIds = 128, kBellWeights = 384,
+                                   kBellMask = 640, kBellKeys = 704, kBellMatrices = 1024,
+                                   kBellVectors = 2048;
+    static constexpr int kBellRoutes = 64;
+    struct Admission { int key, victim, slot; RingEntry* entry; };
+    struct Bell {
+        bool on = false, table_stale = true, seq_stale = true;
+        std::uint8_t* host = nullptr;
+        std::uint64_t device = 0, latents = 0, sums = 0, logits = 0;    // offsets but the first
+        std::uint64_t* table_stage = nullptr;
+        std::uint32_t* seq_stage = nullptr;
+        std::uint64_t table = 0, seq = 0, ups = 0, downs = 0, rows = 0, loaded = 0;
+        std::uint32_t rung = 0;             // the ring of the last token's last layer
+        std::vector<std::size_t> layers;    // blocks with routed experts, in order
+        std::vector<std::uint64_t> graphs;  // per sequence and span
+        std::vector<Admission> waiting, latest;
+        std::vector<std::uint8_t> moving;   // by key: on its way in or out
+        std::vector<int> misses;
+    } bell_;
+
+    void prepare_bell() {
+        const char* setting = std::getenv("FLYWEIGHT_DOORBELL");
+        if ((setting && setting[0] == '0') || flyweight_backend_is_cpu() || flyweight_gpu_is_hip() ||
+            !device_experts_ || host_layers_ || !cache_slots_ ||
+            !flyweight_gpu_kernel_available("mistral5_bell_publish") ||
+            !flyweight_gpu_kernel_available("mistral5_bell_wait") ||
+            !flyweight_gpu_kernel_available("mistral5_bell_apply") ||
+            !flyweight_gpu_kernel_available("qwen_copy_vector"))
+            return;
+        const std::uint64_t latent = expert_layers_[0]->latent, total = slot_of_.size();
+        for (const auto* layer : expert_layers_)
+            if (layer->used > kBellRoutes || latent % 4) return;
+        bell_.latents = kBellVectors;
+        bell_.sums = bell_.latents + align(latent * sizeof(float));
+        bell_.logits = bell_.sums + align(latent * sizeof(float));
+        void* host = nullptr;
+        if (flyweight_gpu_host_alloc_mapped(bell_.logits + w_.geometry.vocab * sizeof(float), &host,
+                                            &bell_.device) != 0 || !host)
+            return;
+        host_memory_.push_back(host);
+        bell_.host = static_cast<std::uint8_t*>(host);
+        bell_.table_stage = alloc_host<std::uint64_t>(total);
+        bell_.seq_stage = alloc_host<std::uint32_t>(1);
+        bell_.table = alloc(total * 8);
+        bell_.seq = alloc(256);
+        bell_.ups = alloc(kBellRoutes * 8);
+        bell_.downs = alloc(kBellRoutes * 8);
+        bell_.rows = alloc(kBellRoutes * 4);
+        check(flyweight_gpu_memset(bell_.rows, 0, kBellRoutes * 4, stream_), "clear rows");
+        bell_.loaded = create_event();
+        bell_.moving.assign(total, 0);
+        for (std::size_t b = 0; b < blocks_.size(); ++b)
+            if (blocks_[b].expert_layer >= 0) bell_.layers.push_back(b);
+        bell_.on = true;
+    }
+    template <typename T> T* bell_at(std::uint64_t offset) const {
+        return reinterpret_cast<T*>(bell_.host + offset);
+    }
+    volatile std::uint32_t& bell_word(std::uint64_t offset) const {
+        return *reinterpret_cast<volatile std::uint32_t*>(bell_.host + offset);
+    }
+
+    // Put admissions on the host's books, as the device table shows them or is
+    // about to.
+    void book(std::vector<Admission>& admissions) {
+        for (const auto& move : admissions) {
+            int slot = move.slot;
+            if (move.victim >= 0) {
+                slot = slot_of_[move.victim];
+                forget(move.victim);
+                bell_.moving[move.victim] = 0;
             }
+            bell_.moving[move.key] = 0;
+            slot_of_[move.key] = move.entry->slot;
+            resident_at_[move.key] = static_cast<int>(resident_.size());
+            resident_.push_back(move.key);
+            move.entry->slot = slot;
         }
+        admissions.clear();
+    }
+    // Before anything but a doorbell token uses or changes the cache.
+    void settle_admissions() {
+        if (!bell_.on) return;
+        bell_.table_stale = true;
+        book(bell_.waiting);
+        book(bell_.latest);
+    }
+
+    // The device's residency table for this token.
+    void update_table() {
+        if (bell_.seq_stale) {
+            *bell_.seq_stage = bell_.rung;
+            bell_word(0) = bell_.rung;
+            bell_word(kBellFlag) = bell_.rung;
+            check(flyweight_gpu_upload(bell_.seq, bell_.seq_stage, 4, stream_), "reset the doorbell");
+            bell_.seq_stale = false;
+        }
+        if (bell_.table_stale) {
+            book(bell_.waiting);
+            book(bell_.latest);
+            for (std::size_t key = 0; key < slot_of_.size(); ++key)
+                bell_.table_stage[key] = slot_of_[key] < 0 ? 0 : slot_address(slot_of_[key]);
+            // Whatever is still being copied has to be there first.
+            check(flyweight_gpu_event_record(bell_.loaded, copy_stream_), "record event");
+            check(flyweight_gpu_stream_wait_event(stream_, bell_.loaded), "wait for experts");
+            std::fill(pending_.begin(), pending_.end(), 0);
+            check(flyweight_gpu_upload(bell_.table, bell_.table_stage, slot_of_.size() * 8, stream_),
+                  "upload the expert table");
+            bell_.table_stale = false;
+            return;
+        }
+        if (!bell_.waiting.empty()) {
+            auto* keys = bell_at<std::int32_t>(kBellKeys);
+            auto* matrices = bell_at<std::uint64_t>(kBellMatrices);
+            int count = 0;
+            for (const auto& move : bell_.waiting) {
+                keys[count] = move.key;
+                matrices[count++] = slot_address(move.entry->slot);
+                pending_[move.entry->slot] = 0;
+                if (move.victim < 0) continue;
+                keys[count] = move.victim;
+                matrices[count++] = 0;
+            }
+            check(flyweight_gpu_stream_wait_event(stream_, bell_.waiting.back().entry->uploaded),
+                  "wait for an expert");
+            launch("mistral5_bell_apply", 1, 1, 64, 0, bell_.table, bell_.device + kBellKeys,
+                   bell_.device + kBellMatrices, count);
+            book(bell_.waiting);
+        }
+        std::swap(bell_.waiting, bell_.latest);
+    }
+
+    // A block up to its mixer: the routes, and the ring that hands the host
+    // the experts the device has not got.
+    void bell_route(std::size_t b) const {
+        const auto& block = blocks_[b];
+        const auto& layer = w_.blocks[b].experts;
+        read(0, 1, block.shortcut_read, block.shortcut_norm, input_);
+        project(block.router, input_, router_logits_, 1);
+        launch("mistral5_route", 1, 1, 256, 0, router_logits_, block.router_bias, ids_, weights_,
+               static_cast<int>(layer.count), static_cast<int>(layer.used), layer.scale);
+        project(block.latent_down, input_, latents_, 1);
+        launch("mistral5_bell_publish", 1, 1, 256, 0, ids_, weights_, latents_,
+               bell_.table + static_cast<std::uint64_t>(block.expert_layer) * layer.count * 8,
+               bell_.ups, bell_.downs, mask_, bell_.device + kBellIds, bell_.device + kBellWeights,
+               bell_.device + kBellMask, bell_.device + bell_.latents, bell_.device, bell_.seq,
+               down_offset_, static_cast<int>(layer.used), static_cast<int>(layer.latent),
+               static_cast<int>(layer.count));
+    }
+    // The block from a DeltaNet mixer on, or from behind an attention mixer.
+    void bell_block(std::size_t b, const BlockCache& cache) const {
+        const auto& block = blocks_[b];
+        const auto& layout = w_.blocks[b].layout;
+        if (layout.mixer == Mixer::delta) {
+            read(0, 1, block.mixer_lanes.read, block.mixer_norm, input_);
+            delta(block, cache, 1);
+            write(0, 1, block.mixer_lanes, 0);
+        }
+        if (layout.feed == Feed::none) return;
+        feed_forward(b, 0, 1);
+        if (layout.feed == Feed::dense) {
+            write(0, 1, block.feed_lanes, 0);
+            return;
+        }
+        const auto& layer = w_.blocks[b].experts;
+        const int L = static_cast<int>(layer.latent), F = static_cast<int>(layer.hidden);
+        const int used = static_cast<int>(layer.used);
+        const std::uint64_t none = 0;
+        launch("mistral5_expert_rows", tiles(F, 8), used, 256, 0, bell_.ups, bell_.rows, none, latents_,
+               expert_hidden_, L, F, 1, layer.clamp, static_cast<int>(layer.up_type));
+        launch("mistral5_expert_rows", tiles(L, 8), used, 256, 0, bell_.downs, none, none,
+               expert_hidden_, partial_, F, L, 0, 0.0f, static_cast<int>(layer.down_type));
+        launch("mistral5_bell_wait", 1, 1, 256, 0, bell_.device + kBellFlag, bell_.seq,
+               bell_.device + bell_.sums, host_sums_, L);
+        combine(b, 0, 1, host_sums_);
+        write(0, 1, block.feed_lanes, second_);
+    }
+
+    bool rang(std::uint32_t ring) const {
+        return static_cast<std::int32_t>(bell_word(0) - ring) >= 0;
+    }
+    // Compute what layer `index` of the token misses, once it has rung.
+    void serve(std::size_t index, std::uint32_t ring) {
+        const std::size_t b = bell_.layers[index];
+        const auto& layer = w_.blocks[b].experts;
+        double mark = timing_.on ? now() : 0.0;
+        // A ring that is slow to come is work Windows has not submitted, which
+        // a query pushes out, or a stream that failed.
+        double asked = 0.0;
+        for (std::uint32_t spins = 1; !rang(ring); ++spins) {
+            qwen_cpu_relax();
+            if (spins & 1023u) continue;
+            const double t = now();
+            if (t - asked < 0.002) continue;
+            asked = t;
+            const int state = flyweight_gpu_stream_query(stream_);
+            if (state != 1 && !rang(ring))
+                throw std::runtime_error("mistral5 GPU error: an expert layer never asked for its experts");
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (timing_.on) { const double t = now(); timing_.routes += t - mark; mark = t; }
+        const auto* ids = bell_at<const std::int32_t>(kBellIds);
+        const auto* mask = bell_at<const std::uint8_t>(kBellMask);
+        const int used = static_cast<int>(layer.used);
+        for (int k = 0; k < used; ++k)
+            if (ids[k] < 0 || ids[k] >= static_cast<int>(layer.count))
+                throw std::runtime_error("mistral5 router returned an invalid expert");
+        int routed[kBellRoutes];
+        std::uint8_t cached[kBellRoutes];
+        std::copy(ids, ids + used, routed);
+        std::copy(mask, mask + used, cached);
+        host_experts_.run(layer, 1, routed, bell_at<const float>(kBellWeights), cached,
+                          bell_at<const float>(bell_.latents), bell_at<float>(bell_.sums));
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        bell_word(kBellFlag) = ring;
+        if (timing_.on) timing_.host += now() - mark;
+        // The books, while the device goes on.
+        if (route_trace_) {
+            const std::int32_t head[3] = {static_cast<std::int32_t>(b), 1, used};
+            std::fwrite(head, 4, 3, route_trace_);
+            std::fwrite(routed, 4, used, route_trace_);
+        }
+        const int base = blocks_[b].expert_layer * static_cast<int>(layer.count);
+        for (int k = 0; k < used; ++k) {
+            const int key = base + routed[k];
+            score_[key] += tick_;
+            reply_uses_[key] += reply_tick_;
+            ++(cached[k] ? hits_ : misses_);
+            if (!cached[k]) bell_.misses.push_back(key);
+        }
+    }
+
+    // Move what the host computed for this token and the ranking now puts
+    // ahead of the weakest cached expert over to the device.
+    void admit_misses() {
+        const int experts = static_cast<int>(expert_layers_[0]->count);
+        int chosen[kAdmitPerChunk], count = 0;
+        const std::size_t first = bell_.latest.size();
+        for (const int key : bell_.misses) {
+            if (count == kAdmitPerChunk) break;
+            if (bell_.moving[key]) continue;
+            Admission move{key, -1, -1, nullptr};
+            if (!free_slots_.empty()) {
+                move.slot = free_slots_.back();
+                free_slots_.pop_back();
+            } else {
+                for (const int other : resident_)
+                    if (!bell_.moving[other] && (move.victim < 0 || score_[other] < score_[move.victim]))
+                        move.victim = other;
+                if (move.victim < 0) break;
+                if (score_[key] <= score_[move.victim] + kAdmitMargin * tick_) continue;
+                bell_.moving[move.victim] = 1;
+            }
+            bell_.moving[key] = 1;
+            bell_.latest.push_back(move);
+            chosen[count++] = key;
+        }
+        bell_.misses.clear();
+        for (int at = 0; at < count;) {
+            const int layer = chosen[at] / experts;
+            int ids[kAdmitPerChunk], taken = 0;
+            while (at + taken < count && chosen[at + taken] / experts == layer) {
+                ids[taken] = chosen[at + taken] % experts;
+                ++taken;
+            }
+            RingEntry* entries[kAdmitPerChunk];
+            upload_experts(*expert_layers_[layer], ids, taken, entries);
+            for (int i = 0; i < taken; ++i) bell_.latest[first + at + i].entry = entries[i];
+            at += taken;
+        }
+    }
+
+    void forward_bell(Sequence& sequence, float* logits, double started) {
+        const auto& g = w_.geometry;
+        update_table();
+        const std::uint32_t base = bell_.rung;
+        std::size_t queued = 0, served = 0, span = 0;
+        bell_.misses.clear();
+        const auto serve_rung = [&] {
+            flyweight_gpu_stream_query(stream_);    // push what is queued to the device
+            for (; served < queued && rang(base + static_cast<std::uint32_t>(served) + 1); ++served)
+                serve(served, base + static_cast<std::uint32_t>(served) + 1);
+        };
+        const std::size_t blocks = blocks_.size(), spans = blocks + 1;
+        if (bell_.graphs.empty()) {
+            bell_.graphs.assign(sequences_.size() * spans, 0);
+        }
+        auto* graphs = bell_.graphs.data() + (&sequence - sequences_.data()) * spans;
+        // Each span: the rest of an attention block, whole blocks, and the
+        // next attention block's routes.
+        for (std::size_t from = 0, at = 0;; ++span) {
+            bool resumes = span > 0;
+            for (at = from; at < blocks; ++at)
+                if (w_.blocks[at].layout.mixer == Mixer::attention && !(resumes && at == from)) break;
+            const std::size_t until = at;
+            for (std::size_t b = from; b < std::min(until + 1, blocks); ++b)
+                if (blocks_[b].expert_layer >= 0 && !(resumes && b == from)) ++queued;
+            replay(graphs_on_ ? graphs + span : nullptr, [&] {
+                for (std::size_t b = from; b < until; ++b) {
+                    if (blocks_[b].expert_layer >= 0 && !(resumes && b == from)) bell_route(b);
+                    bell_block(b, sequence.blocks[b]);
+                }
+                if (until < blocks) {
+                    if (blocks_[until].expert_layer >= 0) bell_route(until);
+                    return;
+                }
+                read(0, 1, readout_, output_norm_, input_);
+                project(output_, input_, logits_, 1);
+                launch("qwen_copy_vector", tiles(g.vocab, 256), 1, 256, 0, logits_,
+                       bell_.device + bell_.logits, static_cast<int>(g.vocab));
+            });
+            if (until < blocks) {
+                const auto& block = blocks_[until];
+                read(0, 1, block.mixer_lanes.read, block.mixer_norm, input_);
+                attention(block, sequence.blocks[until], static_cast<int>(sequence.position), 1);
+                write(0, 1, block.mixer_lanes, 0);
+            }
+            serve_rung();
+            if (until == blocks) break;
+            from = until;
+        }
+        for (; served < queued; ++served) serve(served, base + static_cast<std::uint32_t>(served) + 1);
+        bell_.rung = base + static_cast<std::uint32_t>(queued);
+        admit_misses();
+        const double tail = timing_.on ? now() : 0.0;
+        check(flyweight_gpu_stream_sync(stream_), "finish the forward");
+        std::memcpy(logits, bell_.host + bell_.logits, static_cast<std::uint64_t>(g.vocab) * sizeof(float));
+        sequence.position += 1;
+        if (timing_.on) count_step(started, tail);
+    }
+    // After an error: let whatever waits for the host go on, with what it
+    // finds, and start counting afresh.
+    void release_bell() {
+        bell_.rung += static_cast<std::uint32_t>(bell_.layers.size());
+        bell_word(kBellFlag) = bell_.rung;
+        flyweight_gpu_stream_sync(stream_);
+        bell_.seq_stale = bell_.table_stale = true;
+        // Admissions whose copy was never queued.
+        auto& latest = bell_.latest;
+        for (const auto& move : latest) {
+            if (move.entry) continue;
+            bell_.moving[move.key] = 0;
+            if (move.victim >= 0) bell_.moving[move.victim] = 0;
+            else free_slots_.push_back(move.slot);
+        }
+        latest.erase(std::remove_if(latest.begin(), latest.end(),
+                                    [](const Admission& move) { return !move.entry; }), latest.end());
     }
 
     void delta(const DeviceBlock& block, const BlockCache& cache, int rows) const {
@@ -2107,12 +2613,7 @@ private:
             const int victim = weakest();
             if (victim < 0 || score_[key] <= score_[victim] + margin * tick_) return false;
             slot = slot_of_[victim];
-            slot_of_[victim] = -1;
-            const int at = resident_at_[victim];
-            resident_[at] = resident_.back();
-            resident_at_[resident_[at]] = at;
-            resident_.pop_back();
-            resident_at_[victim] = -1;
+            forget(victim);
         }
         slot_of_[key] = entry.slot;
         resident_at_[key] = static_cast<int>(resident_.size());
@@ -2145,6 +2646,14 @@ private:
         double mark = timing_.on ? now() : 0.0;
         check(flyweight_gpu_event_sync(routed_event_), "wait for routes");
         if (timing_.on) timing_.routes += now() - mark;
+        // FLYWEIGHT_MISTRAL5_ROUTE_TRACE=path: every chunk's routes, as int32
+        // block, rows, routes a row, then the expert ids.
+        if (route_trace_) {
+            const std::int32_t head[3] = {static_cast<std::int32_t>(b), count, used};
+            std::fwrite(head, 4, 3, route_trace_);
+            std::fwrite(stage_ids_, 4, routes, route_trace_);
+            if (b + 1 == blocks_.size()) std::fflush(route_trace_);
+        }
         // Whatever the last layer uploaded from here went out before the event.
         table_used_ = 0;
 
@@ -2168,10 +2677,15 @@ private:
             begin += uses;
             if (!on_device) { host_work_.push_back(work); continue; }
             score_[base + e] += uses * tick_;
+            if (count == 1) reply_uses_[base + e] += reply_tick_;
+            else prompt_uses_[base + e] += static_cast<float>(uses);
             if (slot_of_[base + e] >= 0) resident_work_.push_back(work);
             else if (uses > host_routes) stream_work_.push_back(work);
             else host_work_.push_back(work);
         }
+        if (on_device && count > 1)
+            for (int r = routes - std::min(count, kTailRows) * used; r < routes; ++r)
+                tail_uses_[base + stage_ids_[r]] += 1.0f;
         hits_ += resident_work_.size();
         misses_ += stream_work_.size() + host_work_.size();
         route_order_.resize(routes);

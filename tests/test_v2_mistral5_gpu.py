@@ -146,3 +146,40 @@ def test_split_q8_rows_are_bit_identical(tmp_path, monkeypatch):
                             runtime.eval(tokens[101:106]), runtime.eval(tokens[106:])])
     for step, (ours, theirs) in enumerate(zip(*answers)):
         assert (ours == theirs).all(), step
+
+
+@pytest.mark.parametrize("make, slot_bytes", [(None, 2 * 3328), (_iq2_spec, IQ2_SLOT_BYTES)],
+                         ids=["mxfp4", "iq2"])
+@pytest.mark.parametrize("cache_slots", [14, 1000])
+def test_the_doorbell_decodes_as_the_reference_does(tmp_path, monkeypatch, capfd, make, slot_bytes,
+                                                    cache_slots):
+    """Decoded tokens whose experts the device looks up itself, with the misses
+    handed to the host through mapped memory. Two sequences take turns, and a
+    short read in between changes the cache behind the device table's back. An
+    f32 cache and float experts leave nothing to round, so an expert in the
+    wrong place shows; and since admissions reach the table on a fixed lag, a
+    second run gives the same bits."""
+    monkeypatch.setenv("FLYWEIGHT_MISTRAL5_EXPERT_MMQ", "0")
+    monkeypatch.setenv("FLYWEIGHT_DOORBELL", "1")
+    spec = make() if make else make_spec(pattern="ME*EMEME", experts=40, used=5, latent=64,
+                                         expert_hidden=96)
+    tokens = _tokens(spec, 230)
+    expected = reference_logits(spec, tokens)
+    path = write_gguf(tmp_path / "m.gguf", spec)   # once: Windows locks a mapped file
+    runs = []
+    for _ in range(2):
+        with Mistral5Runtime(
+            V2Model(path), capacity=256, slots=2, mode="gpu", chunk_tokens=64,
+            expert_cache_bytes=cache_slots * slot_bytes, cache_type_k="f32", cache_type_v="f32",
+        ) as runtime:
+            assert "doorbell decode" in capfd.readouterr().err
+            seen = []
+            for size in (100,) + (1,) * 40 + (30,) + (1,) * 40:
+                for slot in (0, 1):
+                    at = runtime.position(slot)
+                    logits = runtime.eval(tokens[at : at + size], slot)
+                    assert _error(logits, expected[at + size - 1]) < EXACT, (slot, at)
+                    seen.append(bytes(memoryview(logits)))
+            assert runtime.stats["expert_hits"] and (cache_slots > 14 or runtime.stats["expert_uploads"])
+        runs.append(seen)
+    assert runs[0] == runs[1]

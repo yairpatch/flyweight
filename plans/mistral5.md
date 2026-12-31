@@ -277,6 +277,40 @@ What did not help:
 What is left of a token is mostly host memory traffic for the experts that are
 not cached, as on Linux.
 
+### Decoding in an agent session, 2026-12-31
+
+Two things Qwen4 already had. Measured on one session replayed word for word
+(ox-ox MXFP4 GGUF, 88K context, q8_0 K/V, 1656 experts cached; four prompts of
+1.9-4.3K tokens, 160 decoded tokens after each), Windows:
+
+| | decode tok/s | experts found in the cache |
+| --- | --- | --- |
+| before | 49.2, 49.5 | 34-41% |
+| ranked for the reply | 53.8, 53.6 | 56-61% |
+| and the doorbell | 59.1 | 56-60% |
+
+- **Ranking for the reply** (`rank_for_reply`). A prompt is mostly file
+  contents, and left its own experts in the cache. Now, after a prompt of 64
+  tokens or more, the cache is ranked by what earlier replies used (half-life
+  1000 tokens), the prompt's last 16 tokens and the whole prompt, and an expert
+  is swapped in when it is ahead by 0.05 uses a token: 230-380 of them, 0.05 to
+  0.09 s. That is earned back by a reply of about 30 tokens. The best fixed set
+  would hold 70-72%. `FLYWEIGHT_MISTRAL5_REPLY_RANK=0` turns it off.
+  Off by default with IQ experts: on the GSQ-RCO IQ3_XXS file it raised the
+  share cached from 35-40 to 50-54% and slowed decoding from 38.2 to 35.4
+  tok/s, as `mistral5_expert_rows` needs about 0.1 ms for an IQ expert, five
+  times an MXFP4 one. A faster IQ kernel comes first there.
+- **The doorbell** (`forward_bell`). The device looks the routes up in its own
+  table, so the host queues a whole token at once and only computes the misses
+  it is asked for, through mapped memory. Queueing falls from 2.3-3.2 to 0.6 ms
+  a token. NVIDIA only, and only when the device can cache every expert layer.
+  `FLYWEIGHT_DOORBELL=0` turns it off. The IQ3_XXS file: 38.2 to 39.9 tok/s.
+- `FLYWEIGHT_MISTRAL5_ROUTE_TRACE=path` writes every forward's routes, for
+  replaying a cache rule offline.
+
+What is left of a 16.7 ms token: the device's own work and the host's experts
+(7.5 ms) run side by side and take about the same time.
+
 ## Next
 
 1. MTP: one attention + MoE block, drafting up to three tokens.
