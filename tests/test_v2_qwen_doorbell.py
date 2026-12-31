@@ -118,7 +118,7 @@ class _DoorbellCases:
 
     def _run(self, doorbell: bool, budget_mib: int, seed: int,
              path: Path | None = None, graphs: bool = True, drafts: int = 0, warm: int = 0,
-             **environment: str) -> list[int]:
+             timeout: float = 600, **environment: str) -> list[int]:
         # The budget covers the runtime's base allocations (some 40 MiB here,
         # with the prefill expert stream off) before any expert slot. IQ
         # experts reach the GPU cache only behind a seed.
@@ -134,7 +134,7 @@ class _DoorbellCases:
             [sys.executable, "-c", _CHILD, str(path or self.path), json.dumps(PROMPT),
              str(CONTINUATION), str(budget_mib + self.extra_mib), str(seed), str(drafts),
              json.dumps(self.options), str(warm)],
-            env=env, capture_output=True, text=True, timeout=600)
+            env=env, capture_output=True, text=True, timeout=timeout)
         self.assertEqual(done.returncode, 0, done.stderr[-4000:])
         if doorbell:
             self.assertIn("doorbell decode", done.stderr,
@@ -159,6 +159,19 @@ class _DoorbellCases:
             with self.subTest(budget_mib=budget_mib):
                 self.assertEqual(self._run(True, budget_mib, seed),
                                  self._run(True, budget_mib, seed, graphs=False))
+
+    def test_a_blocked_launch_does_not_stop_a_reply(self) -> None:
+        # Windows can hold a launch back until the GPU is idle, which it never
+        # is while it waits for the worker. The setting blocks the launching
+        # thread in just that way behind every layer: a job handed over only
+        # then would never be computed, and the run would not end.
+        for path, budget_mib, drafts in ((None, 45, 0), (self.draft_path, 55, 3)):
+            for graphs in (True, False):
+                with self.subTest(drafts=drafts, graphs=graphs):
+                    free = self._run(True, budget_mib, 4, path, graphs=graphs, drafts=drafts)
+                    self.assertEqual(free, self._run(
+                        True, budget_mib, 4, path, graphs=graphs, drafts=drafts,
+                        timeout=60, FLYWEIGHT_DOORBELL_BLOCK="1"))
 
     def test_drafting_matches_the_host_split_verify(self) -> None:
         # All resident, so both run every expert on the GPU.

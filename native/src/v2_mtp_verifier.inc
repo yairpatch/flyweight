@@ -5283,9 +5283,10 @@ void qwen_forward_rows(
             }
             enqueue();
         };
+        QwenDoorbellJob job(runtime);
         auto finish=[&](std::uint64_t next_norm){
             hc_prenormed=hc_fused?next_norm:0;
-            qwen_doorbell_post(runtime,layer,layer_number,rows);
+            job.launched();
             // WDDM holds launches until something submits them; see the decode
             // step.
             if(flyweight_gpu_wddm())(void)flyweight_gpu_stream_query(runtime.stream);
@@ -5296,6 +5297,7 @@ void qwen_forward_rows(
         if(const int tile=attention?qsa_whole_tile(layer):0){
             const auto next_norm=following_norm(layer_number);
             const auto prenormed=hc_prenormed;
+            job.post(layer,layer_number,rows);
             replay(layer.verify_whole_graphs,layer.verify_whole_attempted,[&]{
                 hc_prenormed=prenormed;
                 core_part=CorePart::head;
@@ -5324,6 +5326,7 @@ void qwen_forward_rows(
         const auto next_norm=following_norm(layer_number);
         // A replay runs none of the code that tracks the prepared norm.
         const auto prenormed=hc_prenormed;
+        job.post(layer,layer_number,rows);
         replay(layer.verify_graphs,layer.verify_attempted,[&]{
             hc_prenormed=prenormed;
             queue_core(span,layer_number);

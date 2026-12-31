@@ -29913,6 +29913,24 @@ static void qwen_doorbell_begin_token(
 static void qwen_doorbell_post(
     FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
     std::uint32_t layer_number, int rows = 1);
+// One layer's job for the doorbell worker. It is posted before the launch that
+// makes the GPU wait for it: while Windows moves video memory a launch can
+// block until the GPU is idle, and a job posted only afterwards would then
+// never come. A launch that throws releases the job.
+class QwenDoorbellJob {
+public:
+    explicit QwenDoorbellJob(FlyweightV2QwenRuntime& runtime) : runtime_(runtime) {}
+    ~QwenDoorbellJob();
+    QwenDoorbellJob(const QwenDoorbellJob&) = delete;
+    QwenDoorbellJob& operator=(const QwenDoorbellJob&) = delete;
+    // Once a layer: a graph that fails leaves the job to the launches after it.
+    void post(const QwenLayerPlan& layer, std::uint32_t layer_number, int rows = 1);
+    void launched();
+
+private:
+    FlyweightV2QwenRuntime& runtime_;
+    bool open_ = false;
+};
 static void qwen_doorbell_settle(
     FlyweightV2QwenRuntime& runtime,
     const flyweight::v2::ExpertExecutionPolicy& policy);
@@ -31008,7 +31026,7 @@ struct QwenCpuMoeWorker {
     int prefetch_count = 0;
     std::atomic<std::uint64_t> prefetch_bytes{0}, prefetch_layers{0}, prefetch_stopped{0};
     // Doorbell decode (qwen_doorbell_layer): the decode thread posts one job
-    // per routed layer as it enqueues the layer; the worker waits for the
+    // per routed layer before it enqueues the layer; the worker waits for the
     // GPU's ring, computes the misses the GPU published, records the routes
     // for the post-token admission pass and releases the GPU's wait.
     struct DoorbellJob {
@@ -31030,7 +31048,8 @@ struct QwenCpuMoeWorker {
     // the cache policy while the GPU runs (qwen_doorbell_settle).
     std::vector<DoorbellResult> doorbell_previous;
     std::size_t doorbell_previous_count = 0;
-    std::atomic<std::uint64_t> doorbell_posted{0}, doorbell_done{0};
+    // `launched`: the posted jobs whose ring is on the stream.
+    std::atomic<std::uint64_t> doorbell_posted{0}, doorbell_launched{0}, doorbell_done{0};
     std::uint64_t doorbell_base = 0;
     std::atomic<bool> doorbell_abort{false};
     int doorbell_top_k = 0;
@@ -31099,6 +31118,10 @@ struct QwenCpuMoeWorker {
         doorbell_jobs[index % kDoorbellRing] = job;
         doorbell_posted.store(index + 1, std::memory_order_release);
         notify();
+    }
+    void launched_doorbell() {
+        doorbell_launched.store(doorbell_posted.load(std::memory_order_relaxed),
+                                std::memory_order_release);
     }
     void wait_doorbell() const {
         while (doorbell_done.load(std::memory_order_acquire) !=
@@ -31257,7 +31280,8 @@ struct QwenCpuMoeWorker {
         if (ok) {
             // A ring that is slow to come is either queued work WDDM has not
             // submitted yet -- flushed here -- or a stream that failed or ran
-            // dry without ringing, which would otherwise spin forever.
+            // dry without ringing, which would otherwise spin forever. (Dry
+            // is no failure while the launch that rings is still to come.)
             using Clock = std::chrono::steady_clock;
             auto last_flush = Clock::now();
             std::uint32_t spins = 0;
@@ -31268,9 +31292,10 @@ struct QwenCpuMoeWorker {
                 const auto now = Clock::now();
                 if (now - last_flush < std::chrono::milliseconds(2)) continue;
                 last_flush = now;
+                const bool launched = doorbell_launched.load(std::memory_order_acquire) > index;
                 const int state = flyweight_gpu_stream_query(doorbell_stream);
                 if (rang()) break;
-                if (state != 1) {
+                if (state != 1 && (launched || state != 0)) {
                     record_error(std::make_exception_ptr(std::runtime_error(
                         "native doorbell: layer " + std::to_string(job.layer_number) +
                         " never rang (stream " + (state == 0 ? "idle" : "failed") + ")")));
@@ -32649,13 +32674,36 @@ static void qwen_doorbell_begin_token(
     ++bell.tokens;
 }
 
-// Hands the worker a layer whose publish is enqueued.
+// Hands the worker a layer (see QwenDoorbellJob).
 static void qwen_doorbell_post(
     FlyweightV2QwenRuntime& runtime, const QwenLayerPlan& layer,
     std::uint32_t layer_number, int rows) {
     auto& bell = runtime.doorbell;
     runtime.cpu_worker->post_doorbell({&layer, layer_number, ++bell.seq, rows});
     ++bell.layers;
+}
+
+QwenDoorbellJob::~QwenDoorbellJob() {
+    if (open_) runtime_.cpu_worker->doorbell_abort.store(true, std::memory_order_release);
+}
+
+void QwenDoorbellJob::post(
+    const QwenLayerPlan& layer, std::uint32_t layer_number, int rows) {
+    if (open_) return;
+    qwen_doorbell_post(runtime_, layer, layer_number, rows);
+    open_ = true;
+}
+
+void QwenDoorbellJob::launched() {
+    // For tests: wait for the GPU here, as a blocked launch does.
+    static const bool block = [] {
+        const char* value = std::getenv("FLYWEIGHT_DOORBELL_BLOCK");
+        return value && value[0] == '1';
+    }();
+    if (block && flyweight_gpu_stream_sync(runtime_.stream) != 0)
+        throw std::runtime_error("native doorbell: the blocked launch failed");
+    runtime_.cpu_worker->launched_doorbell();
+    open_ = false;
 }
 
 // A routed layer's split: publishes the routes and the hit/miss decision and
@@ -33967,10 +34015,12 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         // keeps the separate launches for A/B.
         static const bool env_doorbell_graph=[]{const char*s=std::getenv("FLYWEIGHT_DOORBELL_GRAPH");return !s||s[0]!='0';}();
         bool moe_done=false;
+        QwenDoorbellJob bell_job(*runtime);
         auto replay_doorbell_layer=[&](std::size_t base,const auto&front)->bool{
             if(!doorbell_token||!env_doorbell_graph||!graph_eligible||
                !runtime->qwen4exp||layer.dense_ffn)return false;
             const auto prenormed=hc_prenormed;
+            bell_job.post(layer,layer_number);
             if(!replay_or_capture(layer.doorbell_graphs,layer.doorbell_attempted,[&]{
                 routes_on_device=true;
                 front();
@@ -33986,7 +34036,7 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
                 hc_prenormed=prenormed;q8_cached_input=0;
                 return false;
             }
-            qwen_doorbell_post(*runtime,layer,layer_number);
+            bell_job.launched();
             // What hc_post records, which a replay does not run.
             hc_prenormed=hc_fold_norm?following_norm():0;
             q8_cached_input=0;
@@ -34836,9 +34886,10 @@ int flyweight_v2_qwen_runtime_decode(FlyweightV2QwenRuntime*runtime,uint32_t inp
         if(!doorbell_token&&flyweight_gpu_event_record(runtime->route_event,runtime->stream)!=0)throw std::runtime_error("native Qwen route event failed");
         if(profile){profile_record(profile->pre_end);profile_record(profile->shared_start);}
         if(doorbell_token){
+            bell_job.post(layer,layer_number);
             qwen_doorbell_publish_layer(*runtime,layer,layer_number,top_k,hidden_size,
                 intermediate,experts,selected_device,route_weights,normalized,launch_named);
-            qwen_doorbell_post(*runtime,layer,layer_number);
+            bell_job.launched();
         }
         ple_begin();
         bool shared_launched=false;
