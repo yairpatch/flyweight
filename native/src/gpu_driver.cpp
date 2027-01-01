@@ -349,18 +349,173 @@ bool load_symbol(void* library, const char* name, T& target) {
 #endif
 }
 
+void close_dynlib(void* library) {
+    if (library == nullptr) return;
+#if defined(_WIN32)
+    FreeLibrary(reinterpret_cast<HMODULE>(library));
+#else
+    dlclose(library);
+#endif
+}
+
+void* dynsym(void* library, const char* name) {
+    if (library == nullptr) return nullptr;
+#if defined(_WIN32)
+    return reinterpret_cast<void*>(
+        GetProcAddress(reinterpret_cast<HMODULE>(library), name));
+#else
+    return dlsym(library, name);
+#endif
+}
+
+// Lowest compute capability among the driver's GPUs, as major*10+minor.
+// Mixed cards pick the oldest one: CUDA 12 still compiles for newer GPUs,
+// while CUDA 13 cannot target anything below Turing.
+int lowest_cuda_arch(void* cuda) {
+    auto cu_init = reinterpret_cast<CUresult (*)(unsigned int)>(dynsym(cuda, "cuInit"));
+    auto cu_count = reinterpret_cast<CUresult (*)(int*)>(dynsym(cuda, "cuDeviceGetCount"));
+    auto cu_attr = reinterpret_cast<CUresult (*)(int*, int, CUdevice)>(
+        dynsym(cuda, "cuDeviceGetAttribute"));
+    if (cu_init == nullptr || cu_count == nullptr || cu_attr == nullptr) return -1;
+    if (cu_init(0) != 0) return -1;
+    int count = 0;
+    if (cu_count(&count) != 0 || count <= 0) return -1;
+    int lowest = 0;
+    for (int index = 0; index < count; ++index) {
+        int major = 0;
+        int minor = 0;
+        if (cu_attr(&major, kAttributeComputeMajor, index) != 0) continue;
+        if (cu_attr(&minor, kAttributeComputeMinor, index) != 0) continue;
+        const int arch = major * 10 + minor;
+        if (arch > 0 && (lowest == 0 || arch < lowest)) lowest = arch;
+    }
+    return lowest > 0 ? lowest : -1;
+}
+
+bool nvrtc_supports_arch(void* nvrtc, int arch) {
+    if (arch <= 0) return true;
+    auto count_fn = reinterpret_cast<nvrtcResult (*)(int*)>(
+        dynsym(nvrtc, "nvrtcGetNumSupportedArchs"));
+    auto list_fn = reinterpret_cast<nvrtcResult (*)(int*)>(
+        dynsym(nvrtc, "nvrtcGetSupportedArchs"));
+    // CUDA 11.1 and older have no arch list; keep them rather than refuse.
+    if (count_fn == nullptr || list_fn == nullptr) return true;
+    int count = 0;
+    if (count_fn(&count) != 0 || count <= 0) return true;
+    std::vector<int> supported(static_cast<size_t>(count), 0);
+    if (list_fn(supported.data()) != 0) return true;
+    for (const int candidate : supported)
+        if (candidate == arch) return true;
+    return false;
+}
+
+void* open_dynlib(const std::string& path) {
+    if (path.empty()) return nullptr;
+#if defined(_WIN32)
+    const int length = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (length <= 1) return nullptr;
+    std::wstring wide(static_cast<size_t>(length - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wide.data(), length);
+    return reinterpret_cast<void*>(LoadLibraryExW(
+        wide.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR));
+#else
+    return dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+#endif
+}
+
+void append_nvrtc_dir(std::vector<std::string>& candidates, const std::string& dir) {
+    if (dir.empty()) return;
+#if defined(_WIN32)
+    const char* names[] = {
+        "nvrtc64_130_0.dll", "nvrtc64_120_0.dll", "nvrtc64_112_0.dll",
+        "nvrtc64_111_0.dll", "nvrtc64_110_0.dll",
+    };
+    for (const char* name : names) candidates.push_back(dir + "\\" + name);
+#else
+    const char* names[] = {
+        "libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so.11", "libnvrtc.so",
+    };
+    for (const char* name : names) candidates.push_back(dir + "/" + name);
+#endif
+}
+
+void append_private_cuda_nvrtc(std::vector<std::string>& candidates) {
+#if defined(_WIN32)
+    wchar_t base[4096];
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", base, 4096);
+    if (length == 0 || length >= 4096) return;
+    const std::wstring root = std::wstring(base) + L"\\Flyweight";
+    for (const wchar_t* major : {L"12", L"13"}) {
+        const std::wstring bin = root + L"\\cuda-" + major + L"\\bin";
+        AddDllDirectory(bin.c_str());
+        AddDllDirectory((bin + L"\\x64").c_str());
+        char utf8[4096];
+        const int written = WideCharToMultiByte(
+            CP_UTF8, 0, bin.c_str(), -1, utf8, sizeof(utf8), nullptr, nullptr);
+        if (written > 1) {
+            append_nvrtc_dir(candidates, utf8);
+            append_nvrtc_dir(candidates, std::string(utf8) + "\\x64");
+        }
+    }
+#else
+    const char* xdg = std::getenv("XDG_DATA_HOME");
+    const char* home = std::getenv("HOME");
+    std::string root;
+    if (xdg != nullptr && *xdg != '\0') root = std::string(xdg) + "/flyweight";
+    else if (home != nullptr && *home != '\0') root = std::string(home) + "/.local/share/flyweight";
+    else return;
+    append_nvrtc_dir(candidates, root + "/cuda-12/lib64");
+    append_nvrtc_dir(candidates, root + "/cuda-13/lib64");
+#endif
+}
+
+void* pick_nvrtc(void* cuda, const std::vector<std::string>& candidates) {
+    const int arch = lowest_cuda_arch(cuda);
+    void* fallback = nullptr;
+    std::vector<void*> opened;
+    for (const std::string& candidate : candidates) {
+        void* handle = nullptr;
+#if defined(_WIN32)
+        if (candidate.find('\\') == std::string::npos && candidate.find('/') == std::string::npos) {
+            const int length = MultiByteToWideChar(
+                CP_UTF8, 0, candidate.c_str(), -1, nullptr, 0);
+            if (length > 1) {
+                std::wstring wide(static_cast<size_t>(length - 1), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, candidate.c_str(), -1, wide.data(), length);
+                handle = reinterpret_cast<void*>(LoadLibraryW(wide.c_str()));
+            }
+        } else {
+            handle = open_dynlib(candidate);
+        }
+#else
+        handle = open_dynlib(candidate);
+#endif
+        if (handle == nullptr) continue;
+        opened.push_back(handle);
+        if (fallback == nullptr) fallback = handle;
+        if (nvrtc_supports_arch(handle, arch)) {
+            for (void* other : opened)
+                if (other != handle) close_dynlib(other);
+            return handle;
+        }
+    }
+    for (void* other : opened)
+        if (other != fallback) close_dynlib(other);
+    return fallback;
+}
+
 #if defined(_WIN32)
 // NVRTC ships with the CUDA Toolkit (not the driver), so its bin directory is
-// usually absent from the default DLL search path. Try bare names first, then
-// resolve through CUDA_PATH.
-void* win_load_nvrtc() {
+// usually absent from the default DLL search path. CUDA_PATH is tried first,
+// then Flyweight's private install, then bare DLL names. A library that cannot
+// target this GPU is skipped so a CUDA 13 toolkit does not hide CUDA 12.
+void* win_load_nvrtc(void* cuda) {
     const wchar_t* names[] = {
         L"nvrtc64_130_0.dll", L"nvrtc64_120_0.dll", L"nvrtc64_112_0.dll",
         L"nvrtc64_111_0.dll", L"nvrtc64_110_0.dll",
     };
-    // Prefer a full path from CUDA_PATH with LOAD_WITH_ALTERED_SEARCH_PATH so the
-    // loader resolves nvrtc's own companion (nvrtc-builtins64_*.dll) from the
-    // toolkit bin directory rather than the default search path.
+    std::vector<std::string> candidates;
     wchar_t base[4096];
     DWORD length = GetEnvironmentVariableW(L"CUDA_PATH", base, 4096);
     if (length > 0 && length < 4096) {
@@ -372,21 +527,22 @@ void* win_load_nvrtc() {
         const wchar_t* subdirs[] = {L"\\bin\\x64", L"\\bin"};
         for (const wchar_t* subdir : subdirs)
             AddDllDirectory((std::wstring(base) + subdir).c_str());
-        const wchar_t* files[] = {L"\\bin\\x64\\", L"\\bin\\"};
-        for (const wchar_t* subdir : files)
-            for (const wchar_t* name : names) {
-                std::wstring path = std::wstring(base) + subdir + name;
-                HMODULE handle = LoadLibraryExW(
-                    path.c_str(), nullptr,
-                    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
-                if (handle) return handle;
-            }
+        char utf8[4096];
+        const int written = WideCharToMultiByte(
+            CP_UTF8, 0, base, -1, utf8, sizeof(utf8), nullptr, nullptr);
+        if (written > 1) {
+            append_nvrtc_dir(candidates, std::string(utf8) + "\\bin\\x64");
+            append_nvrtc_dir(candidates, std::string(utf8) + "\\bin");
+        }
     }
+    append_private_cuda_nvrtc(candidates);
     for (const wchar_t* name : names) {
-        HMODULE handle = LoadLibraryW(name);
-        if (handle) return handle;
+        char utf8[64];
+        const int written = WideCharToMultiByte(
+            CP_UTF8, 0, name, -1, utf8, sizeof(utf8), nullptr, nullptr);
+        if (written > 1) candidates.emplace_back(utf8);
     }
-    return nullptr;
+    return pick_nvrtc(cuda, candidates);
 }
 #endif
 
@@ -395,7 +551,7 @@ bool load_cuda_apis() {
     void* nvrtc = nullptr;
 #if defined(_WIN32)
     cuda = reinterpret_cast<void*>(LoadLibraryW(L"nvcuda.dll"));
-    nvrtc = win_load_nvrtc();
+    nvrtc = win_load_nvrtc(cuda);
 #else
     cuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
     if (cuda == nullptr) {
@@ -403,29 +559,24 @@ bool load_cuda_apis() {
     }
     // Runtime-only installs (the distro `cuda-nvrtc-12-x` packages and the
     // `nvidia-cuda-nvrtc-cu12` wheel) ship only the versioned soname; the
-    // bare `libnvrtc.so` symlink is a -dev package artifact. Probe the
-    // versioned names first, like cuBLAS below, then fall back to the
-    // toolkit directory named by CUDA_PATH / CUDA_HOME.
+    // bare `libnvrtc.so` symlink is a -dev package artifact. CUDA_PATH is
+    // tried first so Flyweight's private install wins, then the private
+    // folders themselves, then the versioned names on the loader path. A
+    // library that cannot target this GPU is skipped: CUDA 13 dropped
+    // Maxwell, Pascal and Volta, and a newer soname must not hide CUDA 12.
     {
+        std::vector<std::string> candidates;
+        const char* roots[] = {std::getenv("CUDA_PATH"), std::getenv("CUDA_HOME")};
+        for (const char* root : roots) {
+            if (root == nullptr || *root == '\0') continue;
+            append_nvrtc_dir(candidates, std::string(root) + "/lib64");
+        }
+        append_private_cuda_nvrtc(candidates);
         const char* names[] = {
             "libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so.11", "libnvrtc.so",
         };
-        for (const char* name : names) {
-            nvrtc = dlopen(name, RTLD_NOW | RTLD_GLOBAL);
-            if (nvrtc != nullptr) break;
-        }
-        if (nvrtc == nullptr) {
-            const char* roots[] = {std::getenv("CUDA_PATH"), std::getenv("CUDA_HOME")};
-            for (const char* root : roots) {
-                if (root == nullptr || *root == '\0') continue;
-                for (const char* name : names) {
-                    const std::string path = std::string(root) + "/lib64/" + name;
-                    nvrtc = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
-                    if (nvrtc != nullptr) break;
-                }
-                if (nvrtc != nullptr) break;
-            }
-        }
+        for (const char* name : names) candidates.emplace_back(name);
+        nvrtc = pick_nvrtc(cuda, candidates);
     }
 #endif
     if (cuda == nullptr || nvrtc == nullptr) {
