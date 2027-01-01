@@ -2715,6 +2715,47 @@ def _doctor() -> int:
                            "python -m flyweight.gpu_setup install (fetches the "
                            "headers and NVRTC, no toolkit needed), or install the "
                            "CUDA toolkit; until then serve with --backend cpu")
+                # CUDA 13 NVRTC dropped compute capability below 7.5. Headers
+                # can be present while the compiler still rejects sm_61, which
+                # is a worse place to learn about it than this report.
+                compute_major = int(gpu.get("compute_major") or 0)
+                compute_minor = int(gpu.get("compute_minor") or 0)
+                if compute_major:
+                    from . import gpu_setup
+
+                    roots: list[str | None] = []
+                    toolkit = os.environ.get("CUDA_PATH") or os.environ.get("CUDA_HOME")
+                    if toolkit:
+                        roots.append(toolkit)
+                    for major in gpu_setup.installed_majors():
+                        roots.append(str(gpu_setup.cuda_dir(major)))
+                    system = gpu_setup.system_toolkit_root()
+                    if system is not None:
+                        roots.append(str(system))
+                    roots.append(None)
+                    supported: bool | None = None
+                    seen: set[str | None] = set()
+                    for root in roots:
+                        if root in seen:
+                            continue
+                        seen.add(root)
+                        result = gpu_setup.nvrtc_supports_compute(
+                            compute_major, compute_minor, root)
+                        if result is True:
+                            supported = True
+                            break
+                        if result is False:
+                            supported = False
+                    if supported is True:
+                        report("nvrtc", True,
+                               f"can compile for compute {compute_major}.{compute_minor}")
+                    elif supported is False or gpu_setup.needs_cuda12():
+                        report("nvrtc", False,
+                               f"NVRTC cannot compile for compute "
+                               f"{compute_major}.{compute_minor}",
+                               "python -m flyweight.gpu_setup install (fetches a "
+                               "compiler that targets this GPU), or serve with "
+                               "--backend cpu")
             else:
                 # The probe says only "no"; the two libraries it needs fail
                 # for different reasons with different fixes, so look at each.
@@ -2809,18 +2850,26 @@ def _use_private_cuda() -> None:
     """Point the runtime at GPU support the desktop app installed, if any.
 
     Only when nothing names a toolkit already: a CUDA_PATH someone set is
-    theirs. The runtime falls back to CUDA_PATH/lib64 for NVRTC, whose
-    $ORIGIN runpath then finds its companion library, so the variables are
-    enough even though the loader path is fixed by now.
+    theirs, unless that toolkit cannot compile for this GPU and Flyweight has
+    a private install that can. The runtime falls back to CUDA_PATH/lib64 for
+    NVRTC, whose $ORIGIN runpath then finds its companion library, so the
+    variables are enough even though the loader path is fixed by now.
     """
-    if os.environ.get("CUDA_PATH") or os.environ.get("CUDA_HOME"):
-        return
     try:
         from . import gpu_setup
 
         found = gpu_setup.engine_environment()
     except Exception:  # noqa: BLE001 - a missing driver is not this function's business
         return
+    if not found:
+        return
+    current = os.environ.get("CUDA_PATH") or os.environ.get("CUDA_HOME")
+    if current:
+        try:
+            if gpu_setup.toolkit_supports_gpus(current):
+                return
+        except Exception:  # noqa: BLE001 - keep the toolkit the user named
+            return
     for name in ("CUDA_PATH", "CUDA_HOME"):
         if name in found:
             os.environ[name] = found[name]

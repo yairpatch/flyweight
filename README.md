@@ -105,7 +105,9 @@ CUDA headers (`cuda_fp16.h`, CCCL) from `CUDA_PATH`, `CUDA_HOME`,
 
 cuBLAS is optional and used when present. Any compute capability runs; int8
 tensor-core kernels need 7.5 or newer, and the NVFP4 prefill path needs
-Blackwell.
+Blackwell. CUDA 13 cannot compile for Maxwell, Pascal or Volta, so GPU setup
+installs the CUDA 12 compiler on those cards even when the driver reports
+CUDA 13.
 
 ### AMD GPUs (experimental)
 

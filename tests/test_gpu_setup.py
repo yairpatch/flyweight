@@ -53,7 +53,9 @@ class StatusTests(unittest.TestCase):
         self.patches = [
             patch.object(gpu_setup, "data_dir", return_value=Path(self._dir.name)),
             patch.object(gpu_setup, "_system_toolkit", return_value=False),
+            patch.object(gpu_setup, "system_toolkit_root", return_value=None),
             patch.object(gpu_setup, "nvidia_gpu_names", return_value=[]),
+            patch.object(gpu_setup, "nvidia_compute_capabilities", return_value=[(8, 9)]),
         ]
         for p in self.patches:
             p.start()
@@ -75,7 +77,9 @@ class StatusTests(unittest.TestCase):
         twelve = self.state(12040)
         self.assertEqual((twelve.state, twelve.major, twelve.driver), ("needs-setup", 12, "12.4"))
         self.assertEqual(self.state(13020).major, 13)
-        with patch.object(gpu_setup, "_system_toolkit", return_value=True):
+        with patch.object(gpu_setup, "_system_toolkit", return_value=True), \
+                patch.object(gpu_setup, "system_toolkit_root", return_value=Path("/usr/local/cuda")), \
+                patch.object(gpu_setup, "toolkit_supports_gpus", return_value=True):
             self.assertEqual(self.state(12040).state, "ready")
 
     def test_an_install_is_used_only_with_a_driver_that_can_run_it(self) -> None:
@@ -88,6 +92,45 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(env["CUDA_PATH"], str(root))
         with patch.object(gpu_setup, "driver_cuda_version", return_value=None):
             self.assertEqual(gpu_setup.engine_environment(), {})
+
+    def test_a_pre_turing_gpu_asks_for_cuda_12_even_when_the_driver_is_13(self) -> None:
+        with patch.object(gpu_setup, "nvidia_compute_capabilities", return_value=[(6, 1)]):
+            status = self.state(13020)
+        self.assertEqual((status.state, status.major, status.download_mb),
+                         ("needs-setup", 12, 95))
+        self.assertIn("CUDA 12", status.detail)
+
+    def test_cuda_13_support_is_not_ready_on_a_pre_turing_gpu(self) -> None:
+        root = gpu_setup.cuda_dir(13)
+        root.mkdir(parents=True)
+        (root / gpu_setup.MARKER).write_text("{}")
+        with patch.object(gpu_setup, "nvidia_compute_capabilities", return_value=[(6, 1)]):
+            status = self.state(13020)
+            with patch.object(gpu_setup, "driver_cuda_version", return_value=13020):
+                env = gpu_setup.engine_environment()
+        self.assertEqual((status.state, status.major), ("needs-setup", 12))
+        self.assertEqual(env, {})
+
+    def test_cuda_12_is_preferred_when_both_private_installs_exist(self) -> None:
+        for major in (12, 13):
+            root = gpu_setup.cuda_dir(major)
+            root.mkdir(parents=True)
+            (root / gpu_setup.MARKER).write_text("{}")
+        with patch.object(gpu_setup, "nvidia_compute_capabilities", return_value=[(6, 1)]):
+            status = self.state(13020)
+            with patch.object(gpu_setup, "driver_cuda_version", return_value=13020):
+                env = gpu_setup.engine_environment()
+        self.assertEqual((status.state, status.major), ("ready", 12))
+        self.assertEqual(env["CUDA_PATH"], str(gpu_setup.cuda_dir(12)))
+        self.assertEqual(gpu_setup.installed_major(), 13)
+
+    def test_a_cuda_13_system_toolkit_is_not_enough_for_pascal(self) -> None:
+        toolkit = Path("/usr/local/cuda")
+        with patch.object(gpu_setup, "nvidia_compute_capabilities", return_value=[(6, 1)]), \
+                patch.object(gpu_setup, "system_toolkit_root", return_value=toolkit), \
+                patch.object(gpu_setup, "toolkit_supports_gpus", return_value=False):
+            status = self.state(13020)
+        self.assertEqual((status.state, status.major), ("needs-setup", 12))
 
 
 def _wheel(files: dict[str, bytes]) -> bytes:
